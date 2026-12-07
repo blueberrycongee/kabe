@@ -111,7 +111,7 @@ import Testing
                 ["name": "velocityrandom", "min": "24 0 0", "max": "24 0 0"],
                 ["name": "lifetimerandom", "min": 1.0, "max": 1.0], ["name": "sizerandom", "min": 4, "max": 4]
             ],
-            "operator": [["name": "movement", "gravity": "0 -20 0", "drag": 0], ["name": "alphafade", "fadeouttime": 1]],
+            "operator": [["name": "movement", "gravity": "0 -20 0", "drag": 0], ["name": "alphafade", "fadeintime": 0, "fadeouttime": 0.25]],
             "renderer": [["name": "sprite"]], "controlpoint": [["id": 0, "locktocursor": true]]
         ]
         let r = try await headless(
@@ -125,7 +125,7 @@ import Testing
         let initial = try pixels(r)
         #expect(r.renderer.particleCount(layerID: 9) == 3)
         #expect(rgb(initial, 24, 32).x > 230)
-        let moved = try pixels(r, dt: 0.75)
+        let moved = try pixels(r, dt: 0.8)
         #expect(weightedX(moved) - weightedX(initial) > 16)
         #expect(rgb(moved, 42, 26).x > 10 && rgb(moved, 42, 26).x < 200)
         let ended = try pixels(r, dt: 0.3)

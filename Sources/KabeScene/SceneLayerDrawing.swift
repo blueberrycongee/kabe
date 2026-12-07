@@ -194,6 +194,7 @@ extension SceneRenderer {
         if particles[l.id] == nil || (raw.text != nil && particles[l.id]?.definition !== bag) {
             particles[l.id] = .init(definition: bag, seed: UInt64(truncatingIfNeeded: l.id))
         }
+        particles[l.id]!.setInstanceOverride(l.bag["instanceoverride"]?.fields, revision: l.bag.revision)
         let inv = world.inverse
         let cursor4 = inv * SIMD4(camera.worldPointer(frame.pointer), 1)
         let cursor = SIMD3(cursor4.x, cursor4.y, cursor4.z)
@@ -206,7 +207,7 @@ extension SceneRenderer {
         if l.isPlaying { particles[l.id]!.advance(frame.dt, cursor: cursor, emitter: world, audio: frame.audio) }
         let sequence = try assets.sequence(pass.textures.first?.text ?? "util/white")
         if !pass.textures.isEmpty { pass.textures[0] = .null }
-        let batches = particles[l.id]!.batches(right: rightAxis, up: upAxis, sequence: sequence)
+        let batches = particles[l.id]!.batches(right: rightAxis, up: upAxis, sequence: sequence, world: world)
         for batch in batches {
             let image = sequence.sprite == nil ? sequence.sample(elapsed) : sequence.images[batch.image]
             try graph.draw(
@@ -229,22 +230,86 @@ extension SceneRenderer {
         for (idx, child) in children.enumerated() {
             guard let childPath = child["name"]?.text, !childPath.isEmpty else { continue }
             guard let childBag = try? assets.json(childPath, layer: l) else { continue }
-            let key = "\(l.id):\(idx):\(childPath)"
-            if childParticles[key] == nil || childParticles[key]?.definition !== childBag {
-                childParticles[key] = .init(definition: childBag, seed: UInt64(truncatingIfNeeded: l.id &* 31 &+ idx &+ 7))
-            }
-            if l.isPlaying { childParticles[key]!.advance(frame.dt, cursor: cursor, emitter: world, audio: frame.audio) }
             guard var childPass = try? assets.passes(material: childBag["material"]?.text, defaultShader: "genericparticle", layer: l).first else { continue }
             guard let childSeq = try? assets.sequence(childPass.textures.first?.text ?? "util/white") else { continue }
             if !childPass.textures.isEmpty { childPass.textures[0] = .null }
             let childBlend: SceneGPU.BlendPreset = childPass.blend.lowercased() == "additive" ? .additive : .alpha
-            let childBatches = childParticles[key]!.batches(right: rightAxis, up: upAxis, sequence: childSeq)
-            for batch in childBatches {
-                let image = childSeq.sprite == nil ? childSeq.sample(elapsed) : childSeq.images[batch.image]
-                try graph.draw(
-                    childPass, to: target, inputs: [0: image], vertices: buffer(batch.vertices, device), count: batch.vertices.count,
-                    transform: world, load: hasDrawn, alpha: !direct, blendPreset: direct ? childBlend : nil)
-                hasDrawn = true
+            let type = child.get("type", "static")
+            let childOrigin = child.get("origin", child.get("offset", SIMD3<Float>.zero))
+            let childScale = child.get("scale", SIMD3<Float>.one)
+            let childAngles = child.get("angles", SIMD3<Float>.zero)
+            let rotation = simd_quatf(angle: childAngles.z, axis: [0, 0, 1])
+                * simd_quatf(angle: childAngles.y, axis: [0, 1, 0])
+                * simd_quatf(angle: childAngles.x, axis: [1, 0, 0])
+            let baseLocal = translation(childOrigin) * simd_float4x4(rotation) * scaling(childScale)
+            let probability = child.get("prob", child.get("probability", Float(1)))
+            let maximumInstances = max(1, child.get("maxcount", 20))
+
+            var instances: [(key: String, local: simd_float4x4)] = []
+            if type == "static" {
+                instances.append(("\(l.id):\(idx):\(childPath)", baseLocal))
+            } else if let parent = particles[l.id] {
+                let wanted: ParticleEventKind? = type == "eventspawn" ? .spawn : type == "eventdeath" ? .death : nil
+                if type == "eventfollow" {
+                    // Follow children remain anchored to their parent particle while it is alive.
+                    let prefix = "\(l.id):\(idx):\(childPath):follow:"
+                    var liveIDs = Set<Int>()
+                    for parentParticle in parent.liveParticles {
+                        liveIDs.insert(parentParticle.id)
+                        let key = prefix + "\(parentParticle.id)"
+                        childParticles[key]?.eventAnchor = parentParticle.p
+                        instances.append((key, baseLocal * translation(parentParticle.p)))
+                    }
+                    for key in childParticles.keys where key.hasPrefix(prefix) {
+                        let suffix = key.dropFirst(prefix.count)
+                        if let id = Int(suffix), !liveIDs.contains(id) { childParticles.removeValue(forKey: key) }
+                    }
+                } else if let wanted {
+                    let prefix = "\(l.id):\(idx):\(childPath):\(type):"
+                    // Existing event instances are persistent independent subsystems; spawn/death
+                    // events only create additional instances in later frames.
+                    for key in childParticles.keys where key.hasPrefix(prefix) {
+                        if let anchor = childParticles[key]?.eventAnchor {
+                            instances.append((key, baseLocal * translation(anchor)))
+                        }
+                    }
+                    for event in parent.events where event.kind == wanted {
+                        let key = prefix + "\(event.id)"
+                        guard !instances.contains(where: { $0.key == key }) else { continue }
+                        guard instances.count < maximumInstances else { break }
+                        let ticket = Float((UInt(bitPattern: event.id) &* 2654435761) % 1000) / 1000
+                        guard ticket <= probability else { continue }
+                        var spawned = SceneParticleSystem(definition: childBag, seed: UInt64(truncatingIfNeeded: event.id &+ l.id))
+                        spawned.eventAnchor = event.position
+                        childParticles[key] = spawned
+                        instances.append((key, baseLocal * translation(event.position)))
+                    }
+                    for key in childParticles.keys where key.hasPrefix(prefix) {
+                        if childParticles[key]?.count == 0, childParticles[key]?.hasEmitted == true {
+                            childParticles.removeValue(forKey: key)
+                        }
+                    }
+                }
+            }
+
+            for instance in instances {
+                let key = instance.key
+                if childParticles[key] == nil || childParticles[key]?.definition !== childBag {
+                    let seedSuffix = abs(instance.key.hashValue)
+                    childParticles[key] = .init(definition: childBag, seed: UInt64(truncatingIfNeeded: l.id &* 31 &+ idx &+ seedSuffix))
+                }
+                let childWorld = world * instance.local
+                let cursorLocal4 = instance.local.inverse * SIMD4(cursor, 1)
+                let childCursor = SIMD3(cursorLocal4.x, cursorLocal4.y, cursorLocal4.z)
+                if l.isPlaying { childParticles[key]!.advance(frame.dt, cursor: childCursor, emitter: childWorld, audio: frame.audio) }
+                let childBatches = childParticles[key]!.batches(right: rightAxis, up: upAxis, sequence: childSeq, world: childWorld)
+                for batch in childBatches {
+                    let image = childSeq.sprite == nil ? childSeq.sample(elapsed) : childSeq.images[batch.image]
+                    try graph.draw(
+                        childPass, to: target, inputs: [0: image], vertices: buffer(batch.vertices, device), count: batch.vertices.count,
+                        transform: childWorld, load: hasDrawn, alpha: !direct, blendPreset: direct ? childBlend : nil)
+                    hasDrawn = true
+                }
             }
         }
     }
@@ -264,6 +329,7 @@ extension SceneRenderer {
         if particles[l.id] == nil || (raw.text != nil && particles[l.id]?.definition !== bag) {
             particles[l.id] = .init(definition: bag, seed: UInt64(truncatingIfNeeded: l.id))
         }
+        particles[l.id]!.setInstanceOverride(l.bag["instanceoverride"]?.fields, revision: l.bag.revision)
         let inv = world.inverse
         let cursor4 = inv * SIMD4(camera.worldPointer(frame.pointer), 1)
         let cursor = SIMD3(cursor4.x, cursor4.y, cursor4.z)
@@ -278,7 +344,7 @@ extension SceneRenderer {
         pass.override(l.bag.fields)
         let sequence = try assets.sequence(pass.textures.first?.text ?? "util/white")
         if !pass.textures.isEmpty { pass.textures[0] = .null }
-        let batches = particles[l.id]!.batches(right: rightAxis, up: upAxis, sequence: sequence)
+        let batches = particles[l.id]!.batches(right: rightAxis, up: upAxis, sequence: sequence, world: world)
         if batches.isEmpty {
             try graph.clear(source)
         } else {
