@@ -214,6 +214,11 @@ final class SceneResources {
         models[key] = model
         return model
     }
+    func setVideosPaused(_ paused: Bool) {
+        for t in textures.values {
+            if paused { t.video?.pause() } else { try? t.video?.play() }
+        }
+    }
     deinit { for t in textures.values { t.video?.stop() } }
 }
 

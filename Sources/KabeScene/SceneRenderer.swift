@@ -112,7 +112,21 @@ import simd
     public func updateAudioSpectrum(_ snapshot: AudioSpectrumSnapshot) {
         frame.audio = snapshot; bridge.engine?.updateAudioSpectrum(snapshot)
     }
+    private var isPaused = false
+    private var isMuted = false
     public func setResolutionScale(_ scale: Float) { if scale.isFinite { resolutionScale = min(1, max(0.1, scale)) } }
+    public func setPaused(_ paused: Bool) {
+        guard isPaused != paused else { return }
+        isPaused = paused
+        assets.setVideosPaused(paused)
+        for engine in sounds.values {
+            if paused { engine.pause() } else if soundPlaying.contains(where: { sounds[$0] === engine }) { try? engine.play() }
+        }
+    }
+    public func setMuted(_ muted: Bool) {
+        isMuted = muted
+        for engine in sounds.values { engine.isMuted = muted }
+    }
     public func particleCount(layerID: Int) -> Int { particles[layerID]?.count ?? 0 }
 
     public func render(to drawable: any CAMetalDrawable, commandQueue: any MTLCommandQueue, deltaTime: Double) throws {
@@ -232,6 +246,7 @@ import simd
             sounds[layer.id] = engine; soundDefinitions[layer.id] = settings
         }
         engine.masterVolume = Float(layer.volume)
-        if !soundPlaying.contains(layer.id) { try engine.play() }
+        engine.isMuted = isMuted
+        if !isPaused, !soundPlaying.contains(layer.id) { try engine.play() }
     }
 }

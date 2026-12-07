@@ -87,6 +87,7 @@ public final class SceneDesktopRenderer: NSObject, DesktopSurfaceRenderer, MTKVi
         guard scene != nil, surface.isPaused != paused else { return }
         surface.isPaused = paused
         lastFrameTime = nil
+        scene?.setPaused(paused)
         audio?.setPaused(paused)
     }
 
@@ -111,7 +112,7 @@ public final class SceneDesktopRenderer: NSObject, DesktopSurfaceRenderer, MTKVi
     }
 
     public func updateAudioSpectrum(_ spectrum: AudioSpectrumSnapshot) { scene?.updateAudioSpectrum(spectrum) }
-    public func setMuted(_ muted: Bool) { audio?.setMuted(muted) }
+    public func setMuted(_ muted: Bool) { scene?.setMuted(muted); audio?.setMuted(muted) }
     public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
     public func draw(in view: MTKView) {
