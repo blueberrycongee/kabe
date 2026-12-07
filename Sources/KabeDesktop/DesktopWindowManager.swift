@@ -139,6 +139,8 @@ public final class DesktopWindowManager: NSObject {
             view.autoresizingMask = [.width, .height]
         }
         window.contentView = view
+        if view == nil { window.orderOut(nil) }
+        else if ordersWindowsVisible { window.orderBack(nil) }
     }
 
     public func setWindowLevelOffset(_ offset: Int) {
@@ -170,9 +172,6 @@ public final class DesktopWindowManager: NSObject {
             defer: false
         )
         configure(window: window, for: display)
-        if ordersWindowsVisible {
-            window.orderBack(nil)
-        }
         return window
     }
 

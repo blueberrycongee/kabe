@@ -1,12 +1,12 @@
+import AppKit
 import CoreGraphics
+import Darwin
 import Foundation
 import KabeAudio
 import KabeCore
 import KabeDesktop
 import KabeScene
-import KabeShader
-import KabeVideo
-import KabeWeb
+import QuartzCore
 
 enum RuntimeAndAudioCommands {
     // MARK: - scan
@@ -251,167 +251,152 @@ enum RuntimeAndAudioCommands {
         }
     }
 
-    // MARK: - Phase 3 Runtime Hooks: render / benchmark / run
+    // MARK: - Metal runtime
 
-    private struct RuntimeHookOutput: Encodable {
-        let command: String
-        let wallpaperID: String
-        let title: String
-        let type: String
-        let directoryPath: String
-        let vfsFileCount: Int
-        let width: Int?
-        let height: Int?
-        let frames: Int?
-        let fps: Int?
-        let display: String?
-        let outputPath: String?
-        let runtimeStatus: String
-        let phase3ModuleHooks: [String]
+    private static func wallpaper(_ opts: ParsedOptions) throws -> (project: WallpaperProject, directory: URL, assets: URL?) {
+        guard opts.positionals.count == 1, let path = opts.positionals.first else {
+            throw CLIError.invalidArguments("Expected one <wallpaper-dir>")
+        }
+        let directory = URL(fileURLWithPath: path, isDirectory: true)
+        let assets = opts.single("assets").map { URL(fileURLWithPath: $0, isDirectory: true) }
+        if let assets, (try? assets.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) != true {
+            throw CLIError.invalidArguments("--assets is not a directory: \(assets.path)")
+        }
+        return (try WallpaperProject(contentsOf: directory.appendingPathComponent("project.json")), directory, assets)
     }
 
-    static func runRender(args: [String]) throws {
-        let opts = try CLIParser.parse(args, valueFlags: ["output", "width", "height", "frames"])
+    @MainActor private static func headless(_ opts: ParsedOptions) async throws -> HeadlessSceneRenderer {
+        let (project, directory, assets) = try wallpaper(opts)
+        guard project.type == .scene else { throw CLIError.invalidArguments("Expected a scene wallpaper, got \(project.type.rawValue)") }
+        let vfs = try WallpaperResourceProvider.directory(directory).makeRuntimeVFS(assetsPath: assets)
+        return try await HeadlessSceneRenderer(vfs: vfs, scenePath: project.file, width: opts.intValue("width") ?? 1920,
+                                               height: opts.intValue("height") ?? 1080)
+    }
+
+    private struct RenderOutput: Encodable {
+        let width, height, frames: Int
+        let elapsedSeconds: Double
+        let outputPath, device: String
+    }
+
+    @MainActor static func runRender(args: [String]) async throws {
+        let opts = try CLIParser.parse(args, valueFlags: ["output", "width", "height", "frames", "delta", "assets"])
         if opts.help {
-            print("Usage: kabe-cli render <wallpaper-dir> --output <png> [--width W] [--height H] [--frames N] [--json]")
+            print("Usage: kabe-cli render <wallpaper-dir> --output <png> [--width W] [--height H] [--frames N] [--delta DT] [--assets DIR] [--json]")
             return
-        }
-        guard let dirPath = opts.positionals.first else {
-            throw CLIError.invalidArguments("Missing <wallpaper-dir>. Usage: kabe-cli render <wallpaper-dir> --output <png>")
         }
         guard let outputPath = opts.single("output"), !outputPath.isEmpty else {
             throw CLIError.invalidArguments("Missing required --output <png> option")
         }
-        let width = max(1, try opts.intValue("width") ?? 1920)
-        let height = max(1, try opts.intValue("height") ?? 1080)
-        let frames = max(1, try opts.intValue("frames") ?? 1)
-
-        let prepared = try prepareWallpaper(at: dirPath)
-
-        let payload = RuntimeHookOutput(
-            command: "render",
-            wallpaperID: prepared.item.id,
-            title: prepared.item.project.title,
-            type: prepared.item.project.type.rawValue,
-            directoryPath: prepared.item.directoryURL.path(percentEncoded: false),
-            vfsFileCount: prepared.vfsFileCount,
-            width: width,
-            height: height,
-            frames: frames,
-            fps: nil,
-            display: nil,
-            outputPath: URL(fileURLWithPath: outputPath).standardizedFileURL.path(percentEncoded: false),
-            runtimeStatus: "ready_for_phase3_wiring",
-            phase3ModuleHooks: [KabeSceneInfo.moduleName]
-        )
-
-        if opts.json {
-            try emitJSON(payload)
-            return
+        let frames = try opts.intValue("frames") ?? 1
+        let delta = try opts.doubleValue("delta") ?? 1 / 60
+        guard frames > 0, delta.isFinite, delta >= 0 else { throw CLIError.invalidArguments("Invalid frame count or delta") }
+        let renderer = try await headless(opts)
+        let start = CACurrentMediaTime()
+        let result = try renderer.render(frames: frames, deltaTime: delta)
+        let url = URL(fileURLWithPath: outputPath)
+        try renderer.writePNG(to: url)
+        let output = RenderOutput(width: renderer.width, height: renderer.height, frames: frames,
+                                  elapsedSeconds: CACurrentMediaTime() - start, outputPath: url.path, device: result.deviceName)
+        if opts.json { try emitJSON(output) } else {
+            print(String(format: "%dx%d, %d frame(s) in %.3f s -> %@", output.width, output.height, frames, output.elapsedSeconds, url.path))
         }
-
-        print("Render Job Prepared (Phase 3 KabeScene Hook)")
-        print("  Wallpaper:   \(prepared.displayTitle) (#\(prepared.item.id), \(prepared.item.project.type.rawValue))")
-        print("  VFS Files:   \(prepared.vfsFileCount) mounted (+ BuiltinAssetsProvider)")
-        print("  Resolution:  \(width) x \(height) (\(frames) frame\(frames == 1 ? "" : "s"))")
-        print("  Output PNG:  \(payload.outputPath ?? outputPath)")
-        print("  Status:      Arguments & VFS verified; awaiting Phase 3 \(KabeSceneInfo.moduleName) headless Metal renderer.")
     }
 
-    static func runBenchmark(args: [String]) throws {
-        let opts = try CLIParser.parse(args, valueFlags: ["frames", "width", "height"])
+    private struct BenchmarkOutput: Encodable {
+        let device: String
+        let width, height, frames: Int
+        let averageFPS, cpuP50Ms, cpuP95Ms, gpuP50Ms, gpuP95Ms, wallSeconds, physicalMemoryMB: Double
+    }
+
+    @MainActor static func runBenchmark(args: [String]) async throws {
+        let opts = try CLIParser.parse(args, valueFlags: ["frames", "width", "height", "assets"])
         if opts.help {
-            print("Usage: kabe-cli benchmark <wallpaper-dir> [--frames N] [--width W] [--height H] [--json]")
+            print("Usage: kabe-cli benchmark <wallpaper-dir> [--frames N] [--width W] [--height H] [--assets DIR] [--json]")
             return
         }
-        guard let dirPath = opts.positionals.first else {
-            throw CLIError.invalidArguments("Missing <wallpaper-dir>. Usage: kabe-cli benchmark <wallpaper-dir> [--frames N]")
+        let frames = try opts.intValue("frames") ?? 300
+        guard frames > 0 else { throw CLIError.invalidArguments("--frames must be positive") }
+        let renderer = try await headless(opts)
+        let start = CACurrentMediaTime()
+        let result = try renderer.render(frames: frames)
+        let elapsed = CACurrentMediaTime() - start
+        let cpu = result.frames.map(\.cpuMilliseconds), gpu = result.frames.map(\.gpuMilliseconds)
+        let percentile = TelemetryCollector.percentile
+        let output = BenchmarkOutput(device: result.deviceName, width: renderer.width, height: renderer.height,
+                                     frames: frames, averageFPS: Double(frames) / elapsed,
+                                     cpuP50Ms: percentile(cpu, 0.5), cpuP95Ms: percentile(cpu, 0.95),
+                                     gpuP50Ms: percentile(gpu, 0.5), gpuP95Ms: percentile(gpu, 0.95),
+                                     wallSeconds: elapsed, physicalMemoryMB: TelemetryCollector.physicalMemoryMB())
+        if opts.json { try emitJSON(output) } else {
+            print("\(result.deviceName), \(output.width)x\(output.height), \(frames) frames")
+            print(String(format: "%.2f FPS | CPU P50/P95 %.3f/%.3f ms | GPU P50/P95 %.3f/%.3f ms | %.3f s wall | %.1f MB",
+                         output.averageFPS, output.cpuP50Ms, output.cpuP95Ms, output.gpuP50Ms, output.gpuP95Ms,
+                         elapsed, output.physicalMemoryMB))
         }
-        let frames = max(1, try opts.intValue("frames") ?? 300)
-        let width = max(1, try opts.intValue("width") ?? 1920)
-        let height = max(1, try opts.intValue("height") ?? 1080)
-
-        let prepared = try prepareWallpaper(at: dirPath)
-
-        let payload = RuntimeHookOutput(
-            command: "benchmark",
-            wallpaperID: prepared.item.id,
-            title: prepared.item.project.title,
-            type: prepared.item.project.type.rawValue,
-            directoryPath: prepared.item.directoryURL.path(percentEncoded: false),
-            vfsFileCount: prepared.vfsFileCount,
-            width: width,
-            height: height,
-            frames: frames,
-            fps: nil,
-            display: nil,
-            outputPath: nil,
-            runtimeStatus: "ready_for_phase3_wiring",
-            phase3ModuleHooks: [KabeSceneInfo.moduleName]
-        )
-
-        if opts.json {
-            try emitJSON(payload)
-            return
-        }
-
-        print("Benchmark Job Prepared (Phase 3 KabeScene Hook)")
-        print("  Wallpaper:   \(prepared.displayTitle) (#\(prepared.item.id), \(prepared.item.project.type.rawValue))")
-        print("  VFS Files:   \(prepared.vfsFileCount) mounted (+ BuiltinAssetsProvider)")
-        print("  Target:      \(frames) frames @ \(width) x \(height)")
-        print("  Status:      Arguments & VFS verified; awaiting Phase 3 \(KabeSceneInfo.moduleName) frame-time profiler.")
     }
 
-    static func runRun(args: [String]) throws {
-        let opts = try CLIParser.parse(args, valueFlags: ["display", "fps"])
+    @MainActor static func runRun(args: [String]) throws {
+        let opts = try CLIParser.parse(args, valueFlags: ["display", "fps", "duration", "assets"])
         if opts.help {
-            print("Usage: kabe-cli run <wallpaper-dir> [--display ID] [--fps N] [--json]")
+            print("Usage: kabe-cli run <wallpaper-dir> [--display ID|main] [--fps N] [--duration SECONDS] [--assets DIR]")
             return
         }
-        guard let dirPath = opts.positionals.first else {
-            throw CLIError.invalidArguments("Missing <wallpaper-dir>. Usage: kabe-cli run <wallpaper-dir> [--display ID] [--fps N]")
+        let (project, directory, assets) = try wallpaper(opts)
+        let fps = try opts.intValue("fps") ?? 60
+        let duration = try opts.doubleValue("duration")
+        guard fps > 0 else { throw CLIError.invalidArguments("--fps must be positive") }
+        if let duration, !duration.isFinite || duration <= 0 { throw CLIError.invalidArguments("--duration must be positive and finite") }
+        guard CGSessionCopyCurrentDictionary() != nil else { throw CLIError.executionFailed("No desktop session") }
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let display = opts.single("display") ?? "main"
+        let id = display == "main" ? CGMainDisplayID() : UInt32(display)
+        guard let screen = DisplayDescriptor.enumerateScreens().first(where: { $0.id.rawValue == id }) else {
+            throw CLIError.invalidArguments("Display not found: \(display)")
         }
-        let display = opts.single("display") ?? "primary"
-        let fps = max(1, try opts.intValue("fps") ?? 60)
+        let coordinator = DesktopWallpaperCoordinator(
+            windowManager: DesktopWindowManager(displays: [screen], observesScreenParameterChanges: false), assetsPath: assets)
+        defer { coordinator.teardown() }
+        var policy = PowerPolicy.balanced
+        policy.targetFPS = fps
+        coordinator.updatePowerPolicy(policy)
 
-        let prepared = try prepareWallpaper(at: dirPath)
-
-        let payload = RuntimeHookOutput(
-            command: "run",
-            wallpaperID: prepared.item.id,
-            title: prepared.item.project.title,
-            type: prepared.item.project.type.rawValue,
-            directoryPath: prepared.item.directoryURL.path(percentEncoded: false),
-            vfsFileCount: prepared.vfsFileCount,
-            width: nil,
-            height: nil,
-            frames: nil,
-            fps: fps,
-            display: display,
-            outputPath: nil,
-            runtimeStatus: "ready_for_phase3_wiring",
-            phase3ModuleHooks: [KabeDesktopInfo.moduleName, KabeSceneInfo.moduleName, KabeWebInfo.moduleName]
-        )
-
-        if opts.json {
-            try emitJSON(payload)
-            return
+        func finish() {
+            app.stop(nil)
+            // stop() is observed after the next event, even on an otherwise idle desktop.
+            if let wake = NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [],
+                                             timestamp: 0, windowNumber: 0, context: nil, subtype: 0, data1: 0, data2: 0) {
+                app.postEvent(wake, atStart: true)
+            }
         }
+        let previous = signal(SIGINT, SIG_IGN)
+        let interrupt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+        interrupt.setEventHandler { finish() }
+        interrupt.resume()
+        defer { interrupt.cancel(); signal(SIGINT, previous) }
 
-        print("Desktop Run Prepared (Phase 3 KabeDesktop Hook)")
-        print("  Wallpaper:   \(prepared.displayTitle) (#\(prepared.item.id), \(prepared.item.project.type.rawValue))")
-        print("  VFS Files:   \(prepared.vfsFileCount) mounted (+ BuiltinAssetsProvider)")
-        print("  Display:     \(display) @ \(fps) FPS")
-        print("  Status:      Arguments & VFS verified; awaiting Phase 3 \(KabeDesktopInfo.moduleName) desktop coordinator.")
-    }
-
-    private static func prepareWallpaper(at path: String) throws -> (item: WorkshopItem, vfsFileCount: Int, displayTitle: String) {
-        let dirURL = URL(fileURLWithPath: path).standardizedFileURL
-        let scanner = WorkshopScanner(workshopRoots: [dirURL])
-        let item = try scanner.scanItem(at: dirURL)
-        let vfs = try scanner.makeRuntimeVFS(for: item, fallbackMounts: [BuiltinAssetsProvider()])
-        let files = vfs.listFiles()
-        let title = item.project.title.isEmpty ? "Wallpaper #\(item.id)" : item.project.title
-        return (item, files.count, title)
+        var failure: Error?
+        let playback = Task { @MainActor in
+            do {
+                try await coordinator.loadWallpaper(project: project, resourceProvider: .directory(directory), for: screen.id)
+                coordinator.start()
+                if opts.json {
+                    try emitJSON(["display": screen.id.description, "type": project.type.rawValue, "status": "loaded"])
+                } else {
+                    print("Loaded \(project.type.rawValue) on display \(screen.id) (target \(fps) FPS)")
+                }
+                if let duration {
+                    try await Task.sleep(for: .seconds(duration))
+                    finish()
+                }
+            } catch {
+                failure = error
+                finish()
+            }
+        }
+        app.run()
+        playback.cancel()
+        if let failure { throw failure }
     }
 }

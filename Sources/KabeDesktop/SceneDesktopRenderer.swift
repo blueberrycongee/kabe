@@ -1,0 +1,154 @@
+import AppKit
+import KabeCore
+import KabeScene
+import MetalKit
+import OSLog
+import QuartzCore
+
+private struct VFSSourceMount: VFSMount {
+    let source: any VirtualFileSystem
+    let mountName = "wallpaper"
+    func exists(_ path: String) -> Bool { source.exists(path) }
+    func readData(_ path: String) throws -> Data { try source.readData(path) }
+    func listFiles(prefix: String) -> [String] { source.listFiles(prefix: prefix) }
+}
+
+extension WallpaperResourceProvider {
+    public func makeRuntimeVFS(assetsPath: URL? = nil) throws -> any VirtualFileSystem {
+        let scanner = WorkshopScanner(workshopRoots: [], assetsPaths: [])
+        // SceneResources wraps this VFS in BuiltinAssetsProvider as its final fallback.
+        let vfs: CompositeVFS
+        switch self {
+        case .directory(let directory):
+            vfs = try scanner.makeRuntimeVFS(wallpaperDirectory: directory)
+        case .vfs(let source):
+            vfs = CompositeVFS(mounts: [VFSSourceMount(source: source)])
+        }
+        let discovery = WorkshopScanner(workshopRoots: [], assetsPaths: assetsPath.map { [$0] })
+        if let assets = discovery.firstAvailableAssetsPath() ?? assetsPath,
+           (try? assets.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+            vfs.addMount(try DirectoryVFSMount(rootURL: assets, mountName: "assets"))
+        }
+        return vfs
+    }
+}
+
+@MainActor
+private final class SceneMetalView: MTKView {
+    var resolutionScale: CGFloat = 1
+    var displayScale: CGFloat = 1
+
+    func resizeDrawable() {
+        let scale = (window?.backingScaleFactor ?? displayScale) * resolutionScale
+        let size = CGSize(width: max(1, (bounds.width * scale).rounded()),
+                          height: max(1, (bounds.height * scale).rounded()))
+        if drawableSize != size { drawableSize = size }
+    }
+
+    override func layout() { super.layout(); resizeDrawable() }
+    override func viewDidChangeBackingProperties() { super.viewDidChangeBackingProperties(); resizeDrawable() }
+}
+
+@MainActor
+public final class SceneDesktopRenderer: NSObject, DesktopSurfaceRenderer, MTKViewDelegate {
+    private nonisolated static let log = Logger(subsystem: "dev.blueberrycongee.kabe", category: "scene")
+    private let surface: SceneMetalView
+    private let telemetry: TelemetryCollector
+    private let queue: any MTLCommandQueue
+    private var scene: SceneRenderer?
+    private var audio: DesktopSceneAudio?
+    private var lastFrameTime: CFTimeInterval?
+    public var view: NSView { surface }
+
+    public init(project: WallpaperProject, display: DisplayDescriptor, resourceProvider: WallpaperResourceProvider,
+                assetsPath: URL? = nil, telemetry: TelemetryCollector = TelemetryCollector()) async throws {
+        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
+            throw KabeError.metalUnavailable
+        }
+        self.queue = queue
+        self.telemetry = telemetry
+        let vfs = try resourceProvider.makeRuntimeVFS(assetsPath: assetsPath)
+        let defaults = UserPropertySet(project: project).effectiveValues
+        let scene = try await SceneRenderer(vfs: vfs, scenePath: project.file, device: device,
+                                            soundEnabled: false, userProperties: defaults)
+        self.scene = scene
+        audio = try DesktopSceneAudio(document: scene.document, vfs: vfs, properties: defaults)
+        surface = SceneMetalView(frame: CGRect(origin: .zero, size: display.frame.size), device: device)
+        super.init()
+        surface.isPaused = true
+        surface.enableSetNeedsDisplay = false
+        surface.autoResizeDrawable = false
+        surface.displayScale = display.backingScaleFactor
+        surface.resizeDrawable()
+        surface.delegate = self
+    }
+
+    public func setPaused(_ paused: Bool) {
+        guard scene != nil, surface.isPaused != paused else { return }
+        surface.isPaused = paused
+        lastFrameTime = nil
+        audio?.setPaused(paused)
+    }
+
+    public func setTargetFPS(_ fps: Int) {
+        // A zero-FPS policy decision stops the display link via setPaused, not a busy timer.
+        if fps > 0 { surface.preferredFramesPerSecond = fps }
+    }
+
+    public func setResolutionScale(_ scale: Float) {
+        guard scale.isFinite else { return }
+        surface.resolutionScale = CGFloat(min(1, max(0.1, scale)))
+        surface.resizeDrawable()
+    }
+
+    public func updateUserProperties(_ properties: [String: UserPropertyValue]) {
+        scene?.updateUserProperties(properties)
+        audio?.updateProperties(properties)
+    }
+
+    public func updatePointer(normalized: CGPoint, leftDown: Bool) {
+        scene?.updatePointer(normalized: SIMD2(Float(normalized.x), Float(normalized.y)), leftDown: leftDown)
+    }
+
+    public func updateAudioSpectrum(_ spectrum: AudioSpectrumSnapshot) { scene?.updateAudioSpectrum(spectrum) }
+    public func setMuted(_ muted: Bool) { audio?.setMuted(muted) }
+    public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+
+    public func draw(in view: MTKView) {
+        guard !surface.isPaused, let drawable = view.currentDrawable else { return }
+        do {
+            try renderFrame(to: drawable.texture, presenting: drawable)
+        } catch {
+            Self.log.error("Scene render failed: \(error.localizedDescription, privacy: .public)")
+            setPaused(true)
+        }
+    }
+
+    @discardableResult
+    func renderFrame(to target: any MTLTexture, presenting drawable: (any CAMetalDrawable)? = nil) throws -> (any MTLCommandBuffer)? {
+        guard !surface.isPaused, let scene else { return nil }
+        let start = CACurrentMediaTime()
+        guard let commands = queue.makeCommandBuffer() else { throw KabeError.metalUnavailable }
+        try scene.render(to: target, commandBuffer: commands, deltaTime: lastFrameTime.map { start - $0 } ?? 0)
+        lastFrameTime = start
+        if let drawable { commands.present(drawable) }
+        commands.addCompletedHandler { [telemetry] buffer in
+            if buffer.status == .completed {
+                telemetry.recordFrame(startedAt: start, endedAt: CACurrentMediaTime())
+            } else {
+                Self.log.error("Scene GPU submission failed: \(String(describing: buffer.error), privacy: .public)")
+            }
+        }
+        commands.commit()
+        return commands
+    }
+
+    public func teardown() {
+        setPaused(true)
+        surface.delegate = nil
+        surface.releaseDrawables()
+        audio = nil
+        scene = nil
+        surface.removeFromSuperview()
+    }
+}

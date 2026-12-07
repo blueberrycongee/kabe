@@ -107,7 +107,7 @@ final class VideoDesktopRendererTests: XCTestCase {
 
 final class TelemetryCollectorTests: XCTestCase {
     func testSlidingWindowFPSPercentilesAndMachMemory() {
-        let collector = TelemetryCollector(windowDuration: 5)
+        let collector = TelemetryCollector(windowDuration: 5, now: { 4 })
         collector.setPlaybackState(.playing)
         for index in 0..<4 {
             collector.recordFrame(durationMilliseconds: 10, timestamp: TimeInterval(index))
@@ -124,7 +124,8 @@ final class TelemetryCollectorTests: XCTestCase {
     }
 
     func testSlidingWindowDropsOldSamples() {
-        let collector = TelemetryCollector(windowDuration: 2)
+        let collector = TelemetryCollector(windowDuration: 2, now: { 3 })
+        collector.setPlaybackState(.playing)
         for index in 0...3 {
             collector.recordFrame(durationMilliseconds: 16, timestamp: TimeInterval(index))
         }

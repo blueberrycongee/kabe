@@ -57,11 +57,11 @@ public final class TelemetryCollector: @unchecked Sendable {
     public func metrics() -> PerformanceMetrics {
         lock.lock()
         pruneLocked()
-        let snapshot = samples
+        let snapshot = playbackState == .playing ? samples : []
         let state = playbackState
         lock.unlock()
 
-        let durations = snapshot.map(\.durationMilliseconds).sorted()
+        let durations = snapshot.map(\.durationMilliseconds)
         let fps = Self.framesPerSecond(for: snapshot)
         let cpu = sampleCPUUsagePercent()
         let memory = Self.physicalMemoryMB()
@@ -76,16 +76,12 @@ public final class TelemetryCollector: @unchecked Sendable {
     }
 
     private func pruneLocked() {
-        guard let newest = samples.map(\.timestamp).max() else { return }
-        let cutoff = newest - windowDuration
+        let cutoff = now() - windowDuration
         samples.removeAll { $0.timestamp < cutoff }
     }
 
     private static func framesPerSecond(for samples: [FrameSample]) -> Double {
         guard let first = samples.first, let last = samples.last else { return 0 }
-        if samples.count == 1 {
-            return first.durationMilliseconds > 0 ? 1000 / first.durationMilliseconds : 0
-        }
         let span = last.timestamp - first.timestamp
         guard span > 0 else { return 0 }
         return Double(samples.count - 1) / span
@@ -101,7 +97,7 @@ public final class TelemetryCollector: @unchecked Sendable {
     }
 
     private func sampleCPUUsagePercent() -> Double {
-        guard let cpuTime = Self.processCPUTimeSeconds() else { return 0 }
+        let cpuTime = Double(clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID)) / 1e9
         let wallTime = now()
         lock.lock()
         let previousCPU = lastCPUTimeSeconds
@@ -117,21 +113,7 @@ public final class TelemetryCollector: @unchecked Sendable {
         return cpuDelta / wallDelta * 100
     }
 
-    private static func processCPUTimeSeconds() -> TimeInterval? {
-        var info = task_thread_times_info()
-        var count = mach_msg_type_number_t(MemoryLayout<task_thread_times_info>.stride / MemoryLayout<integer_t>.stride)
-        let result = withUnsafeMutablePointer(to: &info) { pointer in
-            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { integerPointer in
-                task_info(mach_task_self_, task_flavor_t(TASK_THREAD_TIMES_INFO), integerPointer, &count)
-            }
-        }
-        guard result == KERN_SUCCESS else { return nil }
-        let user = TimeInterval(info.user_time.seconds) + TimeInterval(info.user_time.microseconds) / 1_000_000
-        let system = TimeInterval(info.system_time.seconds) + TimeInterval(info.system_time.microseconds) / 1_000_000
-        return user + system
-    }
-
-    private static func physicalMemoryMB() -> Double {
+    public static func physicalMemoryMB() -> Double {
         var info = task_vm_info_data_t()
         var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.stride / MemoryLayout<integer_t>.stride)
         let result = withUnsafeMutablePointer(to: &info) { pointer in

@@ -1,8 +1,8 @@
 import AppKit
 import CoreGraphics
-import Darwin
 import Foundation
 import KabeCore
+import KabeDesktop
 
 public enum WallpaperDisplayMode: String, Codable, CaseIterable, Sendable, Identifiable {
     case independent
@@ -53,6 +53,7 @@ public struct DisplayScreenInfo: Identifiable, Sendable, Equatable {
 
     @MainActor
     public static func currentScreens() -> [DisplayScreenInfo] {
+        guard CGSessionCopyCurrentDictionary() != nil else { return [] }
         let screens = NSScreen.screens
         var results: [DisplayScreenInfo] = []
         results.reserveCapacity(screens.count)
@@ -83,7 +84,6 @@ public struct DisplayScreenInfo: Identifiable, Sendable, Equatable {
 }
 
 /// Bridge protocol decoupling the SwiftUI Control Center from the active desktop renderer.
-/// Phase 3 replaces `DefaultWallpaperRuntimeBridge` with `DesktopWallpaperCoordinator` + `KabeScene`.
 @MainActor
 public protocol WallpaperRuntimeBridge: AnyObject {
     var isPaused: Bool { get }
@@ -109,8 +109,73 @@ public protocol WallpaperRuntimeBridge: AnyObject {
     func currentMetrics() async -> PerformanceMetrics
 }
 
-/// Default runtime bridge backed by `KabeConfigStore` and live process telemetry.
-/// Ready to be swapped for `DesktopWallpaperCoordinator` in Phase 3 without UI changes.
+@MainActor
+public final class LiveDesktopWallpaperBridge: WallpaperRuntimeBridge {
+    private let coordinator: DesktopWallpaperCoordinator
+    public private(set) var isPaused = false
+    public private(set) var isMuted = false
+    public var currentPowerPolicy: PowerPolicy { coordinator.powerMonitor.policy }
+    public var activeDisplayIDs: Set<String> { Set(coordinator.renderersByDisplay.keys.map(\.description)) }
+
+    static func makeDefault(configStore: KabeConfigStore?) -> any WallpaperRuntimeBridge {
+        guard CGSessionCopyCurrentDictionary() != nil, !NSScreen.screens.isEmpty else {
+            return DefaultWallpaperRuntimeBridge(configStore: configStore)
+        }
+        _ = NSApplication.shared
+        return LiveDesktopWallpaperBridge(coordinator: DesktopWallpaperCoordinator(configStore: configStore))
+    }
+
+    public init(coordinator: DesktopWallpaperCoordinator) {
+        self.coordinator = coordinator
+    }
+
+    public func activateWallpaper(_ item: WorkshopItem, onDisplay displayID: String,
+                                  properties: [String: UserPropertyValue]) async throws {
+        guard let id = UInt32(displayID) else { throw KabeError.fileNotFound("Display \(displayID)") }
+        let renderer = try await coordinator.loadWallpaper(
+            project: item.project, resourceProvider: .directory(item.directoryURL), for: DisplayID(id),
+            wallpaperID: item.id, persist: true)
+        renderer.updateUserProperties(properties)
+        coordinator.start()
+    }
+
+    func restore(_ reference: ActiveWallpaperReference, onDisplay displayID: String) async throws {
+        guard let directory = reference.directoryURL, let id = UInt32(displayID) else {
+            throw KabeError.fileNotFound("No wallpaper directory for display \(displayID)")
+        }
+        let project = try WallpaperProject(contentsOf: directory.appendingPathComponent("project.json"))
+        try await coordinator.loadWallpaper(project: project, resourceProvider: .directory(directory),
+                                            for: DisplayID(id), wallpaperID: reference.wallpaperID)
+        coordinator.start()
+    }
+
+    public func stopWallpaper(onDisplay displayID: String) async {
+        guard let id = UInt32(displayID) else { return }
+        coordinator.unloadWallpaper(for: DisplayID(id), persist: true)
+        if coordinator.renderersByDisplay.isEmpty { coordinator.stop() }
+    }
+
+    public func stopAllWallpapers() async {
+        for display in coordinator.windowManager.displays { coordinator.unloadWallpaper(for: display.id) }
+        coordinator.stop()
+        _ = try? coordinator.configStore?.update { $0.activeWallpapersByDisplay.removeAll() }
+    }
+
+    public func updateUserProperties(_ properties: [String: UserPropertyValue], forWallpaper wallpaperID: String,
+                                     onDisplay displayID: String?) async {
+        for (id, wallpaper) in coordinator.wallpaperIDsByDisplay
+        where wallpaper == wallpaperID && (displayID == nil || displayID == id.description) {
+            coordinator.updateUserProperties(properties, for: id)
+        }
+    }
+
+    public func setPaused(_ paused: Bool) async { isPaused = paused; coordinator.setUserPaused(paused) }
+    public func setMuted(_ muted: Bool) async { isMuted = muted; coordinator.setUserMuted(muted) }
+    public func applyPowerPolicy(_ policy: PowerPolicy) async { coordinator.updatePowerPolicy(policy, persist: true) }
+    public func currentMetrics() async -> PerformanceMetrics { coordinator.currentMetrics() }
+}
+
+/// Configuration-only fallback for processes without a graphical login session.
 @MainActor
 public final class DefaultWallpaperRuntimeBridge: WallpaperRuntimeBridge {
     private let configStore: KabeConfigStore?
@@ -119,17 +184,13 @@ public final class DefaultWallpaperRuntimeBridge: WallpaperRuntimeBridge {
     private var muted = false
     private var powerPolicy: PowerPolicy
 
-    private var lastCPUSampleTime: TimeInterval
-    private var lastCPUTotalSeconds: Double
-    private var cachedCPUPercent: Double = 0
+    private let telemetry = TelemetryCollector()
 
     public init(configStore: KabeConfigStore?) {
         self.configStore = configStore
         let config = configStore?.configuration ?? KabeConfiguration()
         self.activeByDisplay = config.activeWallpapersByDisplay
         self.powerPolicy = config.powerPolicy
-        self.lastCPUSampleTime = ProcessInfo.processInfo.systemUptime
-        self.lastCPUTotalSeconds = Self.readProcessCPUTimeSeconds()
     }
 
     public var isPaused: Bool { paused }
@@ -196,79 +257,6 @@ public final class DefaultWallpaperRuntimeBridge: WallpaperRuntimeBridge {
     }
 
     public func currentMetrics() async -> PerformanceMetrics {
-        let memoryMB = Self.readProcessMemoryMB()
-        let cpuPercent = sampleCPUPercent()
-        let hasActive = !activeByDisplay.isEmpty
-
-        let playbackState: PlaybackState
-        if !hasActive {
-            playbackState = .stopped
-        } else if paused {
-            playbackState = .pausedByUser
-        } else if ProcessInfo.processInfo.isLowPowerModeEnabled && powerPolicy.lowPowerModeAction == .pause {
-            playbackState = .pausedByBattery
-        } else {
-            playbackState = .playing
-        }
-
-        let effectiveFPS: Double
-        switch playbackState {
-        case .playing:
-            if ProcessInfo.processInfo.isLowPowerModeEnabled && powerPolicy.lowPowerModeAction == .throttleFPS {
-                effectiveFPS = Double(max(1, min(powerPolicy.targetFPS, powerPolicy.batteryFPS)))
-            } else {
-                effectiveFPS = Double(max(1, powerPolicy.targetFPS))
-            }
-        default:
-            effectiveFPS = 0
-        }
-
-        let frameMs = effectiveFPS > 0 ? 1000.0 / effectiveFPS : 0
-        return PerformanceMetrics(
-            fps: effectiveFPS,
-            frameTimeMsP50: frameMs,
-            frameTimeMsP95: frameMs > 0 ? frameMs * 1.08 : 0,
-            cpuUsagePercent: cpuPercent,
-            memoryMB: memoryMB,
-            activePlaybackState: playbackState
-        )
-    }
-
-    private func sampleCPUPercent() -> Double {
-        let now = ProcessInfo.processInfo.systemUptime
-        let elapsed = now - lastCPUSampleTime
-        guard elapsed >= 0.25 else { return cachedCPUPercent }
-        let currentCPU = Self.readProcessCPUTimeSeconds()
-        let deltaCPU = max(0, currentCPU - lastCPUTotalSeconds)
-        lastCPUSampleTime = now
-        lastCPUTotalSeconds = currentCPU
-        cachedCPUPercent = min(100.0 * Double(ProcessInfo.processInfo.activeProcessorCount), (deltaCPU / elapsed) * 100.0)
-        return cachedCPUPercent
-    }
-
-    private static func readProcessMemoryMB() -> Double {
-        var info = mach_task_basic_info()
-        var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<integer_t>.size)
-        let result = withUnsafeMutablePointer(to: &info) { ptr in
-            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
-                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), intPtr, &count)
-            }
-        }
-        guard result == KERN_SUCCESS else { return 0 }
-        return Double(info.resident_size) / (1024.0 * 1024.0)
-    }
-
-    private static func readProcessCPUTimeSeconds() -> Double {
-        var info = task_thread_times_info_data_t()
-        var count = mach_msg_type_number_t(MemoryLayout<task_thread_times_info_data_t>.size / MemoryLayout<integer_t>.size)
-        let result = withUnsafeMutablePointer(to: &info) { ptr in
-            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
-                task_info(mach_task_self_, task_flavor_t(TASK_THREAD_TIMES_INFO), intPtr, &count)
-            }
-        }
-        guard result == KERN_SUCCESS else { return 0 }
-        let user = Double(info.user_time.seconds) + Double(info.user_time.microseconds) / 1_000_000.0
-        let sys = Double(info.system_time.seconds) + Double(info.system_time.microseconds) / 1_000_000.0
-        return user + sys
+        telemetry.metrics()
     }
 }
