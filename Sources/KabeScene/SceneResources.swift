@@ -100,6 +100,8 @@ final class SceneResources {
     private var textures: [String: AnimatedTexture] = [:], models: [MeshKey: SceneModel] = [:]
     private struct JSONKey: Hashable { let layer: Int; let effect: ObjectIdentifier?; let path: String }
     private var documents: [JSONKey: SceneBag] = [:]
+    private var vfsExistsCache: [String: Bool] = [:]
+    private var resolvedPathCache: [String: String] = [:]
 
     init(device: any MTLDevice, vfs: any VirtualFileSystem, bridge: SceneScriptBridge) {
         self.device = device; self.bridge = bridge
@@ -140,12 +142,24 @@ final class SceneResources {
         }
         return result
     }
+    func vfsExistsCached(_ path: String) -> Bool {
+        if let hit = vfsExistsCache[path] { return hit }
+        let found = vfs.exists(path)
+        vfsExistsCache[path] = found
+        return found
+    }
+    func resolveFirstCached(_ candidates: [String], key: String) -> String? {
+        if let hit = resolvedPathCache[key] { return hit.isEmpty ? nil : hit }
+        let found = candidates.first(where: vfsExistsCached)
+        resolvedPathCache[key] = found ?? ""
+        return found
+    }
     func texture(_ name: String, at time: Double = 0) throws -> SceneTexture {
         try sequence(name).sample(time)
     }
     func sequence(_ name: String) throws -> AnimatedTexture {
         if let cached = textures[name] { return cached }
-        let directPath = [name, "materials/\(name)", "materials/\(name).tex", "\(name).tex"].first(where: vfs.exists)
+        let directPath = resolveFirstCached([name, "materials/\(name)", "materials/\(name).tex", "\(name).tex"], key: "tex:\(name)")
         let path: String
         if let directPath {
             path = directPath
@@ -298,7 +312,7 @@ extension SceneResources {
     }
     func passes(material: String?, defaultShader: String, layer: SceneLayer, effect: SceneEffect? = nil) throws -> [ScenePass] {
         guard let material, !material.isEmpty else { return [.init(shader: defaultShader)] }
-        let path = [material, "materials/\(material).json"].first(where: vfs.exists) ?? material
+        let path = resolveFirstCached([material, "materials/\(material).json"], key: "mat:\(material)") ?? material
         let definitions = try json(path, layer: layer, effect: effect).fields.entries("passes")
         guard !definitions.isEmpty else { throw KabeError.invalidFormat("No passes in \(path)") }
         return definitions.map {
@@ -306,7 +320,7 @@ extension SceneResources {
         }
     }
     func effects(_ effect: SceneEffect, layer: SceneLayer) throws -> [ScenePass] {
-        let file = effect.bag.get("file", ""), path = vfs.exists(file) ? file : "effects/\(file)/effect.json"
+        let file = effect.bag.get("file", ""), path = vfsExistsCached(file) ? file : "effects/\(file)/effect.json"
         let definition = try json(path, layer: layer, effect: effect).fields
         let entries = definition.entries("passes")
         let overrides = effect.bag.fields.entries("passes")

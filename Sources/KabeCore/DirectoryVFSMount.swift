@@ -36,7 +36,11 @@ public struct DirectoryVFSMount: VFSMount {
     }
 
     public func exists(_ normalizedPath: String) -> Bool {
-        resolveFile(normalizedPath) != nil
+        guard let normalized = VFSPath.strictNormalize(normalizedPath), !normalized.isEmpty else { return false }
+        if files[normalized] != nil || lowercaseIndex[normalized.lowercased()] != nil {
+            return true
+        }
+        return resolveDynamically(normalized) != nil
     }
 
     public func readData(_ normalizedPath: String) throws -> Data {
