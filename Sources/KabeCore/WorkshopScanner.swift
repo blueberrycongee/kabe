@@ -304,7 +304,71 @@ public struct WorkshopScanner: Sendable {
         var roots = [primarySteamRoot]
         let libraryFoldersURL = appendingPathComponents(["steamapps", "libraryfolders.vdf"], to: primarySteamRoot, isDirectory: false)
         roots.append(contentsOf: parseLibraryFolders(at: libraryFoldersURL))
+        roots.append(contentsOf: compatibilitySteamLibraryRoots(homeDirectory: homeDirectory))
+        roots.append(contentsOf: externalSteamLibraryRoots())
         return deduplicatedURLs(roots)
+    }
+
+    private static func compatibilitySteamLibraryRoots(homeDirectory: URL) -> [URL] {
+        let bottleParents = [
+            appendingPathComponents(["Library", "Application Support", "CrossOver", "Bottles"], to: homeDirectory, isDirectory: true),
+            appendingPathComponents(["Library", "Containers", "com.isaacmarovitz.Whisky", "Bottles"], to: homeDirectory, isDirectory: true),
+            appendingPathComponents(["Library", "Containers", "com.franke.Whisky", "Bottles"], to: homeDirectory, isDirectory: true),
+            appendingPathComponents(["Parallels"], to: homeDirectory, isDirectory: true),
+            appendingPathComponents(["Library", "Parallels"], to: homeDirectory, isDirectory: true),
+        ]
+
+        var roots: [URL] = []
+        for parent in bottleParents {
+            for bottle in directSubdirectories(of: parent) {
+                for steamPath in [
+                    ["drive_c", "Program Files (x86)", "Steam"],
+                    ["drive_c", "Program Files", "Steam"],
+                ] {
+                    let candidate = appendingPathComponents(steamPath, to: bottle, isDirectory: true)
+                    if isDirectory(candidate) {
+                        roots.append(candidate)
+                    }
+                }
+            }
+        }
+        return deduplicatedURLs(roots)
+    }
+
+    static func externalSteamLibraryRoots(
+        volumesDirectory: URL = URL(fileURLWithPath: "/Volumes", isDirectory: true)
+    ) -> [URL] {
+        var roots: [URL] = []
+        for volume in directSubdirectories(of: volumesDirectory) {
+            if isDirectory(volume.appendingPathComponent("steamapps", isDirectory: true)) {
+                roots.append(volume)
+            }
+            for folderName in ["SteamLibrary", "Steam", "steam"] {
+                let candidate = volume.appendingPathComponent(folderName, isDirectory: true)
+                if isDirectory(candidate) {
+                    roots.append(candidate)
+                }
+            }
+        }
+        return deduplicatedURLs(roots)
+    }
+
+    private static func directSubdirectories(of directory: URL) -> [URL] {
+        guard let children = try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+        return children.compactMap { child in
+            guard let values = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                  values.isDirectory == true,
+                  values.isSymbolicLink != true else {
+                return nil
+            }
+            return child.standardizedFileURL
+        }
     }
 
     private static func parseLibraryFolders(at fileURL: URL) -> [URL] {
