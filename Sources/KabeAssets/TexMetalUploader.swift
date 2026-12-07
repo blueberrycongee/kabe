@@ -151,8 +151,105 @@ public enum TexMetalUploader: Sendable {
         }
     }
 
+    private enum RGBAChannelCompression: Equatable {
+        case opaqueGrayscale
+        case uniformAlphaGrayscale
+        case twoChannelRG
+
+        var pixelFormat: MTLPixelFormat {
+            switch self {
+            case .opaqueGrayscale, .uniformAlphaGrayscale: .r8Unorm
+            case .twoChannelRG: .rg8Unorm
+            }
+        }
+        var bytesPerPixel: Int {
+            switch self {
+            case .opaqueGrayscale, .uniformAlphaGrayscale: 1
+            case .twoChannelRG: 2
+            }
+        }
+        var swizzle: MTLTextureSwizzleChannels {
+            switch self {
+            case .opaqueGrayscale:
+                MTLTextureSwizzleChannels(red: .red, green: .red, blue: .red, alpha: .one)
+            case .uniformAlphaGrayscale:
+                MTLTextureSwizzleChannels(red: .red, green: .red, blue: .red, alpha: .red)
+            case .twoChannelRG:
+                MTLTextureSwizzleChannels(red: .red, green: .green, blue: .zero, alpha: .one)
+            }
+        }
+    }
+
+    @inline(__always)
+    private static func rgbaBytes(_ base: UnsafeRawPointer, pixelIndex: Int) -> (r: UInt8, g: UInt8, b: UInt8, a: UInt8) {
+        #if _endian(little)
+        let pixel = base.loadUnaligned(fromByteOffset: pixelIndex * 4, as: UInt32.self)
+        return (
+            UInt8(truncatingIfNeeded: pixel), UInt8(truncatingIfNeeded: pixel >> 8),
+            UInt8(truncatingIfNeeded: pixel >> 16), UInt8(truncatingIfNeeded: pixel >> 24)
+        )
+        #else
+        let offset = pixelIndex * 4
+        return (
+            base.load(fromByteOffset: offset, as: UInt8.self), base.load(fromByteOffset: offset + 1, as: UInt8.self),
+            base.load(fromByteOffset: offset + 2, as: UInt8.self), base.load(fromByteOffset: offset + 3, as: UInt8.self)
+        )
+        #endif
+    }
+
+    private static func classifyRGBA8888(_ data: Data) -> RGBAChannelCompression? {
+        var opaqueGrayscale = true, uniformAlphaGrayscale = true, twoChannelRG = true
+        data.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { return }
+            let count = bytes.count / 4
+            var index = 0
+            while index < count && (opaqueGrayscale || uniformAlphaGrayscale || twoChannelRG) {
+                let pixel = rgbaBytes(base, pixelIndex: index)
+                opaqueGrayscale = opaqueGrayscale && pixel.r == pixel.g && pixel.g == pixel.b && pixel.a == 255
+                uniformAlphaGrayscale = uniformAlphaGrayscale && pixel.r == pixel.g && pixel.g == pixel.b && pixel.a == pixel.r
+                twoChannelRG = twoChannelRG && pixel.b == 0 && pixel.a == 255
+                index += 1
+            }
+        }
+        if opaqueGrayscale { return .opaqueGrayscale }
+        if uniformAlphaGrayscale { return .uniformAlphaGrayscale }
+        return twoChannelRG ? .twoChannelRG : nil
+    }
+
+    private static func consistentRGBAChannelCompression(for mips: [TexMipmap]) -> RGBAChannelCompression? {
+        var compression: RGBAChannelCompression?
+        for mip in mips {
+            guard let candidate = classifyRGBA8888(mip.data) else { return nil }
+            if let compression, compression != candidate { return nil }
+            compression = candidate
+        }
+        return compression
+    }
+
+    private static func packRGBA8888(_ data: Data, compression: RGBAChannelCompression) -> Data {
+        let count = data.count / 4
+        var out = Data(count: count * compression.bytesPerPixel)
+        out.withUnsafeMutableBytes { dstBytes in
+            data.withUnsafeBytes { srcBytes in
+                guard let dst = dstBytes.baseAddress, let src = srcBytes.baseAddress else { return }
+                for index in 0..<count {
+                    let pixel = rgbaBytes(src, pixelIndex: index)
+                    switch compression {
+                    case .opaqueGrayscale, .uniformAlphaGrayscale:
+                        dst.storeBytes(of: pixel.r, toByteOffset: index, as: UInt8.self)
+                    case .twoChannelRG:
+                        dst.storeBytes(of: pixel.r, toByteOffset: index * 2, as: UInt8.self)
+                        dst.storeBytes(of: pixel.g, toByteOffset: index * 2 + 1, as: UInt8.self)
+                    }
+                }
+            }
+        }
+        return out
+    }
+
     public static func upload(
-        _ file: TexFile, imageIndex: Int = 0, device: any MTLDevice, maxDimension: Int? = nil
+        _ file: TexFile, imageIndex: Int = 0, device: any MTLDevice, maxDimension: Int? = nil,
+        allowChannelCompression: Bool = false
     ) throws -> any MTLTexture {
         guard file.embeddedVideoData == nil, file.images.indices.contains(imageIndex),
               let first = file.images[imageIndex].first else { throw KabeError.invalidFormat("Not a texture image") }
@@ -200,16 +297,28 @@ public enum TexMetalUploader: Sendable {
             }
             uploadMips.append(TexMipmap(width: width, height: height, data: data))
         }
-        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format.metalPixelFormat,
+        let channelCompression =
+            allowChannelCompression && format == .rgba8888 ? consistentRGBAChannelCompression(for: uploadMips) : nil
+        if let channelCompression {
+            for index in uploadMips.indices {
+                let mip = uploadMips[index]
+                uploadMips[index] = TexMipmap(
+                    width: mip.width, height: mip.height, data: packRGBA8888(mip.data, compression: channelCompression))
+            }
+        }
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: channelCompression?.pixelFormat ?? format.metalPixelFormat,
                                                          width: baseWidth, height: baseHeight, mipmapped: false)
         d.mipmapLevelCount = uploadMips.count
         d.storageMode = device.hasUnifiedMemory ? .shared : .managed
         d.usage = .shaderRead
+        if let channelCompression { d.swizzle = channelCompression.swizzle }
         guard let texture = device.makeTexture(descriptor: d) else { throw KabeError.metalUnavailable }
         for (i, mip) in uploadMips.enumerated() {
             mip.data.withUnsafeBytes {
+                let rowBytes =
+                    channelCompression.map { $0.bytesPerPixel * mip.width } ?? uploadRowBytes(format, width: mip.width)
                 texture.replace(region: MTLRegionMake2D(0, 0, mip.width, mip.height), mipmapLevel: i,
-                                withBytes: $0.baseAddress!, bytesPerRow: uploadRowBytes(format, width: mip.width))
+                                withBytes: $0.baseAddress!, bytesPerRow: rowBytes)
             }
         }
         return texture

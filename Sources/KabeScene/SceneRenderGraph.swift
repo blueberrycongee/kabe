@@ -11,6 +11,7 @@ import simd
 final class SceneTargetPool: Sendable {
     typealias List = [any MTLTexture]
     struct Completed: @unchecked Sendable { let width, height: Int; let textures: List }
+    private static let retainedFrameSetLimit = 2
     private let storage = Mutex<[Completed]>([])
     func acquire(width: Int, height: Int) -> List {
         storage.withLock {
@@ -18,7 +19,15 @@ final class SceneTargetPool: Sendable {
             return $0.popLast()?.textures ?? []
         }
     }
-    func recycle(_ completed: Completed) { storage.withLock { if $0.count < 2 { $0.append(completed) } } }
+    func recycle(_ completed: Completed) {
+        storage.withLock {
+            var seen = Set<ObjectIdentifier>()
+            let textures = completed.textures.filter { seen.insert(ObjectIdentifier($0)).inserted }
+            guard !textures.isEmpty else { return }
+            $0.append(Completed(width: completed.width, height: completed.height, textures: textures))
+            if $0.count > Self.retainedFrameSetLimit { $0.removeFirst($0.count - Self.retainedFrameSetLimit) }
+        }
+    }
     func clear() { storage.withLock { $0.removeAll() } }
 }
 
@@ -103,7 +112,8 @@ final class SceneRenderGraph {
             return free.remove(at: i)
         }
         let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: w, height: h, mipmapped: false)
-        d.storageMode = .private; d.usage = depth ? [.renderTarget] : [.shaderRead, .renderTarget]
+        d.storageMode = depth && gpu.device.supportsFamily(.apple1) ? .memoryless : .private
+        d.usage = depth ? [.renderTarget] : [.shaderRead, .renderTarget]
         guard let t = gpu.device.makeTexture(descriptor: d) else {
             throw KabeError.resourceLimitExceeded("Render graph \(w)x\(h)")
         }
@@ -129,7 +139,8 @@ final class SceneRenderGraph {
         let d = descriptor(target, MTLClearColorMake(0, 0, 0, 0), load: load)
         if let depth {
             d.depthAttachment.texture = depth; d.depthAttachment.loadAction = load ? .load : .clear
-            d.depthAttachment.storeAction = .store; d.depthAttachment.clearDepth = 1
+            d.depthAttachment.storeAction = depth.storageMode == .memoryless ? .dontCare : .store
+            d.depthAttachment.clearDepth = 1
         }
         guard let e = commands.makeRenderCommandEncoder(descriptor: d) else { throw KabeError.metalUnavailable }
         activeEncoder = e; activeTargetID = targetID; activeDepthID = depthID

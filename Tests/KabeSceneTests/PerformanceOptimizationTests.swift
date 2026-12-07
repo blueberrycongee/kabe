@@ -66,4 +66,84 @@ import Testing
         #expect(r.renderer.particleCount(layerID: 7) == 90)
         #expect(pixels.contains { $0 > 0 })
     }
+
+    @Test func hardwareSwizzledTexturesSampleBitExactlyThroughScenePipeline() async throws {
+        struct Case {
+            let rgba: [UInt8]
+            let format: MTLPixelFormat
+            let expected: SIMD3<Int>
+            let probesAlpha: Bool
+        }
+        let cases = [
+            Case(rgba: [96, 96, 96, 255], format: .r8Unorm, expected: [96, 96, 96], probesAlpha: false),
+            Case(rgba: [128, 128, 128, 128], format: .r8Unorm, expected: [128, 128, 128], probesAlpha: true),
+            Case(rgba: [30, 200, 0, 255], format: .rg8Unorm, expected: [30, 200, 0], probesAlpha: false),
+            Case(rgba: [30, 200, 10, 255], format: .rgba8Unorm, expected: [30, 200, 10], probesAlpha: false)
+        ]
+        for testCase in cases {
+            let scene = KabeSceneTests()
+            let tex = try TexWriter.write(
+                format: .rgba8888, images: [[TexMipmap(width: 1, height: 1, data: Data(testCase.rgba))]],
+                flags: [.clampUVs, .noInterpolation])
+            let sampled = testCase.probesAlpha ? "vec3(c.a)" : "c.rgb"
+            let fragment = """
+                uniform sampler2D g_Texture0; varying vec2 uv;
+                void main(){vec4 c=texSample2D(g_Texture0,uv);gl_FragColor=vec4(\(sampled),1.0);}
+                """
+            let r = try await scene.headless(scene.wallpaper(
+                [["id": 1, "image": "probe.tex", "material": "materials/probe.json", "size": "96 64", "origin": "48 32 0"]],
+                files: [
+                    "materials/probe.tex": tex,
+                    "materials/probe.json": scene.data(["passes": [["shader": "probe"]]]),
+                    "shaders/probe.frag": Data(fragment.utf8),
+                    "shaders/probe.vert": Data("""
+                        attribute vec3 a_Position; attribute vec2 a_TexCoord; varying vec2 uv;
+                        void main(){gl_Position=vec4(a_Position,1);uv=a_TexCoord;}
+                        """.utf8)
+                ]))
+            let uploaded = try r.renderer.assets.sequence("probe.tex").images[0].texture
+            #expect(uploaded.pixelFormat == testCase.format)
+            #expect(scene.rgb(try scene.pixels(r), 48, 32) == testCase.expected)
+        }
+    }
+
+    @Test func appleSiliconDepthTargetsAreMemorylessAndLDRColorTargetsStayCompact() async throws {
+        let scene = KabeSceneTests()
+        let r = try await scene.headless(scene.wallpaper([]))
+        guard let queue = r.renderer.device.makeCommandQueue(), let commands = queue.makeCommandBuffer() else { return }
+        let graph = SceneRenderGraph(
+            commands: commands, gpu: r.renderer.gpu, assets: r.renderer.assets, pool: SceneTargetPool(),
+            width: 32, height: 32, colorFormat: .rgba8Unorm, globals: r.renderer.frame)
+        let depth = try graph.take(depth: true)
+        #expect(depth.pixelFormat == .depth32Float)
+        #expect(depth.storageMode == (r.renderer.device.supportsFamily(.apple1) ? .memoryless : .private))
+        let color = try graph.take()
+        #expect(color.pixelFormat == .rgba8Unorm)
+        graph.give(depth); graph.give(color); graph.finish()
+        commands.commit()
+    }
+
+    @Test func targetPoolDeduplicatesTexturesAndEvictsOldestFrameSets() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: 8, height: 8, mipmapped: false)
+        descriptor.storageMode = .private; descriptor.usage = [.renderTarget, .shaderRead]
+        func texture() throws -> any MTLTexture { try #require(device.makeTexture(descriptor: descriptor)) }
+
+        let dedupePool = SceneTargetPool()
+        let a = try texture(), b = try texture()
+        dedupePool.recycle(.init(width: 16, height: 16, textures: [a, a, b]))
+        let deduped = dedupePool.acquire(width: 16, height: 16)
+        #expect(deduped.count == 2)
+
+        let evictionPool = SceneTargetPool()
+        let first = try texture(), second = try texture(), third = try texture()
+        evictionPool.recycle(.init(width: 16, height: 16, textures: [first]))
+        evictionPool.recycle(.init(width: 16, height: 16, textures: [second]))
+        evictionPool.recycle(.init(width: 16, height: 16, textures: [third]))
+        let newest = evictionPool.acquire(width: 16, height: 16)
+        let older = evictionPool.acquire(width: 16, height: 16)
+        #expect(newest.count == 1 && ObjectIdentifier(newest[0]) == ObjectIdentifier(third))
+        #expect(older.count == 1 && ObjectIdentifier(older[0]) == ObjectIdentifier(second))
+        #expect(evictionPool.acquire(width: 16, height: 16).isEmpty)
+    }
 }
