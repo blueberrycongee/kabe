@@ -4,6 +4,7 @@ import KabeCore
 import KabeVideo
 import Metal
 import MetalKit
+import QuartzCore
 
 private struct VideoRenderUniforms {
     var scaleX: Float
@@ -21,10 +22,21 @@ private final class VideoMetalView: MTKView {
     private(set) var pipelineState: (any MTLRenderPipelineState)?
     private let commandQueue: (any MTLCommandQueue)?
     private let dummyTexture: (any MTLTexture)?
+    private let inFlightSemaphore = DispatchSemaphore(value: 2)
     private(set) var shaderCompilationError: String?
+    private(set) var redrawRequestCount = 0
 
-    var scalingMode: VideoScalingMode = .fit
+    var scalingMode: VideoScalingMode = .fit {
+        didSet {
+            if scalingMode != oldValue {
+                requestRedraw()
+            }
+        }
+    }
     private var currentFrame: VideoFrame?
+    private var redrawPending = false
+    private var redrawSuppressed = false
+    private var hasCompletedInitialization = false
 
     override init(frame frameRect: CGRect, device: (any MTLDevice)?) {
         commandQueue = device?.makeCommandQueue()
@@ -37,11 +49,16 @@ private final class VideoMetalView: MTKView {
         framebufferOnly = true
         layer?.isOpaque = false
         layer?.backgroundColor = NSColor.clear.cgColor
+        if let metalLayer = layer as? CAMetalLayer {
+            metalLayer.maximumDrawableCount = 2
+            metalLayer.allowsNextDrawableTimeout = true
+        }
         clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         preferredFramesPerSecond = 60
-        enableSetNeedsDisplay = false
-        isPaused = false
+        enableSetNeedsDisplay = true
+        isPaused = true
         compilePipeline()
+        hasCompletedInitialization = true
     }
 
     required init(coder: NSCoder) {
@@ -50,24 +67,72 @@ private final class VideoMetalView: MTKView {
 
     override var isOpaque: Bool { false }
 
+    var hasPendingRedraw: Bool {
+        redrawPending
+    }
+
     func updateFrame(_ frame: VideoFrame) {
         currentFrame = frame
+        requestRedraw()
     }
 
     func clearFrame() {
         currentFrame = nil
     }
 
+    func setRedrawSuppressed(_ suppressed: Bool) {
+        guard redrawSuppressed != suppressed else { return }
+        redrawSuppressed = suppressed
+        if !suppressed {
+            requestRedraw()
+        }
+    }
+
+    func teardownView() {
+        redrawSuppressed = true
+        redrawPending = false
+        currentFrame = nil
+        releaseDrawables()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        requestRedraw()
+    }
+
+    override func setBoundsSize(_ newSize: NSSize) {
+        super.setBoundsSize(newSize)
+        requestRedraw()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        requestRedraw()
+    }
+
+    private func requestRedraw() {
+        guard hasCompletedInitialization, !redrawSuppressed, !redrawPending else { return }
+        redrawPending = true
+        redrawRequestCount += 1
+        setNeedsDisplay(bounds)
+    }
+
     override func draw(_ dirtyRect: NSRect) {
-        guard !isPaused,
-              let commandQueue,
+        redrawPending = false
+        guard inFlightSemaphore.wait(timeout: .now()) == .success else { return }
+        guard let commandQueue,
               let pipelineState,
               let renderPassDescriptor = currentRenderPassDescriptor,
               let drawable = currentDrawable,
               let commandBuffer = commandQueue.makeCommandBuffer(),
               let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
+            inFlightSemaphore.signal()
             super.draw(dirtyRect)
             return
+        }
+        let semaphore = inFlightSemaphore
+        commandBuffer.addCompletedHandler { _ in
+            semaphore.signal()
         }
 
         encoder.setRenderPipelineState(pipelineState)
@@ -226,7 +291,7 @@ private final class VideoMetalView: MTKView {
 
 /// Hardware-decoded video wallpaper surface backed by `VideoWallpaperController` and Metal.
 /// Frame textures produced through `CVMetalTextureCache` are bound directly; no pixel copy is
-/// performed. Pause cancels both video decode callbacks and MTKView display-link rendering.
+/// performed. The view is demand-driven: it only redraws for newly decoded frames or surface changes.
 @MainActor
 public final class VideoDesktopRenderer: DesktopSurfaceRenderer {
     public let controller: VideoWallpaperController
@@ -245,6 +310,7 @@ public final class VideoDesktopRenderer: DesktopSurfaceRenderer {
         controller = VideoWallpaperController(configuration: configuration, ffmpegPath: ffmpegPath)
         if let device = MTLCreateSystemDefaultDevice() {
             let metalView = VideoMetalView(frame: frame, device: device)
+            metalView.scalingMode = configuration.scalingMode
             self.metalView = metalView
             self.view = metalView
         } else {
@@ -263,6 +329,14 @@ public final class VideoDesktopRenderer: DesktopSurfaceRenderer {
     }
 
     public var isPaused: Bool { paused }
+
+    var redrawRequestCountForTesting: Int {
+        metalView?.redrawRequestCount ?? 0
+    }
+
+    var hasPendingRedrawForTesting: Bool {
+        metalView?.hasPendingRedraw ?? false
+    }
 
     public func load(url: URL, autoPlay: Bool = true) throws {
         try controller.load(url: url)
@@ -285,20 +359,21 @@ public final class VideoDesktopRenderer: DesktopSurfaceRenderer {
         self.paused = paused
         if paused {
             controller.pause()
-            metalView?.isPaused = true
-            metalView?.enableSetNeedsDisplay = true
+            metalView?.setRedrawSuppressed(true)
         } else {
-            metalView?.enableSetNeedsDisplay = false
-            metalView?.isPaused = false
             if hasLoadedVideo {
                 try? controller.resume()
             }
+            metalView?.setRedrawSuppressed(false)
         }
     }
 
     public func setTargetFPS(_ fps: Int) {
         targetFPS = max(1, fps)
         metalView?.preferredFramesPerSecond = targetFPS
+        var configuration = controller.configuration
+        configuration.maxFPS = targetFPS
+        controller.updateConfiguration(configuration)
     }
 
     public func updateUserProperties(_ properties: [String: UserPropertyValue]) {
@@ -322,9 +397,7 @@ public final class VideoDesktopRenderer: DesktopSurfaceRenderer {
     public func teardown() {
         controller.onFrame = nil
         controller.stop()
-        metalView?.clearFrame()
-        metalView?.isPaused = true
-        metalView?.enableSetNeedsDisplay = true
+        metalView?.teardownView()
         view.removeFromSuperview()
     }
 }

@@ -25,6 +25,7 @@ public struct VideoPlaybackConfig: Codable, Sendable, Equatable {
     public var isMuted: Bool
     public var scalingMode: VideoScalingMode
     public var preferredColorSpace: VideoColorSpace
+    public var maxFPS: Int
 
     public init(
         loop: Bool = true,
@@ -32,7 +33,8 @@ public struct VideoPlaybackConfig: Codable, Sendable, Equatable {
         volume: Float = 1,
         isMuted: Bool = false,
         scalingMode: VideoScalingMode = .fit,
-        preferredColorSpace: VideoColorSpace = .automatic
+        preferredColorSpace: VideoColorSpace = .automatic,
+        maxFPS: Int = 60
     ) {
         self.loop = loop
         self.playbackRate = playbackRate
@@ -40,6 +42,20 @@ public struct VideoPlaybackConfig: Codable, Sendable, Equatable {
         self.isMuted = isMuted
         self.scalingMode = scalingMode
         self.preferredColorSpace = preferredColorSpace
+        self.maxFPS = max(1, maxFPS)
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            loop: try container.decodeIfPresent(Bool.self, forKey: .loop) ?? true,
+            playbackRate: try container.decodeIfPresent(Float.self, forKey: .playbackRate) ?? 1,
+            volume: try container.decodeIfPresent(Float.self, forKey: .volume) ?? 1,
+            isMuted: try container.decodeIfPresent(Bool.self, forKey: .isMuted) ?? false,
+            scalingMode: try container.decodeIfPresent(VideoScalingMode.self, forKey: .scalingMode) ?? .fit,
+            preferredColorSpace: try container.decodeIfPresent(VideoColorSpace.self, forKey: .preferredColorSpace) ?? .automatic,
+            maxFPS: try container.decodeIfPresent(Int.self, forKey: .maxFPS) ?? 60
+        )
     }
 }
 

@@ -27,9 +27,17 @@ public final class WebWallpaperEngine: NSObject {
 
     /// Maximum number of audio spectrum evaluations per second. Set to 0 to disable throttling.
     public var audioSpectrumFrameRateLimit: Int = 30
+    /// Maximum number of mousemove DOM dispatches per second. Set to 0 to disable throttling.
+    public var pointerFrameRateLimit: Int = 30
 
     private var lastAudioPushTimestamp: TimeInterval?
+    private var lastAudioWasSilent = false
+    private var lastPointerPushTimestamp: TimeInterval?
+    private var lastPointerPoint: CGPoint?
     private var pointerLeftDown = false
+
+    public private(set) var audioPushCountForTesting: Int = 0
+    public private(set) var pointerMovePushCountForTesting: Int = 0
 
     public init(
         frame: CGRect = .zero,
@@ -159,13 +167,18 @@ public final class WebWallpaperEngine: NSObject {
 
     /// Pushes Wallpaper Engine's 128-bin format: left 64 followed by right 64.
     /// No JavaScript is evaluated while paused, so audio visualization does not keep a paused page awake.
+    /// Consecutive silent frames are skipped after sending one zero-spectrum frame so visualizers settle at 0% IPC cost.
     public func pushAudioSpectrum(_ spectrum128: [Float], timestamp: TimeInterval = CACurrentMediaTime()) {
         guard !isPaused, !isTornDown else { return }
+        let isSilent = spectrum128.prefix(128).allSatisfy { !$0.isFinite || abs($0) < 1e-4 }
+        if isSilent && lastAudioWasSilent { return }
         if audioSpectrumFrameRateLimit > 0, let lastAudioPushTimestamp {
             let minimumInterval = 1.0 / Double(max(1, audioSpectrumFrameRateLimit))
             guard timestamp - lastAudioPushTimestamp >= minimumInterval else { return }
         }
         lastAudioPushTimestamp = timestamp
+        lastAudioWasSilent = isSilent
+        audioPushCountForTesting += 1
         evaluate(WebWallpaperBridge.audioSpectrumScript(spectrum128))
     }
 
@@ -175,18 +188,37 @@ public final class WebWallpaperEngine: NSObject {
 
     /// Updates pointer state and synthesizes DOM events. `normalized` uses bottom-left-origin
     /// display coordinates; the JavaScript bridge converts them into top-left DOM coordinates.
-    public func updatePointer(normalized: CGPoint, leftDown: Bool) {
+    public func updatePointer(normalized: CGPoint, leftDown: Bool, timestamp: TimeInterval = CACurrentMediaTime()) {
         guard !isPaused, !isTornDown else { return }
         let point = CGPoint(
             x: min(1, max(0, normalized.x)),
             y: min(1, max(0, normalized.y))
         )
+        let buttonChanged = leftDown != pointerLeftDown
         defer {
             pointerLeftDown = leftDown
         }
 
-        evaluate(WebWallpaperBridge.pointerEventScript(kind: .mousemove, normalizedX: point.x, normalizedY: point.y, leftDown: leftDown))
-        if leftDown != pointerLeftDown {
+        let movedSignificantly: Bool
+        if let last = lastPointerPoint {
+            movedSignificantly = abs(point.x - last.x) >= 0.0005 || abs(point.y - last.y) >= 0.0005
+        } else {
+            movedSignificantly = true
+        }
+        let withinRateLimit: Bool
+        if pointerFrameRateLimit > 0, let lastTimestamp = lastPointerPushTimestamp {
+            withinRateLimit = (timestamp - lastTimestamp) >= (1.0 / Double(max(1, pointerFrameRateLimit)))
+        } else {
+            withinRateLimit = true
+        }
+
+        if buttonChanged || (movedSignificantly && withinRateLimit) {
+            lastPointerPoint = point
+            lastPointerPushTimestamp = timestamp
+            pointerMovePushCountForTesting += 1
+            evaluate(WebWallpaperBridge.pointerEventScript(kind: .mousemove, normalizedX: point.x, normalizedY: point.y, leftDown: leftDown))
+        }
+        if buttonChanged {
             evaluate(WebWallpaperBridge.pointerEventScript(
                 kind: leftDown ? .mousedown : .mouseup,
                 normalizedX: point.x,
@@ -245,6 +277,7 @@ public final class WebWallpaperEngine: NSObject {
         guard !isTornDown else { return }
         isTornDown = true
         webView.stopLoading()
+        webView.loadHTMLString("", baseURL: nil)
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
         webView.configuration.userContentController.removeAllUserScripts()

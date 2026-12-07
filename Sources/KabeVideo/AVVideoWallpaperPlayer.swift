@@ -97,12 +97,16 @@ public final class AVVideoWallpaperPlayer: VideoFrameSource, @unchecked Sendable
 
     public func updateConfiguration(_ configuration: VideoPlaybackConfig) {
         lock.lock()
+        let fpsChanged = configurationStorage.maxFPS != configuration.maxFPS
         configurationStorage = configuration
         if let player {
             player.volume = configuration.volume.clamped(to: 0...1)
             player.isMuted = configuration.isMuted
             if stateStorage == .playing {
                 player.rate = effectivePlaybackRate(configuration)
+                if fpsChanged {
+                    startFrameTimerLocked()
+                }
             }
         }
         lock.unlock()
@@ -278,8 +282,10 @@ public final class AVVideoWallpaperPlayer: VideoFrameSource, @unchecked Sendable
 
     private func startFrameTimerLocked() {
         frameTimer?.cancel()
+        let targetFPS = max(1, configurationStorage.maxFPS)
+        let intervalMs = min(100, max(8, Int((1000.0 / Double(targetFPS)).rounded())))
         let timer = DispatchSource.makeTimerSource(queue: frameQueue)
-        timer.schedule(deadline: .now(), repeating: .milliseconds(8), leeway: .milliseconds(1))
+        timer.schedule(deadline: .now(), repeating: .milliseconds(intervalMs), leeway: .milliseconds(4))
         timer.setEventHandler { [weak self] in
             self?.pullFrame()
         }

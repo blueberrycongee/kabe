@@ -195,15 +195,58 @@ public struct WebWallpaperBridge: Sendable, Equatable {
 
             function applyGeneralProperties(properties) {
                 pendingGeneralProperties = properties || {};
+                if (pendingGeneralProperties.fps && typeof pendingGeneralProperties.fps.value === 'number' && window.__kabeSetTargetFPS) {
+                    window.__kabeSetTargetFPS(pendingGeneralProperties.fps.value);
+                }
                 callPropertyListener('applyGeneralProperties', [pendingGeneralProperties]);
                 dispatchCustomEvent('kabe:generalproperties', pendingGeneralProperties);
             }
+
+            var trackedAudioContexts = [];
+            (function trackAudioContexts() {
+                ['AudioContext', 'webkitAudioContext'].forEach(function(ctorName) {
+                    var Original = window[ctorName];
+                    if (typeof Original !== 'function' || Original.__kabeWrapped) { return; }
+                    function WrappedAudioContext() {
+                        var args = Array.prototype.slice.call(arguments);
+                        var instance = new (Function.prototype.bind.apply(Original, [null].concat(args)))();
+                        trackedAudioContexts.push(instance);
+                        if (paused && typeof instance.suspend === 'function') {
+                            try { instance.suspend(); } catch (_) {}
+                        }
+                        return instance;
+                    }
+                    WrappedAudioContext.prototype = Original.prototype;
+                    WrappedAudioContext.__kabeWrapped = true;
+                    window[ctorName] = WrappedAudioContext;
+                });
+            })();
 
             function setPaused(value) {
                 paused = !!value;
                 if (window.__kabeSetRAFPaused) {
                     window.__kabeSetRAFPaused(paused);
                 }
+                try {
+                    document.querySelectorAll('audio,video').forEach(function(media) {
+                        if (paused) {
+                            if (!media.paused) {
+                                media.__kabeWasPlaying = true;
+                                media.pause();
+                            }
+                        } else if (media.__kabeWasPlaying) {
+                            media.__kabeWasPlaying = false;
+                            var playPromise = media.play();
+                            if (playPromise && typeof playPromise.catch === 'function') { playPromise.catch(function() {}); }
+                        }
+                    });
+                } catch (_) {}
+                trackedAudioContexts.forEach(function(ctx) {
+                    try {
+                        if (paused && typeof ctx.suspend === 'function') { ctx.suspend(); }
+                        else if (!paused && typeof ctx.resume === 'function') { ctx.resume(); }
+                    } catch (_) {}
+                });
                 callPropertyListener('setPaused', [paused]);
                 dispatchCustomEvent('kabe:paused', paused);
             }
@@ -352,15 +395,40 @@ public struct WebWallpaperBridge: Sendable, Equatable {
                 var nextID = 1;
                 var callbacks = {};
                 var realIDs = {};
+                var timeoutIDs = {};
                 var pausedQueue = {};
                 var rafPaused = false;
+                var targetFPS = 0;
+                var lastDispatchTime = 0;
+
+                function runCallback(id, timestamp) {
+                    var callback = callbacks[id];
+                    delete callbacks[id];
+                    delete realIDs[id];
+                    delete timeoutIDs[id];
+                    if (callback) {
+                        lastDispatchTime = timestamp || performance.now();
+                        callback(timestamp);
+                    }
+                }
 
                 function schedule(id) {
+                    if (targetFPS > 0 && targetFPS < 120) {
+                        var minInterval = 1000.0 / targetFPS;
+                        var now = performance.now();
+                        var elapsed = now - lastDispatchTime;
+                        var delay = elapsed < minInterval * 0.90 ? Math.max(1, Math.round(minInterval - elapsed)) : 0;
+                        if (delay > 0) {
+                            timeoutIDs[id] = window.setTimeout(function() {
+                                delete timeoutIDs[id];
+                                if (rafPaused || !callbacks[id]) { return; }
+                                realIDs[id] = originalRAF(function(ts) { runCallback(id, ts); });
+                            }, delay);
+                            return;
+                        }
+                    }
                     realIDs[id] = originalRAF(function(timestamp) {
-                        var callback = callbacks[id];
-                        delete callbacks[id];
-                        delete realIDs[id];
-                        if (callback) { callback(timestamp); }
+                        runCallback(id, timestamp);
                     });
                 }
 
@@ -378,6 +446,11 @@ public struct WebWallpaperBridge: Sendable, Equatable {
                 window.cancelAnimationFrame = function(id) {
                     delete callbacks[id];
                     if (pausedQueue[id]) { delete pausedQueue[id]; return; }
+                    if (timeoutIDs[id]) {
+                        window.clearTimeout(timeoutIDs[id]);
+                        delete timeoutIDs[id];
+                        return;
+                    }
                     if (realIDs[id]) {
                         originalCancel(realIDs[id]);
                         delete realIDs[id];
@@ -386,11 +459,23 @@ public struct WebWallpaperBridge: Sendable, Equatable {
                     originalCancel(id);
                 };
 
+                window.__kabeSetTargetFPS = function(fps) {
+                    var numeric = Number(fps);
+                    targetFPS = (isFinite(numeric) && numeric > 0) ? numeric : 0;
+                };
+
+                window.__kabeGetTargetFPS = function() { return targetFPS; };
+
                 window.__kabeSetRAFPaused = function(value) {
                     value = !!value;
                     if (rafPaused === value) { return; }
                     rafPaused = value;
                     if (rafPaused) {
+                        Object.keys(timeoutIDs).forEach(function(id) {
+                            window.clearTimeout(timeoutIDs[id]);
+                            pausedQueue[id] = callbacks[id];
+                            delete timeoutIDs[id];
+                        });
                         Object.keys(realIDs).forEach(function(id) {
                             originalCancel(realIDs[id]);
                             pausedQueue[id] = callbacks[id];

@@ -38,6 +38,9 @@ public final class WebDesktopRenderer: DesktopSurfaceRenderer {
 
     public func setTargetFPS(_ fps: Int) {
         targetFPS = max(0, fps)
+        let rateLimit = targetFPS > 0 ? targetFPS : 30
+        engine.audioSpectrumFrameRateLimit = rateLimit
+        engine.pointerFrameRateLimit = rateLimit
         try? engine.applyGeneralProperties(fps: targetFPS)
     }
 

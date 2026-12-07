@@ -328,6 +328,43 @@ public final class FFmpegVideoDecoder: VideoFrameSource, @unchecked Sendable {
         }
     }
 
+    public static let defaultMaxOutputWidth = 1920
+
+    public static func scaledOutputDimensions(
+        width: Int,
+        height: Int,
+        maxWidth: Int = defaultMaxOutputWidth
+    ) -> (width: Int, height: Int) {
+        let clampedW = max(2, width)
+        let clampedH = max(2, height)
+        guard clampedW > maxWidth, maxWidth >= 2 else {
+            return (clampedW, clampedH)
+        }
+        let scale = Double(maxWidth) / Double(clampedW)
+        let outW = max(2, (maxWidth / 2) * 2)
+        let rawH = Int((Double(clampedH) * scale).rounded())
+        let outH = max(2, (rawH / 2) * 2)
+        return (outW, outH)
+    }
+
+    public static func videoFilterString(
+        sourceWidth: Int,
+        sourceHeight: Int,
+        sourceFrameRate: Double,
+        maxWidth: Int = defaultMaxOutputWidth,
+        maxFPS: Int
+    ) -> String? {
+        var filters: [String] = []
+        let scaled = scaledOutputDimensions(width: sourceWidth, height: sourceHeight, maxWidth: maxWidth)
+        if scaled.width != sourceWidth || scaled.height != sourceHeight {
+            filters.append("scale=\(scaled.width):\(scaled.height)")
+        }
+        if maxFPS > 0 && sourceFrameRate > Double(maxFPS) + 0.5 {
+            filters.append("fps=\(maxFPS)")
+        }
+        return filters.isEmpty ? nil : filters.joined(separator: ",")
+    }
+
     private func makeDecodeSession(
         inputURL: URL,
         info: FFmpegVideoStreamInfo,
@@ -335,7 +372,10 @@ public final class FFmpegVideoDecoder: VideoFrameSource, @unchecked Sendable {
         startTime: TimeInterval,
         loop: Bool
     ) throws -> DecodeSession {
-        guard let pixelBufferPool = FFmpegVideoDecoder.makePixelBufferPool(width: info.width, height: info.height) else {
+        let scaled = Self.scaledOutputDimensions(width: info.width, height: info.height)
+        let maxFPS = max(1, configurationStorage.maxFPS)
+        let effectiveFPS = min(info.frameRate, Double(maxFPS))
+        guard let pixelBufferPool = FFmpegVideoDecoder.makePixelBufferPool(width: scaled.width, height: scaled.height) else {
             throw KabeError.ioError("Unable to create video pixel buffer pool")
         }
 
@@ -358,6 +398,16 @@ public final class FFmpegVideoDecoder: VideoFrameSource, @unchecked Sendable {
             "-an",
             "-sn",
             "-dn",
+        ])
+        if let filter = Self.videoFilterString(
+            sourceWidth: info.width,
+            sourceHeight: info.height,
+            sourceFrameRate: info.frameRate,
+            maxFPS: maxFPS
+        ) {
+            arguments.append(contentsOf: ["-vf", filter])
+        }
+        arguments.append(contentsOf: [
             "-f", "rawvideo",
             "-pix_fmt", "bgra",
             "pipe:1",
@@ -375,9 +425,9 @@ public final class FFmpegVideoDecoder: VideoFrameSource, @unchecked Sendable {
             process: process,
             outputHandle: outputPipe.fileHandleForReading,
             pixelBufferPool: pixelBufferPool,
-            width: info.width,
-            height: info.height,
-            sourceFrameRate: info.frameRate,
+            width: scaled.width,
+            height: scaled.height,
+            sourceFrameRate: max(1, effectiveFPS),
             startTime: startTime
         )
     }
