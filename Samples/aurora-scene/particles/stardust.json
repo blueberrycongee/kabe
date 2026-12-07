@@ -1,0 +1,116 @@
+{
+  "controlpoint": [
+    {
+      "id": 0,
+      "locktocursor": false,
+      "offset": "0 0 0"
+    },
+    {
+      "id": 1,
+      "locktocursor": true,
+      "offset": "0 0 0"
+    }
+  ],
+  "emitter": [
+    {
+      "controlpoint": 0,
+      "directions": "1.85 1.05 0",
+      "distancemax": "520 520 0",
+      "distancemin": "24 24 0",
+      "id": 1,
+      "instantaneous": 140,
+      "name": "sphererandom",
+      "origin": "0 0 0",
+      "rate": 36
+    }
+  ],
+  "initializer": [
+    {
+      "id": 1,
+      "max": 8.0,
+      "min": 4.2,
+      "name": "lifetimerandom"
+    },
+    {
+      "id": 2,
+      "max": 34.0,
+      "min": 10.0,
+      "name": "sizerandom"
+    },
+    {
+      "id": 3,
+      "max": 1.0,
+      "min": 0.45,
+      "name": "alpharandom"
+    },
+    {
+      "id": 4,
+      "max": "18 26 0",
+      "min": "-18 4 0",
+      "name": "velocityrandom"
+    },
+    {
+      "id": 5,
+      "max": "0.95 1.0 0.96",
+      "min": "0.45 0.88 1.0",
+      "name": "colorrandom"
+    },
+    {
+      "id": 6,
+      "max": 360,
+      "min": 0,
+      "name": "rotationrandom"
+    },
+    {
+      "id": 7,
+      "max": 24,
+      "min": -24,
+      "name": "angularvelocityrandom"
+    }
+  ],
+  "material": "materials/stardust.json",
+  "maxcount": 240,
+  "operator": [
+    {
+      "drag": 0.16,
+      "gravity": "0 2.5 0",
+      "id": 1,
+      "name": "movement"
+    },
+    {
+      "fadeintime": 0.03,
+      "fadeouttime": 0.28,
+      "id": 2,
+      "name": "alphafade"
+    },
+    {
+      "id": 3,
+      "name": "turbulence",
+      "scale": 0.006,
+      "strength": 14.0
+    },
+    {
+      "amplitude": 0.16,
+      "frequency": 1.35,
+      "id": 4,
+      "name": "oscillatealpha"
+    },
+    {
+      "controlpoint": 1,
+      "id": 5,
+      "name": "controlpointattract",
+      "strength": 55.0
+    },
+    {
+      "id": 6,
+      "name": "angularmovement"
+    }
+  ],
+  "renderer": [
+    {
+      "id": 1,
+      "name": "sprite"
+    }
+  ],
+  "starttime": 0
+}
