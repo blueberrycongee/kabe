@@ -551,7 +551,28 @@ struct SceneParticleSystem {
                 output[idx].vertices.append(.init(position: c3, texCoord: [t3.x, t3.y], color: col3))
             }
 
+            func projectCorner(_ local: SIMD3<Float>) -> SIMD3<Float> {
+                guard perspective else { return local }
+                let world4 = world * SIMD4(local, 1)
+                let depth = 1000 - world4.z
+                guard depth > 10 else { return local }
+                let perspectiveScale = 1000 / depth
+                let center = SIMD2<Float>(960, 540)
+                let projected = center + (SIMD2<Float>(world4.x, world4.y) - center) * perspectiveScale
+                let local4 = world.inverse * SIMD4(projected.x, projected.y, 0, 1)
+                return SIMD3(local4.x, local4.y, local4.z)
+            }
+            func appendProjectedQuad(_ image: Int, _ transform: simd_float3x3,
+                                     _ c0: SIMD3<Float>, _ c1: SIMD3<Float>, _ c2: SIMD3<Float>, _ c3: SIMD3<Float>,
+                                     _ col0: SIMD4<Float>, _ col1: SIMD4<Float>, _ col2: SIMD4<Float>, _ col3: SIMD4<Float>) {
+                appendQuad(image, transform, projectCorner(c0), projectCorner(c1), projectCorner(c2), projectCorner(c3), col0, col1, col2, col3)
+            }
+
             for particle in particles {
+                if perspective {
+                    let centerWorld = world * SIMD4(particle.p, 1)
+                    if 1000 - centerWorld.z <= 10 { continue }
+                }
                 let alpha = max(0, min(1, particle.alpha))
                 let color = SIMD4(particle.color, alpha)
                 let animated = frameFor(particle, sequence: sequence)
@@ -572,7 +593,9 @@ struct SceneParticleSystem {
                     let direction = baseRight * dx + baseUp * dy
                     let perpendicular = baseRight * -dy + baseUp * dx
                     let idealLength = simd_length(particle.v) * renderer.length
-                    let trailLength = min(renderer.maxLength, max(renderer.minLength, idealLength))
+                    let minimumVisibleLength = max(renderer.minLength, particle.size)
+                    let maximumVisibleLength = max(renderer.maxLength, particle.size)
+                    let trailLength = min(maximumVisibleLength, max(minimumVisibleLength, idealLength))
                     // WPE evaluates ideal trail length in particle-space speed, but renders that length
                     // after layer transformation. Compensate for the layer scale along the trail direction;
                     // this is essential for systems such as rainperspective whose scale is ~0.14.
@@ -584,9 +607,9 @@ struct SceneParticleSystem {
                     x = perpendicular * halfWidth
                     y = direction * halfTrail
                 }
-                appendQuad(animated.image, animated.uv,
-                           center - x - y, center + x - y, center + x + y, center - x + y,
-                           color, color, color, color)
+                appendProjectedQuad(animated.image, animated.uv,
+                                    center - x - y, center + x - y, center + x + y, center - x + y,
+                                    color, color, color, color)
             }
 
             if (mode == "rope" || mode == "ropetrail"), ropeSamples.count > 1 {
