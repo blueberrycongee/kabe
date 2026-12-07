@@ -38,6 +38,7 @@ public struct LibraryView: View {
                                         title: state.displayTitle(for: item),
                                         isSelected: state.selectedItemID == item.id,
                                         isActive: !state.assignedDisplays(for: item).isEmpty,
+                                        isFavorite: state.isFavorite(item),
                                         allDisplays: state.displays,
                                         onSelect: {
                                             state.selectItem(item, openInspector: true)
@@ -45,6 +46,9 @@ public struct LibraryView: View {
                                         onApply: { displayID in
                                             state.selectItem(item, openInspector: true)
                                             state.applyWallpaper(item, toDisplay: displayID)
+                                        },
+                                        onToggleFavorite: {
+                                            state.toggleFavorite(item)
                                         },
                                         onReveal: {
                                             NSWorkspace.shared.activateFileViewerSelecting([item.directoryURL])
@@ -98,6 +102,35 @@ public struct LibraryView: View {
                 }
 
                 Spacer()
+
+                Text("共 \(state.filteredItems.count) 项")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+
+                Menu {
+                    ForEach(LibrarySortOrder.allCases) { order in
+                        Button {
+                            state.sortOrder = order
+                        } label: {
+                            if state.sortOrder == order {
+                                Label(order.title, systemImage: "checkmark")
+                            } else {
+                                Text(order.title)
+                            }
+                        }
+                    }
+                } label: {
+                    Label(state.sortOrder.title, systemImage: "arrow.up.arrow.down")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .kabeGlass(in: Capsule(), interactive: true)
+                .help("排序方式")
             }
         }
     }
@@ -198,12 +231,15 @@ private struct WallpaperCardView: View {
     let title: String
     let isSelected: Bool
     let isActive: Bool
+    let isFavorite: Bool
     let allDisplays: [DisplayScreenInfo]
     let onSelect: () -> Void
     let onApply: (String?) -> Void
+    let onToggleFavorite: () -> Void
     let onReveal: () -> Void
 
     @State private var isHovered = false
+    @State private var isPulsing = false
 
     private let cardShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
 
@@ -235,38 +271,80 @@ private struct WallpaperCardView: View {
                     Spacer(minLength: 4)
 
                     if isActive {
-                        Circle()
-                            .fill(.green)
-                            .frame(width: 7, height: 7)
+                        ZStack {
+                            Circle()
+                                .fill(.green.opacity(0.42))
+                                .frame(width: 15, height: 15)
+                                .scaleEffect(isPulsing ? 1.18 : 0.72)
+                                .opacity(isPulsing ? 0.12 : 0.38)
+                            Circle()
+                                .fill(.green)
+                                .frame(width: 7, height: 7)
+                        }
+                        .animation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true), value: isPulsing)
+                        .onAppear {
+                            isPulsing = true
+                        }
                     }
                 }
                 .padding(.horizontal, 11)
                 .padding(.bottom, 9)
             }
-            .overlay(alignment: .topTrailing) {
-                if isHovered || isSelected {
-                    Button {
-                        onApply(nil)
-                    } label: {
-                        Label("应用", systemImage: "play.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 5)
-                    }
-                    .buttonStyle(.plain)
-                    .kabeGlass(in: Capsule(), interactive: true)
-                    .padding(10)
-                    .transition(.opacity.combined(with: .scale(scale: 0.92)))
+            .overlay(alignment: .topLeading) {
+                if isHovered {
+                    Text(item.project.type.displayName)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(.black.opacity(0.30), in: Capsule())
+                        .overlay(Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 0.5))
+                        .padding(10)
+                        .transition(.opacity.combined(with: .scale(scale: 0.94)))
                 }
+            }
+            .overlay(alignment: .topTrailing) {
+                HStack(spacing: 6) {
+                    if isHovered || isFavorite {
+                        Button {
+                            onToggleFavorite()
+                        } label: {
+                            Image(systemName: isFavorite ? "heart.fill" : "heart")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(isFavorite ? Color.red : Color.primary)
+                                .frame(width: 26, height: 24)
+                        }
+                        .buttonStyle(.plain)
+                        .kabeGlass(in: Capsule(), interactive: true)
+                        .help(isFavorite ? "取消收藏" : "收藏")
+                        .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                    }
+
+                    if isHovered || isSelected {
+                        Button {
+                            onApply(nil)
+                        } label: {
+                            Label("应用", systemImage: "play.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 5)
+                        }
+                        .buttonStyle(.plain)
+                        .kabeGlass(in: Capsule(), interactive: true)
+                        .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                    }
+                }
+                .padding(10)
             }
             .clipShape(cardShape)
             .overlay {
                 cardShape.strokeBorder(
-                    isSelected ? Color.accentColor : Color.white.opacity(isHovered ? 0.28 : 0.10),
-                    lineWidth: isSelected ? 2 : 0.75
+                    isActive ? Color.accentColor.opacity(0.95) : isSelected ? Color.accentColor : Color.white.opacity(isHovered ? 0.28 : 0.10),
+                    lineWidth: isActive || isSelected ? 2 : 0.75
                 )
             }
+            .shadow(color: isActive ? Color.accentColor.opacity(0.24) : .clear, radius: 14, y: 0)
             .shadow(color: .black.opacity(isHovered ? 0.20 : 0.08), radius: isHovered ? 12 : 4, y: isHovered ? 6 : 2)
             .scaleEffect(isHovered ? 1.015 : 1.0)
             .animation(.easeOut(duration: 0.16), value: isHovered)
@@ -285,6 +363,12 @@ private struct WallpaperCardView: View {
                     onApply(nil)
                 } label: {
                     Label("设为壁纸", systemImage: "play.fill")
+                }
+
+                Button {
+                    onToggleFavorite()
+                } label: {
+                    Label(isFavorite ? "取消收藏" : "收藏", systemImage: isFavorite ? "heart.fill" : "heart")
                 }
 
                 if allDisplays.count > 1 {

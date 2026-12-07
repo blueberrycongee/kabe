@@ -249,6 +249,46 @@ public struct PowerPolicy: Codable, Sendable, Equatable {
     }
 }
 
+public struct WallpaperPlaylistConfig: Codable, Sendable, Equatable {
+    public static let allowedIntervalMinutes: [Int] = [5, 15, 30, 60]
+    public static let `default` = WallpaperPlaylistConfig()
+
+    public var enabled: Bool
+    public var intervalMinutes: Int
+    public var shuffle: Bool
+    public var favoritesOnly: Bool
+
+    public init(
+        enabled: Bool = false,
+        intervalMinutes: Int = 30,
+        shuffle: Bool = false,
+        favoritesOnly: Bool = false
+    ) {
+        self.enabled = enabled
+        self.intervalMinutes = Self.normalizedIntervalMinutes(intervalMinutes)
+        self.shuffle = shuffle
+        self.favoritesOnly = favoritesOnly
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            enabled: try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? false,
+            intervalMinutes: try container.decodeIfPresent(Int.self, forKey: .intervalMinutes) ?? 30,
+            shuffle: try container.decodeIfPresent(Bool.self, forKey: .shuffle) ?? false,
+            favoritesOnly: try container.decodeIfPresent(Bool.self, forKey: .favoritesOnly) ?? false
+        )
+    }
+
+    public static func normalizedIntervalMinutes(_ minutes: Int) -> Int {
+        allowedIntervalMinutes.min(by: { abs($0 - minutes) < abs($1 - minutes) }) ?? 30
+    }
+
+    public mutating func setIntervalMinutes(_ minutes: Int) {
+        intervalMinutes = Self.normalizedIntervalMinutes(minutes)
+    }
+}
+
 public struct PerformanceMetrics: Sendable, Equatable {
     public var fps: Double
     public var frameTimeMsP50: Double

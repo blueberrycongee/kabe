@@ -119,6 +119,78 @@ final class WorkshopScannerTests: XCTestCase {
         })
     }
 
+    func testDefaultPathsIncludeCrossOverWhiskyAndParallelsSteamInstalls() throws {
+        let temporaryDirectory = try makeTemporaryDirectory()
+        defer { removeTemporaryDirectory(temporaryDirectory) }
+
+        let crossOverBottle = temporaryDirectory
+            .appendingPathComponent("Library", isDirectory: true)
+            .appendingPathComponent("Application Support", isDirectory: true)
+            .appendingPathComponent("CrossOver", isDirectory: true)
+            .appendingPathComponent("Bottles", isDirectory: true)
+            .appendingPathComponent("Games", isDirectory: true)
+        let whiskyBottle = temporaryDirectory
+            .appendingPathComponent("Library", isDirectory: true)
+            .appendingPathComponent("Containers", isDirectory: true)
+            .appendingPathComponent("com.isaacmarovitz.Whisky", isDirectory: true)
+            .appendingPathComponent("Bottles", isDirectory: true)
+            .appendingPathComponent("Steam Bottle", isDirectory: true)
+        let parallelsVM = temporaryDirectory
+            .appendingPathComponent("Parallels", isDirectory: true)
+            .appendingPathComponent("Windows 11.pvm", isDirectory: true)
+        for directory in [crossOverBottle, whiskyBottle, parallelsVM] {
+            try FileManager.default.createDirectory(
+                at: directory
+                    .appendingPathComponent("drive_c", isDirectory: true)
+                    .appendingPathComponent("Program Files (x86)", isDirectory: true)
+                    .appendingPathComponent("Steam", isDirectory: true),
+                withIntermediateDirectories: true
+            )
+        }
+
+        let rootPaths = WorkshopScanner.defaultWorkshopRoots(homeDirectory: temporaryDirectory).map {
+            withoutTrailingSlash($0.path(percentEncoded: false))
+        }
+        XCTAssertTrue(rootPaths.contains(
+            withoutTrailingSlash(crossOverBottle.path(percentEncoded: false)) + "/drive_c/Program Files (x86)/Steam/steamapps/workshop/content/431960"
+        ))
+        XCTAssertTrue(rootPaths.contains(
+            withoutTrailingSlash(whiskyBottle.path(percentEncoded: false)) + "/drive_c/Program Files (x86)/Steam/steamapps/workshop/content/431960"
+        ))
+        XCTAssertTrue(rootPaths.contains(
+            withoutTrailingSlash(parallelsVM.path(percentEncoded: false)) + "/drive_c/Program Files (x86)/Steam/steamapps/workshop/content/431960"
+        ))
+
+        let assetsPaths = WorkshopScanner.defaultAssetsPaths(homeDirectory: temporaryDirectory).map {
+            withoutTrailingSlash($0.path(percentEncoded: false))
+        }
+        XCTAssertTrue(assetsPaths.contains(
+            withoutTrailingSlash(crossOverBottle.path(percentEncoded: false)) + "/drive_c/Program Files (x86)/Steam/steamapps/common/wallpaper_engine/assets"
+        ))
+    }
+
+    func testExternalVolumeSteamLibraryCandidatesAreShallowAndSafe() throws {
+        let temporaryDirectory = try makeTemporaryDirectory()
+        defer { removeTemporaryDirectory(temporaryDirectory) }
+
+        let volume = temporaryDirectory.appendingPathComponent("GameDrive", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: volume.appendingPathComponent("SteamLibrary", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+        let bareVolume = temporaryDirectory.appendingPathComponent("BareSteamDisk", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: bareVolume.appendingPathComponent("steamapps", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+
+        let roots = WorkshopScanner.externalSteamLibraryRoots(volumesDirectory: temporaryDirectory).map {
+            withoutTrailingSlash($0.path(percentEncoded: false))
+        }
+        XCTAssertTrue(roots.contains(withoutTrailingSlash(volume.path(percentEncoded: false)) + "/SteamLibrary"))
+        XCTAssertTrue(roots.contains(withoutTrailingSlash(bareVolume.path(percentEncoded: false))))
+    }
+
     func testRuntimeVFSMountPriorityWallpaperPackageAssetsFallback() throws {
         let temporaryDirectory = try makeTemporaryDirectory()
         defer { removeTemporaryDirectory(temporaryDirectory) }

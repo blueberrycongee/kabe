@@ -4,6 +4,7 @@ import SwiftUI
 
 public struct InspectorView: View {
     @Bindable var state: KabeAppState
+    @State private var copiedWorkshopID = false
 
     private let cardShape = RoundedRectangle(cornerRadius: 20, style: .continuous)
 
@@ -28,6 +29,9 @@ public struct InspectorView: View {
         .frame(maxHeight: .infinity, alignment: .top)
         .kabeGlass(in: cardShape)
         .shadow(color: .black.opacity(0.12), radius: 18, y: 6)
+        .onChange(of: state.selectedItemID) { _, _ in
+            copiedWorkshopID = false
+        }
     }
 
     private func headerSection(for item: WorkshopItem) -> some View {
@@ -57,7 +61,67 @@ public struct InspectorView: View {
                 .font(.headline)
                 .lineLimit(2)
                 .textSelection(.enabled)
+
+            metadataRow(for: item)
         }
+    }
+
+    private func metadataRow(for item: WorkshopItem) -> some View {
+        HStack(spacing: 6) {
+            metadataChip(
+                icon: item.project.type.symbolName,
+                text: item.project.type.displayName,
+                tint: item.project.type.accentColor
+            )
+
+            metadataChip(
+                icon: "internaldrive",
+                text: ByteCountFormatter.string(fromByteCount: Int64(item.sizeBytes), countStyle: .file),
+                tint: .secondary
+            )
+
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(item.id, forType: .string)
+                copiedWorkshopID = true
+                Task {
+                    try? await Task.sleep(for: .seconds(1.2))
+                    copiedWorkshopID = false
+                }
+            } label: {
+                metadataChip(
+                    icon: copiedWorkshopID ? "checkmark" : "number",
+                    text: item.id,
+                    tint: copiedWorkshopID ? .green : .secondary
+                )
+            }
+            .buttonStyle(.plain)
+            .help("复制工坊 ID")
+
+            Spacer(minLength: 0)
+
+            Button {
+                NSWorkspace.shared.activateFileViewerSelecting([item.directoryURL])
+            } label: {
+                Image(systemName: "folder")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 24)
+            }
+            .buttonStyle(.plain)
+            .kabeGlass(in: Circle(), interactive: true)
+            .help("在访达中显示")
+        }
+    }
+
+    private func metadataChip(icon: String, text: String, tint: Color) -> some View {
+        Label(text, systemImage: icon)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4)
+            .background(tint.opacity(0.10), in: Capsule())
+            .overlay(Capsule().strokeBorder(tint.opacity(0.16), lineWidth: 0.5))
     }
 
     private func actionRow(for item: WorkshopItem) -> some View {
@@ -72,6 +136,16 @@ public struct InspectorView: View {
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.regular)
+
+            Button {
+                state.toggleFavorite(item)
+            } label: {
+                Image(systemName: state.isFavorite(item) ? "heart.fill" : "heart")
+                    .foregroundStyle(state.isFavorite(item) ? Color.red : Color.secondary)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+            .help(state.isFavorite(item) ? "取消收藏" : "收藏")
 
             if state.displays.count > 1 {
                 Menu {

@@ -27,6 +27,8 @@ public struct PerformanceSettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 telemetryPills
+                steamResourcesGroup
+                generalPlaylistGroup
                 powerPolicyGroup
                 pathsGroup
             }
@@ -87,6 +89,198 @@ public struct PerformanceSettingsView: View {
         .padding(.vertical, 12)
         .frame(maxWidth: .infinity)
         .kabeGlass(in: Capsule())
+    }
+
+    private var steamResourcesGroup: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Steam 与共享资源")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.leading, 6)
+
+            VStack(spacing: 0) {
+                HStack(alignment: .top, spacing: 12) {
+                    Image(systemName: "shippingbox.fill")
+                        .font(.title3)
+                        .foregroundStyle(.green)
+                        .frame(width: 28, height: 28)
+                        .background(.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Wallpaper Engine 共享资源")
+                            .font(.subheadline.weight(.semibold))
+
+                        if let resolved = state.resolvedEffectiveAssetsPath {
+                            Text(resolved.path(percentEncoded: false))
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        } else {
+                            Text("未检测到官方 assets 目录；Kabe 会自动使用内置纯净特效实现。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Spacer(minLength: 12)
+
+                    Label(
+                        state.resolvedEffectiveAssetsPath == nil
+                            ? "已就绪 · 内置 \(state.builtinEffectCount)+ 特效引擎，可选配 Steam 官方资源"
+                            : "已启用 Steam 官方共享资源",
+                        systemImage: "checkmark.seal.fill"
+                    )
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.green)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(.green.opacity(0.11), in: Capsule())
+                    .fixedSize()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+
+                rowDivider
+
+                HStack(spacing: 10) {
+                    Button("选择 assets 目录…") {
+                        if let folder = openFolderPanel(title: "选择 wallpaper_engine/assets 目录") {
+                            state.setAssetsPath(folder)
+                        }
+                    }
+                    .controlSize(.small)
+
+                    Button("Steam 助手…") {
+                        state.showingSteamCMDSheet = true
+                    }
+                    .controlSize(.small)
+
+                    if state.assetsPath != nil {
+                        Button("恢复自动检测") {
+                            state.setAssetsPath(nil)
+                        }
+                        .controlSize(.small)
+                    }
+
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+            }
+            .background(.background.secondary.opacity(0.75), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(.quaternary.opacity(0.7), lineWidth: 0.75)
+            )
+        }
+    }
+
+    private var generalPlaylistGroup: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("通用与播放列表")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.leading, 6)
+
+            VStack(spacing: 0) {
+                HStack(spacing: 16) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("开机自动启动")
+                            .font(.subheadline)
+                        Text(state.launchAtLoginErrorMessage ?? state.launchAtLoginStatus.detailMessage)
+                            .font(.caption)
+                            .foregroundStyle(state.launchAtLoginErrorMessage == nil ? Color.secondary : Color.orange)
+                            .lineLimit(2)
+                    }
+                    Spacer()
+                    if state.launchAtLoginStatus == .requiresApproval {
+                        Button("打开系统设置") {
+                            state.openLoginItemsSettings()
+                        }
+                        .controlSize(.small)
+                    }
+                    Toggle("", isOn: Binding(
+                        get: { state.launchAtLoginStatus.isEnabled || state.launchAtLoginStatus == .requiresApproval },
+                        set: { state.setLaunchAtLoginEnabled($0) }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+
+                rowDivider
+
+                settingRow(title: "关闭主窗口时隐藏程序坞图标") {
+                    Toggle("", isOn: Binding(
+                        get: { state.hideDockIconWhenClosed },
+                        set: { state.updateHideDockIconWhenClosed($0) }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                }
+
+                rowDivider
+
+                settingRow(title: "定时轮播") {
+                    Toggle("", isOn: playlistBinding(\.enabled))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                }
+
+                if state.playlist.enabled {
+                    rowDivider
+
+                    settingRow(title: "轮播间隔") {
+                        Picker("轮播间隔", selection: playlistBinding(\.intervalMinutes)) {
+                            ForEach(WallpaperPlaylistConfig.allowedIntervalMinutes, id: \.self) { minutes in
+                                Text("\(minutes) 分钟").tag(minutes)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(width: 244)
+                    }
+
+                    rowDivider
+
+                    settingRow(title: "随机顺序") {
+                        Toggle("", isOn: playlistBinding(\.shuffle))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                    }
+
+                    rowDivider
+
+                    HStack(spacing: 16) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("仅播收藏")
+                                .font(.subheadline)
+                            Text("当前收藏 \(state.favoriteItemCount) 项，可轮换 \(state.playlistCandidateCount) 项")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Toggle("", isOn: playlistBinding(\.favoritesOnly))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                }
+            }
+            .background(.background.secondary.opacity(0.75), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(.quaternary.opacity(0.7), lineWidth: 0.75)
+            )
+        }
     }
 
     private var powerPolicyGroup: some View {
@@ -238,37 +432,12 @@ public struct PerformanceSettingsView: View {
 
             VStack(spacing: 0) {
                 HStack(spacing: 10) {
-                    Text("官方资源")
-                        .font(.subheadline)
-                        .frame(width: 72, alignment: .leading)
-
-                    if let resolved = state.resolvedEffectiveAssetsPath {
-                        Text(resolved.path(percentEncoded: false))
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    } else {
-                        Text("未配置")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
+                    Text("壁纸库目录")
+                        .font(.subheadline.weight(.medium))
                     Spacer()
-
-                    Button("选择…") {
-                        if let folder = openFolderPanel(title: "选择 assets 目录") {
-                            state.setAssetsPath(folder)
-                        }
-                    }
-                    .controlSize(.small)
-
-                    if state.assetsPath != nil {
-                        Button("重置") {
-                            state.setAssetsPath(nil)
-                        }
-                        .controlSize(.small)
-                    }
+                    Text("\(state.defaultWorkshopPaths.count + state.customWorkshopPaths.count) 个")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
@@ -374,6 +543,17 @@ public struct PerformanceSettingsView: View {
                 var copy = state.powerPolicy
                 copy.batteryFPS = newValue
                 state.updatePowerPolicy(copy)
+            }
+        )
+    }
+
+    private func playlistBinding<Value>(_ keyPath: WritableKeyPath<WallpaperPlaylistConfig, Value>) -> Binding<Value> {
+        Binding(
+            get: { state.playlist[keyPath: keyPath] },
+            set: { newValue in
+                var copy = state.playlist
+                copy[keyPath: keyPath] = newValue
+                state.updatePlaylist(copy)
             }
         )
     }

@@ -50,6 +50,9 @@ public struct KabeConfiguration: Codable, Sendable, Equatable {
     public var customWorkshopPaths: [URL]
     public var audioCaptureEnabled: Bool
     public var preferredLocale: String?
+    public var favoriteWallpaperIDs: [String]
+    public var hideDockIconWhenClosed: Bool
+    public var playlist: WallpaperPlaylistConfig
 
     public init(
         schemaVersion: Int = KabeConfiguration.currentSchemaVersion,
@@ -59,7 +62,10 @@ public struct KabeConfiguration: Codable, Sendable, Equatable {
         assetsPath: URL? = nil,
         customWorkshopPaths: [URL] = [],
         audioCaptureEnabled: Bool = false,
-        preferredLocale: String? = nil
+        preferredLocale: String? = nil,
+        favoriteWallpaperIDs: [String] = [],
+        hideDockIconWhenClosed: Bool = true,
+        playlist: WallpaperPlaylistConfig = .default
     ) {
         self.schemaVersion = schemaVersion
         self.activeWallpapersByDisplay = activeWallpapersByDisplay
@@ -69,6 +75,9 @@ public struct KabeConfiguration: Codable, Sendable, Equatable {
         self.customWorkshopPaths = customWorkshopPaths
         self.audioCaptureEnabled = audioCaptureEnabled
         self.preferredLocale = preferredLocale
+        self.favoriteWallpaperIDs = Self.deduplicatedWallpaperIDs(favoriteWallpaperIDs)
+        self.hideDockIconWhenClosed = hideDockIconWhenClosed
+        self.playlist = playlist
     }
 
     public init(from decoder: Decoder) throws {
@@ -81,7 +90,10 @@ public struct KabeConfiguration: Codable, Sendable, Equatable {
             assetsPath: try container.decodeIfPresent(URL.self, forKey: .assetsPath),
             customWorkshopPaths: try container.decodeIfPresent([URL].self, forKey: .customWorkshopPaths) ?? [],
             audioCaptureEnabled: try container.decodeIfPresent(Bool.self, forKey: .audioCaptureEnabled) ?? false,
-            preferredLocale: try container.decodeIfPresent(String.self, forKey: .preferredLocale)
+            preferredLocale: try container.decodeIfPresent(String.self, forKey: .preferredLocale),
+            favoriteWallpaperIDs: try container.decodeIfPresent([String].self, forKey: .favoriteWallpaperIDs) ?? [],
+            hideDockIconWhenClosed: try container.decodeIfPresent(Bool.self, forKey: .hideDockIconWhenClosed) ?? true,
+            playlist: try container.decodeIfPresent(WallpaperPlaylistConfig.self, forKey: .playlist) ?? .default
         )
     }
 
@@ -94,6 +106,9 @@ public struct KabeConfiguration: Codable, Sendable, Equatable {
         case customWorkshopPaths
         case audioCaptureEnabled
         case preferredLocale
+        case favoriteWallpaperIDs
+        case hideDockIconWhenClosed
+        case playlist
     }
 
     public func activeWallpaper(forDisplay displayID: String) -> ActiveWallpaperReference? {
@@ -120,6 +135,32 @@ public struct KabeConfiguration: Codable, Sendable, Equatable {
 
     public mutating func clearPropertyOverrides(for wallpaperID: String) {
         propertyOverridesByWallpaper.removeValue(forKey: wallpaperID)
+    }
+
+    public func isFavoriteWallpaper(_ wallpaperID: String) -> Bool {
+        favoriteWallpaperIDs.contains(wallpaperID)
+    }
+
+    public mutating func setFavoriteWallpaper(_ isFavorite: Bool, id wallpaperID: String) {
+        let trimmedID = wallpaperID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedID.isEmpty else { return }
+        if isFavorite {
+            guard !favoriteWallpaperIDs.contains(trimmedID) else { return }
+            favoriteWallpaperIDs.append(trimmedID)
+        } else {
+            favoriteWallpaperIDs.removeAll { $0 == trimmedID }
+        }
+    }
+
+    private static func deduplicatedWallpaperIDs(_ ids: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for id in ids {
+            let trimmedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedID.isEmpty, seen.insert(trimmedID).inserted else { continue }
+            result.append(trimmedID)
+        }
+        return result
     }
 }
 

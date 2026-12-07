@@ -2,11 +2,146 @@ import AppKit
 import KabeCore
 import SwiftUI
 
+extension Notification.Name {
+    static let kabeOpenMainWindowRequested = Notification.Name("KabeOpenMainWindowRequested")
+}
+
+@MainActor
+public final class KabeAppDelegate: NSObject, NSApplicationDelegate {
+    private static weak var appState: KabeAppState?
+
+    private var mainWindow: NSWindow?
+    private var mainWindowOpen = true
+    private var mainWindowVisible = true
+    private var didInstallWindowObservers = false
+
+    public override init() {
+        super.init()
+    }
+
+    static func attach(appState: KabeAppState) {
+        self.appState = appState
+    }
+
+    static func refreshActivationPolicy() {
+        guard let delegate = NSApp.delegate as? KabeAppDelegate else { return }
+        delegate.updateActivationPolicy()
+    }
+
+    static func activateForMainWindowPresentation() {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    public func applicationDidFinishLaunching(_ notification: Notification) {
+        installWindowObservers()
+        captureExistingMainWindow()
+        updateActivationPolicy()
+    }
+
+    public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        Self.activateForMainWindowPresentation()
+        if hasVisibleWindows {
+            return true
+        }
+        if let mainWindow {
+            if mainWindow.isMiniaturized {
+                mainWindow.deminiaturize(nil)
+            }
+            mainWindow.makeKeyAndOrderFront(nil)
+            markMainWindowVisible(true, window: mainWindow)
+        } else {
+            NotificationCenter.default.post(name: .kabeOpenMainWindowRequested, object: nil)
+        }
+        return false
+    }
+
+    private func installWindowObservers() {
+        guard !didInstallWindowObservers else { return }
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(handleWindowDidBecomeKey(_:)), name: NSWindow.didBecomeKeyNotification, object: nil)
+        center.addObserver(self, selector: #selector(handleWindowWillClose(_:)), name: NSWindow.willCloseNotification, object: nil)
+        center.addObserver(self, selector: #selector(handleWindowDidMiniaturize(_:)), name: NSWindow.didMiniaturizeNotification, object: nil)
+        center.addObserver(self, selector: #selector(handleWindowDidDeminiaturize(_:)), name: NSWindow.didDeminiaturizeNotification, object: nil)
+        didInstallWindowObservers = true
+    }
+
+    @objc private func handleWindowDidBecomeKey(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, isMainWindowCandidate(window) else { return }
+        markMainWindowVisible(true, window: window)
+    }
+
+    @objc private func handleWindowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === mainWindow else { return }
+        mainWindowOpen = false
+        markMainWindowVisible(false)
+    }
+
+    @objc private func handleWindowDidMiniaturize(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === mainWindow else { return }
+        markMainWindowVisible(false)
+    }
+
+    @objc private func handleWindowDidDeminiaturize(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === mainWindow else { return }
+        markMainWindowVisible(true, window: window)
+    }
+
+    private func captureExistingMainWindow() {
+        guard let window = NSApp.windows.first(where: { isMainWindowCandidate($0) }) else { return }
+        captureMainWindow(window)
+    }
+
+    private func isMainWindowCandidate(_ window: NSWindow) -> Bool {
+        guard !(window is NSPanel),
+              window.parent == nil,
+              window.styleMask.contains(.titled),
+              !window.styleMask.contains(.utilityWindow),
+              window.level == .normal else {
+            return false
+        }
+        if let identifier = window.identifier?.rawValue.lowercased(), identifier.contains("main") {
+            return true
+        }
+        return window.title == "Kabe" || window.title.isEmpty
+    }
+
+    private func captureMainWindow(_ window: NSWindow) {
+        window.isReleasedWhenClosed = false
+        mainWindow = window
+    }
+
+    private func markMainWindowVisible(_ visible: Bool, window: NSWindow? = nil) {
+        if let window {
+            captureMainWindow(window)
+        }
+        if visible {
+            mainWindowOpen = true
+        }
+        mainWindowVisible = visible
+        Self.appState?.setMainWindowVisible(visible)
+        updateActivationPolicy()
+    }
+
+    private func updateActivationPolicy() {
+        let hideWhenClosed = Self.appState?.hideDockIconWhenClosed ?? true
+        let policy: NSApplication.ActivationPolicy = hideWhenClosed && !mainWindowOpen ? .accessory : .regular
+        if NSApp.activationPolicy() != policy {
+            NSApp.setActivationPolicy(policy)
+        }
+    }
+}
+
 @main
 public struct KabeApp: App {
-    @State private var state = KabeAppState()
+    @NSApplicationDelegateAdaptor(KabeAppDelegate.self) private var appDelegate
+    @State private var state: KabeAppState
 
-    public init() {}
+    public init() {
+        let appState = KabeAppState()
+        _state = State(initialValue: appState)
+        KabeAppDelegate.attach(appState: appState)
+    }
 
     public var body: some Scene {
         WindowGroup("Kabe", id: "main") {
@@ -27,6 +162,20 @@ public struct KabeApp: App {
                     state.toggleMuted()
                 }
                 .keyboardShortcut("m", modifiers: [.command, .shift])
+
+                Divider()
+
+                Button("下一张壁纸") {
+                    state.applyNextWallpaper()
+                }
+                .keyboardShortcut(.rightArrow, modifiers: [.command, .shift])
+                .disabled(state.items.isEmpty)
+
+                Button("随机壁纸") {
+                    state.applyRandomWallpaper()
+                }
+                .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
+                .disabled(state.items.isEmpty)
 
                 Divider()
 
@@ -56,6 +205,7 @@ public struct KabeApp: App {
 }
 
 private struct ControlCenterRootView: View {
+    @Environment(\.openWindow) private var openWindow
     @Bindable var state: KabeAppState
     @Namespace private var navNamespace
 
@@ -99,6 +249,16 @@ private struct ControlCenterRootView: View {
         .animation(.spring(response: 0.28, dampingFraction: 0.88), value: showInspector)
         .sheet(isPresented: $state.showingSteamCMDSheet) {
             SteamCMDAssistantSheet(state: state)
+        }
+        .onAppear {
+            state.setMainWindowVisible(true)
+        }
+        .onDisappear {
+            state.setMainWindowVisible(false)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .kabeOpenMainWindowRequested)) { _ in
+            openWindow(id: "main")
+            KabeAppDelegate.activateForMainWindowPresentation()
         }
     }
 
@@ -356,6 +516,34 @@ private struct MenuBarPopoverView: View {
                 }
 
                 HStack(spacing: 8) {
+                    Button {
+                        state.applyNextWallpaper()
+                    } label: {
+                        Label("下一张", systemImage: "forward.fill")
+                            .font(.subheadline.weight(.medium))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                    }
+                    .buttonStyle(.plain)
+                    .kabeGlass(in: Capsule(), interactive: true)
+                    .disabled(state.playlistCandidateCount == 0)
+                    .opacity(state.playlistCandidateCount == 0 ? 0.45 : 1)
+
+                    Button {
+                        state.applyRandomWallpaper()
+                    } label: {
+                        Label("随机", systemImage: "shuffle")
+                            .font(.subheadline.weight(.medium))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                    }
+                    .buttonStyle(.plain)
+                    .kabeGlass(in: Capsule(), interactive: true)
+                    .disabled(state.playlistCandidateCount == 0)
+                    .opacity(state.playlistCandidateCount == 0 ? 0.45 : 1)
+                }
+
+                HStack(spacing: 8) {
                     menuMetricPill(title: "FPS", value: state.metrics.fps > 0 ? String(format: "%.0f", state.metrics.fps) : "0")
                     menuMetricPill(title: "CPU", value: String(format: "%.1f%%", state.metrics.cpuUsagePercent))
                     menuMetricPill(title: "内存", value: String(format: "%.0f MB", state.metrics.memoryMB))
@@ -403,7 +591,7 @@ private struct MenuBarPopoverView: View {
                 HStack {
                     Button {
                         openWindow(id: "main")
-                        NSApp.activate(ignoringOtherApps: true)
+                        KabeAppDelegate.activateForMainWindowPresentation()
                     } label: {
                         Label("打开主窗口", systemImage: "macwindow")
                     }
@@ -421,6 +609,12 @@ private struct MenuBarPopoverView: View {
             }
             .padding(14)
             .frame(width: 296)
+        }
+        .onAppear {
+            state.setMenuBarPopoverVisible(true)
+        }
+        .onDisappear {
+            state.setMenuBarPopoverVisible(false)
         }
     }
 

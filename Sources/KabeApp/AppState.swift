@@ -4,6 +4,7 @@ import ImageIO
 import KabeCore
 import KabeShader
 import Observation
+import ServiceManagement
 
 public enum SidebarSection: String, CaseIterable, Identifiable, Sendable {
     case library
@@ -31,6 +32,7 @@ public enum SidebarSection: String, CaseIterable, Identifiable, Sendable {
 
 public enum WallpaperTypeFilter: String, CaseIterable, Identifiable, Sendable {
     case all
+    case favorites
     case scene
     case video
     case web
@@ -40,15 +42,17 @@ public enum WallpaperTypeFilter: String, CaseIterable, Identifiable, Sendable {
     public var title: String {
         switch self {
         case .all: return "全部"
+        case .favorites: return "收藏"
         case .scene: return "场景"
         case .video: return "视频"
         case .web: return "网页"
         }
     }
 
-    public func matches(_ type: WallpaperType) -> Bool {
+    public func matches(_ type: WallpaperType, isFavorite: Bool = false) -> Bool {
         switch self {
         case .all: return true
+        case .favorites: return isFavorite
         case .scene: return type == .scene
         case .video: return type == .video
         case .web: return type == .web
@@ -68,6 +72,30 @@ public enum LibrarySortOrder: String, CaseIterable, Identifiable, Sendable {
         case .title: return "名称"
         case .workshopID: return "编号"
         case .sizeDescending: return "大小"
+        }
+    }
+}
+
+public enum LaunchAtLoginStatus: String, Sendable, Equatable {
+    case enabled
+    case requiresApproval
+    case notRegistered
+    case unavailable
+
+    public var isEnabled: Bool {
+        self == .enabled
+    }
+
+    public var detailMessage: String {
+        switch self {
+        case .enabled:
+            return "已开启，登录 macOS 后自动启动 Kabe"
+        case .requiresApproval:
+            return "需要在「系统设置 → 通用 → 登录项」中允许 Kabe"
+        case .notRegistered:
+            return "未开启"
+        case .unavailable:
+            return "当前调试或未签名环境不支持注册登录项"
         }
     }
 }
@@ -139,6 +167,11 @@ public final class KabeAppState {
     public var detectedOfficialAssetsPath: URL?
     public var customWorkshopPaths: [URL] = []
     public var defaultWorkshopPaths: [URL] = []
+    public private(set) var favoriteWallpaperIDs: [String] = []
+    public var hideDockIconWhenClosed: Bool = true
+    public var playlist: WallpaperPlaylistConfig = .default
+    public private(set) var launchAtLoginStatus: LaunchAtLoginStatus = .notRegistered
+    public var launchAtLoginErrorMessage: String?
 
     public var metrics: PerformanceMetrics = .zero
     public var isPaused: Bool = false
@@ -160,6 +193,9 @@ public final class KabeAppState {
     @ObservationIgnored private var telemetryTask: Task<Void, Never>?
     @ObservationIgnored private var screenObserverTask: Task<Void, Never>?
     @ObservationIgnored private var activationTasksByDisplay: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var playlistRotationTask: Task<Void, Never>?
+    @ObservationIgnored private var isMainWindowVisible = true
+    @ObservationIgnored private var isMenuBarPopoverVisible = false
 
     public init(
         configStore: KabeConfigStore? = try? KabeConfigStore(),
@@ -173,9 +209,13 @@ public final class KabeAppState {
         self.powerPolicy = config.powerPolicy
         self.assetsPath = config.assetsPath
         self.customWorkshopPaths = config.customWorkshopPaths
+        self.favoriteWallpaperIDs = config.favoriteWallpaperIDs
+        self.hideDockIconWhenClosed = config.hideDockIconWhenClosed
+        self.playlist = config.playlist
         self.defaultWorkshopPaths = WorkshopScanner.defaultWorkshopRoots()
         self.isPaused = self.runtimeBridge.isPaused
         self.isMuted = self.runtimeBridge.isMuted
+        refreshLaunchAtLoginStatus()
 
         self.recentWallpaperIDs = Array(
             NSOrderedSet(array: config.activeWallpapersByDisplay.values.map(\.wallpaperID)).compactMap { $0 as? String }
@@ -208,6 +248,7 @@ public final class KabeAppState {
     deinit {
         telemetryTask?.cancel()
         screenObserverTask?.cancel()
+        playlistRotationTask?.cancel()
         activationTasksByDisplay.values.forEach { $0.cancel() }
     }
 
@@ -226,7 +267,7 @@ public final class KabeAppState {
     public var filteredItems: [WorkshopItem] {
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let filtered = items.filter { item in
-            guard typeFilter.matches(item.project.type) else { return false }
+            guard typeFilter.matches(item.project.type, isFavorite: isFavorite(item)) else { return false }
             if let selectedTag, !item.project.tags.contains(where: { $0.caseInsensitiveCompare(selectedTag) == .orderedSame }) {
                 return false
             }
@@ -349,6 +390,7 @@ public final class KabeAppState {
             self.selectedItemID = items.first(where: { $0.id == firstActive })?.id
         }
         rebuildCurrentPropertySet()
+        updatePlaylistRotation()
         statusMessage = "已加载 \(items.count) 项壁纸"
     }
 
@@ -391,6 +433,138 @@ public final class KabeAppState {
         } else {
             errorMessage = "在「\(standardized.lastPathComponent)」中未找到 project.json"
         }
+    }
+
+    public func isFavorite(_ item: WorkshopItem) -> Bool {
+        favoriteWallpaperIDs.contains(item.id)
+    }
+
+    public func toggleFavorite(_ item: WorkshopItem) {
+        let newValue = !isFavorite(item)
+        if newValue {
+            favoriteWallpaperIDs.append(item.id)
+        } else {
+            favoriteWallpaperIDs.removeAll { $0 == item.id }
+        }
+        _ = try? configStore?.update { config in
+            config.setFavoriteWallpaper(newValue, id: item.id)
+        }
+        statusMessage = newValue ? "已收藏「\(displayTitle(for: item))」" : "已取消收藏「\(displayTitle(for: item))」"
+        updatePlaylistRotation()
+    }
+
+    public var favoriteItemCount: Int {
+        items.filter { isFavorite($0) }.count
+    }
+
+    public var playlistCandidateCount: Int {
+        playlistCandidates.count
+    }
+
+    public func updateHideDockIconWhenClosed(_ hideDockIcon: Bool) {
+        guard hideDockIconWhenClosed != hideDockIcon else { return }
+        hideDockIconWhenClosed = hideDockIcon
+        _ = try? configStore?.update { config in
+            config.hideDockIconWhenClosed = hideDockIcon
+        }
+        KabeAppDelegate.refreshActivationPolicy()
+    }
+
+    public func updatePlaylist(_ updated: WallpaperPlaylistConfig) {
+        var normalized = updated
+        normalized.setIntervalMinutes(updated.intervalMinutes)
+        playlist = normalized
+        _ = try? configStore?.update { config in
+            config.playlist = normalized
+        }
+        updatePlaylistRotation()
+    }
+
+    public func applyNextWallpaper() {
+        let candidates = playlistCandidates
+        guard let next = nextPlaylistItem(from: candidates) else {
+            statusMessage = playlist.favoritesOnly ? "没有可切换的收藏壁纸" : "没有可切换的壁纸"
+            return
+        }
+        applyWallpaper(next, toDisplay: nil)
+    }
+
+    public func applyRandomWallpaper() {
+        let candidates = playlistCandidates
+        guard !candidates.isEmpty else {
+            statusMessage = playlist.favoritesOnly ? "没有可切换的收藏壁纸" : "没有可切换的壁纸"
+            return
+        }
+
+        let currentID = activeWallpaperIDForRotation
+        let pool = candidates.count > 1 ? candidates.filter { $0.id != currentID } : candidates
+        guard let random = pool.randomElement() else { return }
+        if candidates.count == 1, currentID == random.id {
+            statusMessage = "当前仅有一张开启动壁纸"
+            return
+        }
+        applyWallpaper(random, toDisplay: nil)
+    }
+
+    public func setMainWindowVisible(_ visible: Bool) {
+        guard isMainWindowVisible != visible else { return }
+        isMainWindowVisible = visible
+        updateTelemetryPolling()
+        if visible {
+            Task { [weak self] in
+                await self?.refreshMetrics()
+            }
+        }
+    }
+
+    public func setMenuBarPopoverVisible(_ visible: Bool) {
+        guard isMenuBarPopoverVisible != visible else { return }
+        isMenuBarPopoverVisible = visible
+        updateTelemetryPolling()
+        if visible {
+            Task { [weak self] in
+                await self?.refreshMetrics()
+            }
+        }
+    }
+
+    public func refreshLaunchAtLoginStatus() {
+        switch SMAppService.mainApp.status {
+        case .enabled:
+            launchAtLoginStatus = .enabled
+        case .requiresApproval:
+            launchAtLoginStatus = .requiresApproval
+        case .notRegistered:
+            launchAtLoginStatus = .notRegistered
+        case .notFound:
+            launchAtLoginStatus = .unavailable
+        @unknown default:
+            launchAtLoginStatus = .unavailable
+        }
+    }
+
+    public func setLaunchAtLoginEnabled(_ enabled: Bool) {
+        launchAtLoginErrorMessage = nil
+        do {
+            let service = SMAppService.mainApp
+            if enabled {
+                if service.status == .requiresApproval {
+                    openLoginItemsSettings()
+                } else if service.status != .enabled {
+                    try service.register()
+                }
+            } else if service.status == .enabled || service.status == .requiresApproval {
+                try service.unregister()
+            }
+        } catch {
+            launchAtLoginErrorMessage = "无法\(enabled ? "开启" : "关闭")开机自动启动：\(error.localizedDescription)。调试、未签名或未正确安装为 .app 的版本可能不支持注册登录项。"
+        }
+        refreshLaunchAtLoginStatus()
+    }
+
+    public func openLoginItemsSettings() {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") else { return }
+        NSWorkspace.shared.open(url)
     }
 
     public func updateProperty(_ value: UserPropertyValue, for key: String) {
@@ -454,6 +628,7 @@ public final class KabeAppState {
         if isPaused {
             isPaused = false
         }
+        updatePlaylistRotation()
 
         for screen in targetDisplays {
             activationTasksByDisplay[screen.id]?.cancel()
@@ -496,6 +671,7 @@ public final class KabeAppState {
 
     public func togglePaused() {
         isPaused.toggle()
+        updatePlaylistRotation()
         let next = isPaused
         Task { [weak self] in
             guard let self else { return }
@@ -781,6 +957,76 @@ public final class KabeAppState {
         }
     }
 
+    private var playlistCandidates: [WorkshopItem] {
+        let playableItems = items.filter { item in
+            item.project.type == .scene || item.project.type == .video || item.project.type == .web
+        }
+        guard playlist.favoritesOnly else { return playableItems }
+        return playableItems.filter { isFavorite($0) }
+    }
+
+    private var activeWallpaperIDForRotation: String? {
+        if let primary = primaryDisplay,
+           let reference = activeWallpapersByDisplay[primary.id] {
+            return reference.wallpaperID
+        }
+        return activeWallpapersByDisplay.values.first?.wallpaperID
+    }
+
+    private func nextPlaylistItem(from candidates: [WorkshopItem]) -> WorkshopItem? {
+        guard !candidates.isEmpty else { return nil }
+        let currentID = activeWallpaperIDForRotation
+        if candidates.count == 1 {
+            return candidates[0].id == currentID ? nil : candidates[0]
+        }
+        guard let currentID,
+              let currentIndex = candidates.firstIndex(where: { $0.id == currentID }) else {
+            return candidates.first
+        }
+        return candidates[(currentIndex + 1) % candidates.count]
+    }
+
+    private func advancePlaylistForRotation() {
+        if playlist.shuffle {
+            applyRandomWallpaper()
+        } else {
+            applyNextWallpaper()
+        }
+    }
+
+    private func updatePlaylistRotation() {
+        playlistRotationTask?.cancel()
+        playlistRotationTask = nil
+
+        guard playlist.enabled, !isPaused, playlistCandidates.count > 1 else { return }
+        let intervalSeconds = max(1, playlist.intervalMinutes) * 60
+        playlistRotationTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(intervalSeconds))
+                guard !Task.isCancelled, let self else { break }
+                guard self.playlist.enabled, !self.isPaused, self.playlistCandidates.count > 1 else { break }
+                self.advancePlaylistForRotation()
+            }
+        }
+    }
+
+    private func updateTelemetryPolling() {
+        let shouldPoll = isMainWindowVisible || isMenuBarPopoverVisible
+        guard shouldPoll else {
+            telemetryTask?.cancel()
+            telemetryTask = nil
+            return
+        }
+        guard telemetryTask == nil else { return }
+        telemetryTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, let self else { break }
+                await self.refreshMetrics()
+            }
+        }
+    }
+
     private func startObservers() {
         screenObserverTask = Task { [weak self] in
             let stream = NotificationCenter.default.notifications(
@@ -791,13 +1037,6 @@ public final class KabeAppState {
                 self.refreshScreens()
             }
         }
-
-        telemetryTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
-                guard !Task.isCancelled, let self else { break }
-                await self.refreshMetrics()
-            }
-        }
+        updateTelemetryPolling()
     }
 }

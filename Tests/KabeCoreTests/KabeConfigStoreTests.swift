@@ -26,6 +26,11 @@ final class KabeConfigStoreTests: XCTestCase {
         configuration.customWorkshopPaths = [workshopDirectory]
         configuration.audioCaptureEnabled = true
         configuration.preferredLocale = "zh-CHS"
+        configuration.setFavoriteWallpaper(true, id: "123456")
+        configuration.setFavoriteWallpaper(true, id: "123456")
+        configuration.setFavoriteWallpaper(true, id: "200000")
+        configuration.hideDockIconWhenClosed = false
+        configuration.playlist = WallpaperPlaylistConfig(enabled: true, intervalMinutes: 15, shuffle: true, favoritesOnly: true)
 
         try KabeConfigStore.write(configuration, to: configURL)
         XCTAssertTrue(FileManager.default.fileExists(atPath: configURL.path(percentEncoded: false)))
@@ -39,6 +44,9 @@ final class KabeConfigStoreTests: XCTestCase {
         XCTAssertEqual(loaded.customWorkshopPaths, [workshopDirectory])
         XCTAssertTrue(loaded.audioCaptureEnabled)
         XCTAssertEqual(loaded.preferredLocale, "zh-CHS")
+        XCTAssertEqual(loaded.favoriteWallpaperIDs, ["123456", "200000"])
+        XCTAssertFalse(loaded.hideDockIconWhenClosed)
+        XCTAssertEqual(loaded.playlist, WallpaperPlaylistConfig(enabled: true, intervalMinutes: 15, shuffle: true, favoritesOnly: true))
     }
 
     func testStoreInitializationSaveUpdateAndReload() throws {
@@ -104,6 +112,33 @@ final class KabeConfigStoreTests: XCTestCase {
         XCTAssertTrue(configuration.audioCaptureEnabled)
         XCTAssertEqual(configuration.powerPolicy.targetFPS, 24)
         XCTAssertEqual(configuration.powerPolicy.batteryFPS, 30)
+        XCTAssertEqual(configuration.favoriteWallpaperIDs, [])
+        XCTAssertTrue(configuration.hideDockIconWhenClosed)
+        XCTAssertEqual(configuration.playlist, .default)
+    }
+
+    func testPlaylistAndFavoriteDefaultsAndNormalization() throws {
+        let json = """
+        {
+          "schemaVersion": 1,
+          "playlist": {
+            "enabled": true,
+            "intervalMinutes": 22
+          }
+        }
+        """
+        let data = try XCTUnwrap(json.data(using: .utf8))
+        let configuration = try JSONDecoder().decode(KabeConfiguration.self, from: data)
+        XCTAssertEqual(configuration.playlist, WallpaperPlaylistConfig(enabled: true, intervalMinutes: 15, shuffle: false, favoritesOnly: false))
+
+        var mutable = KabeConfiguration(favoriteWallpaperIDs: [" 1 ", "", "1", "2"])
+        XCTAssertEqual(mutable.favoriteWallpaperIDs, ["1", "2"])
+        mutable.setFavoriteWallpaper(false, id: "1")
+        XCTAssertEqual(mutable.favoriteWallpaperIDs, ["2"])
+        mutable.setFavoriteWallpaper(true, id: "3")
+        mutable.setFavoriteWallpaper(true, id: "3")
+        XCTAssertEqual(mutable.favoriteWallpaperIDs, ["2", "3"])
+        XCTAssertTrue(mutable.isFavoriteWallpaper("3"))
     }
 
     func testUserPropertyValueUsesStableJSONAndReadsLegacyEncoding() throws {
