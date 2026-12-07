@@ -97,12 +97,22 @@ public struct ShaderTranspiler: Sendable {
 
     private static func stageIO(_ varyings: [ShaderVariable]) throws -> String {
         var fields = ["float4 kabePosition [[position]];"]
-        for (i, v) in varyings.enumerated() {
-            guard v.count == nil, let type = UniformType(dialect: v.type), !type.matrix else {
+        var loc = 0
+        for v in varyings {
+            guard let type = UniformType(dialect: v.type), !type.matrix else {
                 throw shaderError("Unsupported varying \(v.name)")
             }
             let flat = type.scalar == "float" ? "" : ", flat"
-            fields.append("\(type.msl) \(Dialect.id(v.name)) [[user(locn\(i))\(flat)]];")
+            if let count = v.count {
+                guard (1...31).contains(count) else { throw shaderError("Unsupported varying array length \(v.name)[\(count)]") }
+                for k in 0..<count {
+                    fields.append("\(type.msl) \(Dialect.id(v.name))_\(k) [[user(locn\(loc))\(flat)]];")
+                    loc += 1
+                }
+            } else {
+                fields.append("\(type.msl) \(Dialect.id(v.name)) [[user(locn\(loc))\(flat)]];")
+                loc += 1
+            }
         }
         return "struct KabeStageIO {\n" + fields.joined(separator: "\n") + "\n};"
     }
@@ -153,7 +163,17 @@ public struct ShaderTranspiler: Sendable {
             member("float4 \(Dialect.id(stage.colorOutput ?? "gl_FragColor"))", "{}")
         }
         for v in stage.varyings {
-            member("\(Dialect.spell(v.type)) \(Dialect.id(v.name))", vertex ? "{}" : "kabeIn.\(Dialect.id(v.name))")
+            if let count = v.count {
+                let n = Dialect.id(v.name)
+                if vertex {
+                    member("\(Dialect.spell(v.type)) \(n)[\(count)]", "{}")
+                } else {
+                    let elems = (0..<count).map { "kabeIn.\(n)_\($0)" }.joined(separator: ", ")
+                    member("\(Dialect.spell(v.type)) \(n)[\(count)]", "{\(elems)}")
+                }
+            } else {
+                member("\(Dialect.spell(v.type)) \(Dialect.id(v.name))", vertex ? "{}" : "kabeIn.\(Dialect.id(v.name))")
+            }
         }
         for g in ShaderABI.globalFields where stage.uses.contains(g.name) {
             member((g.arrayCount == nil ? g.type.msl : "constant \(g.type.msl)*") + " " + g.name, "kabeGlobals." + g.name)
@@ -182,7 +202,14 @@ public struct ShaderTranspiler: Sendable {
         declarations.append("\(result)(\(params.joined(separator: ",\n"))) {\nkabeUser::KabeInvocation env {\(args.joined(separator: ", "))};\nenv.we_main();")
         if vertex {
             declarations.append("KabeStageIO out {}; out.kabePosition = env.gl_Position;")
-            for v in stage.varyings { let n = Dialect.id(v.name); declarations.append("out.\(n) = env.\(n);") }
+            for v in stage.varyings {
+                let n = Dialect.id(v.name)
+                if let count = v.count {
+                    for k in 0..<count { declarations.append("out.\(n)_\(k) = env.\(n)[\(k)];") }
+                } else {
+                    declarations.append("out.\(n) = env.\(n);")
+                }
+            }
             declarations.append("return out;")
         } else { declarations.append("return env.\(Dialect.id(stage.colorOutput ?? "gl_FragColor"));") }
         return declarations.joined(separator: "\n") + "\n}"

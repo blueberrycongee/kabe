@@ -188,21 +188,30 @@ enum Dialect {
     static func function(_ tokens: [String], structs: Set<String>, varWidths: [String: Int] = [:]) throws -> String {
         guard let i = tokens.firstIndex(of: "(") else { throw shaderError("Invalid function") }
         let (args, end) = try ShaderTokens.arguments(tokens, open: i)
+        var templateParams: [String] = []
         let params = try args.filter { $0 != ["void"] }.map { a in
             let ref = a.contains("out") || a.contains("inout")
             var parts = a.filter { !["out", "inout", "in", "lowp", "highp", "mediump"].contains($0) }
             if let array = parts.firstIndex(of: "[") {
                 guard array >= 2 else { throw shaderError("Invalid array parameter") }
                 let name = parts[array - 1]
+                if !ref {
+                    // Use a member template so both `constant float*` (e.g. g_AudioSpectrum16Left)
+                    // and local `thread float[N]` arrays bind without address-space mismatch.
+                    let tp = "KabeArr\(templateParams.count)"
+                    templateParams.append("typename \(tp)")
+                    return "\(tp) \(id(name))"
+                }
                 parts.replaceSubrange((array - 1)..<array, with: ["(", "&", name, ")"])
-                return "thread " + (!ref && !parts.contains("const") ? "const " : "") + (try render(parts, structs: structs))
+                return "thread " + (try render(parts, structs: structs))
             } else if ref {
                 guard parts.count >= 2 else { throw shaderError("Invalid out parameter") }
                 parts.insert("&", at: parts.count - 1)
             }
             return (ref ? "thread " : "") + (try render(parts, structs: structs))
         }
-        return try render(Array(tokens[..<i]), structs: structs) + "(" + params.joined(separator: ", ") + ") " +
+        let templatePrefix = templateParams.isEmpty ? "" : "template<\(templateParams.joined(separator: ", "))> "
+        return try templatePrefix + render(Array(tokens[..<i]), structs: structs) + "(" + params.joined(separator: ", ") + ") " +
             render(Array(tokens[end...]), structs: structs, varWidths: varWidths)
     }
 

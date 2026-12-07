@@ -217,6 +217,8 @@ public struct BuiltinAssetsProvider: VFSMount, Sendable {
         }
         put("models/util/solidlayer.json", #"{"material":"materials/util/solidlayer.json","autosize":true,"solid":true}"#)
         put("models/util/fullscreenlayer.json", #"{"material":"materials/util/fullscreenlayer.json","fullscreen":true}"#)
+        put("models/util/composelayer.json", #"{"material":"materials/util/composelayer.json","autosize":true}"#)
+        put("materials/util/composelayer.json", #"{"passes":[{"shader":"genericimage2","blending":"normal","cullmode":"nocull","depthtest":"disabled","depthwrite":"disabled","textures":[null]}]}"#)
         put("materials/util/solidlayer.json", #"{"passes":[{"shader":"genericimage2","blending":"normal","cullmode":"nocull","depthtest":"disabled","depthwrite":"disabled","textures":["util/white"]}]}"#)
         put("materials/util/solidlayer_instance.json", #"{"passes":[{"shader":"genericimage2","blending":"normal","cullmode":"nocull","depthtest":"disabled","depthwrite":"disabled","textures":["util/white"]}]}"#)
         put("materials/util/fullscreenlayer.json", #"{"passes":[{"shader":"passthrough","blending":"normal","cullmode":"nocull","depthtest":"disabled","depthwrite":"disabled","textures":[null]}]}"#)
@@ -225,9 +227,15 @@ public struct BuiltinAssetsProvider: VFSMount, Sendable {
         }
         files["materials/util/noise.tex"] = noiseTexture(size: 128)
         let softDot = softParticleTexture(size: 32)
-        for pTex in ["particle/beam/beam_1", "particle/debris/debris1", "particle/particle_soft", "particle/circle", "particle/smoke"] {
-            files["materials/\(pTex).tex"] = softDot
+        let haloTex = haloTexture(size: 64)
+        let shaftTex = lightShaftTexture(width: 64, height: 128)
+        files["materials/particle/soft.tex"] = softDot
+        files["materials/particle/halo.tex"] = haloTex
+        files["materials/particle/light_shafts.tex"] = shaftTex
+        for pTex in ["particle/beam/beam_1", "particle/debris/debris1", "particle/particle_soft", "particle/circle", "particle/smoke", "particle/halo_2"] {
+            files["materials/\(pTex).tex"] = pTex.contains("halo") ? haloTex : softDot
         }
+        files["materials/particle/light/light_shafts_6.tex"] = shaftTex
         return MemoryVFSMount(name: "kabe-builtin", files: files)
     }()
 
@@ -334,6 +342,53 @@ public struct BuiltinAssetsProvider: VFSMount, Sendable {
             state = state &* 6364136223846793005 &+ 1442695040888963407
             let b = UInt8((state >> 56) & 0xFF)
             pixels.append(contentsOf: [r, g, b, 255])
+        }
+        d.append(contentsOf: pixels)
+        return d
+    }
+
+    private static func haloTexture(size: Int) -> Data {
+        var d = Data("TEXV0005\0TEXI0001\0".utf8)
+        func ints(_ a: [Int32]) { for n in a { withUnsafeBytes(of: n.littleEndian) { d.append(contentsOf: $0) } } }
+        let s = Int32(size)
+        ints([0, 2, s, s, s, s, 0])
+        d.append(contentsOf: "TEXB0001\0".utf8)
+        ints([1, 1, s, s, s * s * 4])
+        var pixels: [UInt8] = []
+        pixels.reserveCapacity(size * size * 4)
+        let half = Double(size - 1) * 0.5
+        for y in 0..<size {
+            for x in 0..<size {
+                let dx = (Double(x) - half) / half, dy = (Double(y) - half) / half
+                let r = min(1.0, (dx * dx + dy * dy).squareRoot())
+                let glow = pow(max(0.0, 1.0 - r), 2.2)
+                let ring = exp(-pow((r - 0.55) * 6.0, 2.0)) * 0.45
+                let a = UInt8(max(0, min(255, Int((min(1.0, glow + ring) * 255.0).rounded()))))
+                pixels.append(contentsOf: [255, 255, 255, a])
+            }
+        }
+        d.append(contentsOf: pixels)
+        return d
+    }
+
+    private static func lightShaftTexture(width: Int, height: Int) -> Data {
+        var d = Data("TEXV0005\0TEXI0001\0".utf8)
+        func ints(_ a: [Int32]) { for n in a { withUnsafeBytes(of: n.littleEndian) { d.append(contentsOf: $0) } } }
+        let w = Int32(width), h = Int32(height)
+        ints([0, 2, w, h, w, h, 0])
+        d.append(contentsOf: "TEXB0001\0".utf8)
+        ints([1, 1, w, h, w * h * 4])
+        var pixels: [UInt8] = []
+        pixels.reserveCapacity(width * height * 4)
+        for y in 0..<height {
+            let v = Double(y) / Double(max(1, height - 1))
+            let vFade = sin(v * .pi)
+            for x in 0..<width {
+                let u = abs(Double(x) / Double(max(1, width - 1)) * 2.0 - 1.0)
+                let hFade = pow(max(0.0, 1.0 - u), 2.5)
+                let a = UInt8(max(0, min(255, Int((hFade * vFade * 255.0).rounded()))))
+                pixels.append(contentsOf: [255, 255, 255, a])
+            }
         }
         d.append(contentsOf: pixels)
         return d

@@ -75,10 +75,13 @@ struct SceneCamera {
         let y = simd_cross(z, x)
         let orientation = simd_float4x4(columns: (SIMD4(x, 0), SIMD4(y, 0), SIMD4(z, 0), [0, 0, 0, 1])).transpose
         if state.ortho {
+            let zoom = max(0.01, Float(general.get("zoom", Double(1.0))))
             let ratio = viewport / canvas
             let extent = viewport / (mode == .fit ? min(ratio.x, ratio.y) : max(ratio.x, ratio.y))
-            view = orientation * translation(-eye - SIMD3(canvas * 0.5, 0))
-            projection = scaling([2 / extent.x, 2 / extent.y, -1 / (2 * far)])
+            // In Wallpaper Engine 2D orthographic scenes, `camera.eye` stores the editor canvas pan
+            // position rather than the runtime wallpaper framing; always frame the ortho canvas center.
+            view = translation(-SIMD3(canvas * 0.5, 0))
+            projection = scaling([2 * zoom / extent.x, 2 * zoom / extent.y, -1 / (2 * far)])
             projection.columns.3.z = 0.5
         } else {
             let f = 1 / tan(Float(min(179, max(1, state.fov))) * .pi / 360)

@@ -145,8 +145,31 @@ final class SceneResources {
     }
     func sequence(_ name: String) throws -> AnimatedTexture {
         if let cached = textures[name] { return cached }
-        let path = [name, "materials/\(name)", "materials/\(name).tex", "\(name).tex"].first(where: vfs.exists)
-        guard let path else { throw KabeError.fileNotFound(name) }
+        let directPath = [name, "materials/\(name)", "materials/\(name).tex", "\(name).tex"].first(where: vfs.exists)
+        let path: String
+        if let directPath {
+            path = directPath
+        } else {
+            let lower = name.lowercased()
+            let fallback: String?
+            if lower.contains("shaft") || lower.contains("beam") || lower.contains("ray") {
+                fallback = "materials/particle/light_shafts.tex"
+            } else if lower.contains("halo") || lower.contains("glow") || lower.contains("flare") || lower.contains("orb") {
+                fallback = "materials/particle/halo.tex"
+            } else if lower.contains("noise") || lower.contains("grain") {
+                fallback = "materials/util/noise.tex"
+            } else if lower.contains("normal") || lower.contains("bump") {
+                fallback = "materials/util/normal.tex"
+            } else if lower.hasPrefix("particle/") || lower.contains("/particle/") {
+                fallback = "materials/particle/soft.tex"
+            } else if lower.hasPrefix("util/") || lower.hasPrefix("masks/") || lower.hasPrefix("effects/") {
+                fallback = "materials/util/white.tex"
+            } else {
+                fallback = nil
+            }
+            guard let fallback, vfs.exists(fallback) else { throw KabeError.fileNotFound(name) }
+            path = fallback
+        }
         let data = try vfs.readData(path)
         let result: AnimatedTexture
         if path.lowercased().hasSuffix(".tex") {
