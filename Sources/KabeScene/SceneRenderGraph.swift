@@ -1,0 +1,226 @@
+import Foundation
+import KabeCore
+import KabeShader
+import KabeVideo
+import Metal
+import Synchronization
+import simd
+
+/// A free list belongs to exactly one command buffer until Metal signals completion.
+/// Within that buffer an intermediate can be recycled after its last encoded read.
+final class SceneTargetPool: Sendable {
+    typealias List = [any MTLTexture]
+    struct Completed: @unchecked Sendable { let width, height: Int; let textures: List }
+    private let storage = Mutex<[Completed]>([])
+    func acquire(width: Int, height: Int) -> List {
+        storage.withLock {
+            $0.removeAll { $0.width != width || $0.height != height }
+            return $0.popLast()?.textures ?? []
+        }
+    }
+    func recycle(_ completed: Completed) { storage.withLock { if $0.count < 3 { $0.append(completed) } } }
+}
+
+final class SceneRenderGraph {
+    let commands: any MTLCommandBuffer
+    let gpu: SceneGPU
+    let assets: SceneResources
+    let width, height: Int
+    var globals: SceneFrameUniforms
+    private let pool: SceneTargetPool
+    private var free: SceneTargetPool.List
+    private var used = Set<ObjectIdentifier>()
+    private var videoFrames: [ObjectIdentifier: VideoFrame] = [:]
+    init(
+        commands: any MTLCommandBuffer, gpu: SceneGPU, assets: SceneResources, pool: SceneTargetPool,
+        width: Int, height: Int, globals: SceneFrameUniforms
+    ) {
+        self.commands = commands; self.gpu = gpu; self.assets = assets; self.pool = pool
+        self.width = width; self.height = height; self.globals = globals
+        free = pool.acquire(width: width, height: height)
+    }
+    func finish() {
+        let completed = SceneTargetPool.Completed(
+            width: width, height: height, textures: free.filter { used.contains(ObjectIdentifier($0)) })
+        commands.addCompletedHandler { [pool, completed, videoFrames] _ in
+            // CVPixelBuffer pool memory must not be reused while Metal is still sampling it.
+            withExtendedLifetime(videoFrames) { pool.recycle(completed) }
+        }
+    }
+    func give(_ texture: any MTLTexture) { used.insert(ObjectIdentifier(texture)); free.append(texture) }
+    func take(quarter: Bool = false, depth: Bool = false) throws -> any MTLTexture {
+        let w = quarter ? max(1, width / 4) : width, h = quarter ? max(1, height / 4) : height
+        return try take(width: w, height: h, depth: depth)
+    }
+    func take(width w: Int, height h: Int, depth: Bool = false) throws -> any MTLTexture {
+        let format: MTLPixelFormat = depth ? .depth32Float : .rgba16Float
+        if let i = free.firstIndex(where: { $0.width == w && $0.height == h && $0.pixelFormat == format }) {
+            return free.remove(at: i)
+        }
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: w, height: h, mipmapped: false)
+        d.storageMode = .private; d.usage = depth ? [.renderTarget] : [.shaderRead, .renderTarget]
+        guard let t = gpu.device.makeTexture(descriptor: d) else {
+            throw KabeError.resourceLimitExceeded("Render graph \(w)x\(h)")
+        }
+        return t
+    }
+    private func descriptor(_ t: any MTLTexture, _ color: MTLClearColor, load: Bool) -> MTLRenderPassDescriptor {
+        let d = MTLRenderPassDescriptor(), c = d.colorAttachments[0]!
+        c.texture = t; c.loadAction = load ? .load : .clear; c.storeAction = .store; c.clearColor = color
+        return d
+    }
+    func clear(_ t: any MTLTexture, _ color: MTLClearColor = MTLClearColorMake(0, 0, 0, 0)) throws {
+        guard let e = commands.makeRenderCommandEncoder(descriptor: descriptor(t, color, load: false)) else {
+            throw KabeError.metalUnavailable
+        }
+        e.endEncoding()
+    }
+    func draw(
+        _ pass: ScenePass, to target: any MTLTexture, inputs: [Int: SceneTexture] = [:],
+        vertices: (any MTLBuffer)? = nil, indices: (any MTLBuffer)? = nil, count: Int = 6,
+        transform: simd_float4x4? = nil, palette: (any MTLBuffer)? = nil, load: Bool = false,
+        alpha: Bool = false, depth: (any MTLTexture)? = nil
+    ) throws {
+        let pipeline = try gpu.pipeline(pass, format: target.pixelFormat, alpha: alpha, depth: depth != nil)
+        var bindings = inputs
+        for i in pipeline.reflection.textureSlots {
+            if pass.textures.indices.contains(i), let path = pass.textures[i].text, !path.isEmpty, !path.hasPrefix("_rt_") {
+                bindings[i] = try assets.texture(path, at: Double(globals.time))
+            }
+            if bindings[i] == nil { bindings[i] = try assets.texture("util/white") }
+        }
+        var frame = globals
+        if let transform {
+            frame.model = transform
+        } else {
+            frame.model = matrix_identity_float4x4; frame.view = frame.model; frame.projection = frame.model
+        }
+        let d = descriptor(target, MTLClearColorMake(0, 0, 0, 0), load: load)
+        if let depth {
+            d.depthAttachment.texture = depth; d.depthAttachment.loadAction = load ? .load : .clear
+            d.depthAttachment.storeAction = .store; d.depthAttachment.clearDepth = 1
+        }
+        guard let e = commands.makeRenderCommandEncoder(descriptor: d) else { throw KabeError.metalUnavailable }
+        defer { e.endEncoding() }
+        e.label = pass.shader; e.setRenderPipelineState(pipeline.state)
+        if depth != nil { e.setDepthStencilState(gpu.depthState) }
+        e.setVertexBuffer(vertices ?? gpu.clip, offset: 0, index: 0)
+        func bind(_ data: Data, _ index: Int) throws {
+            try data.withUnsafeBytes { bytes in
+                if bytes.count <= 4096 {
+                    e.setVertexBytes(bytes.baseAddress!, length: bytes.count, index: index)
+                    e.setFragmentBytes(bytes.baseAddress!, length: bytes.count, index: index)
+                } else {
+                    guard
+                        let b = gpu.device.makeBuffer(
+                            bytes: bytes.baseAddress!, length: bytes.count, options: .storageModeShared)
+                    else {
+                        throw KabeError.resourceLimitExceeded("Material buffer")
+                    }
+                    e.setVertexBuffer(b, offset: 0, index: index); e.setFragmentBuffer(b, offset: 0, index: index)
+                }
+            }
+        }
+        try bind(frame.bytes(bindings), 1); try bind(materialBytes(pipeline.reflection, pass.constants), 2)
+        if pipeline.reflection.usesBones {
+            guard let palette else { throw KabeError.invalidFormat("Missing skinning palette for \(pass.shader)") }
+            e.setVertexBuffer(palette, offset: 0, index: 3); e.setFragmentBuffer(palette, offset: 0, index: 3)
+        }
+        for i in pipeline.reflection.textureSlots {
+            let t = bindings[i]!
+            if let f = t.videoFrame { videoFrames[ObjectIdentifier(f.pixelBuffer)] = f }
+            e.setVertexTexture(t.texture, index: i); e.setFragmentTexture(t.texture, index: i)
+            e.setVertexSamplerState(t.sampler ?? gpu.sampler, index: i);
+            e.setFragmentSamplerState(t.sampler ?? gpu.sampler, index: i)
+        }
+        if let indices {
+            e.drawIndexedPrimitives(
+                type: .triangle, indexCount: count, indexType: .uint32, indexBuffer: indices, indexBufferOffset: 0)
+        } else {
+            e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: count)
+        }
+    }
+
+    /// Filter a single layer and return ownership of the final target. Passes never sample their own attachment.
+    func effects(_ layer: SceneLayer, source: any MTLTexture, background: any MTLTexture) throws -> any MTLTexture {
+        var current = source
+        for effect in layer.effects where effect.visible && effect.alpha > 0 {
+            let initial = current, partial = effect.alpha < 1
+            var named: [String: any MTLTexture] = [:]
+            for var pass in try assets.effects(effect, layer: layer) {
+                var inputs = [0: SceneTexture(current)]
+                var slots = pass.bindings
+                for (i, value) in pass.textures.enumerated() where slots[i] == nil {
+                    if let name = value.text, name.hasPrefix("_rt_") || named[name] != nil { slots[i] = name }
+                }
+                for (slot, name) in slots {
+                    let texture: any MTLTexture
+                    switch name {
+                    case "previous", "_rt_ImageLayerComposite": texture = current
+                    case "original": texture = initial
+                    case "_rt_FullFrameBuffer", "_rt_Scene": texture = background
+                    default:
+                        guard let t = named[name] else { throw KabeError.invalidFormat("Unknown effect target \(name)") }
+                        texture = t
+                    }
+                    inputs[slot] = SceneTexture(texture)
+                    if pass.textures.indices.contains(slot) { pass.textures[slot] = .null }
+                }
+                let next = try take(
+                    width: max(1, Int(Float(source.width) / pass.targetScale)),
+                    height: max(1, Int(Float(source.height) / pass.targetScale)))
+                try draw(pass, to: next, inputs: inputs)
+                if let name = pass.target, !name.isEmpty {
+                    if let old = named.updateValue(next, forKey: name) { give(old) }
+                } else {
+                    if current !== initial { give(current) }
+                    current = next
+                }
+            }
+            named.values.forEach(give)
+            if partial, current !== initial {
+                let next = try take(width: source.width, height: source.height)
+                try draw(
+                    .init(shader: "#mix", constants: ["strength": .number(effect.alpha)]), to: next,
+                    inputs: [0: SceneTexture(initial), 1: SceneTexture(current)])
+                give(initial); give(current); current = next
+            } else if current !== initial {
+                give(initial)
+            }
+        }
+        return current
+    }
+    func composite(_ layer: SceneLayer, over dest: any MTLTexture, source: any MTLTexture, blend: String) throws
+        -> any MTLTexture
+    {
+        let output = try take()
+        let rgb: SIMD3<Double> = layer.kind == .text ? .one : layer.color
+        let modes = ["normal", "additive", "multiply", "screen", "overlay", "darken", "lighten", "subtract"]
+        let mode = modes.firstIndex(of: blend.lowercased()) ?? 0
+        try draw(
+            .init(
+                shader: "#blend",
+                constants: [
+                    "modulation": ShaderValue(.vec4(rgb.x, rgb.y, rgb.z, layer.alpha)),
+                    "mode": .number(Double(mode))
+                ]), to: output,
+            inputs: [0: SceneTexture(dest), 1: SceneTexture(source)])
+        give(dest); give(source)
+        return output
+    }
+    func bloom(source: any MTLTexture, target: any MTLTexture, strength: Double, threshold: Double, tint: ShaderValue) throws {
+        let a = try take(quarter: true), b = try take(quarter: true)
+        try draw(
+            .init(shader: "effects/downsample_quarter_bloom", constants: ["threshold": .number(threshold)]),
+            to: a, inputs: [0: SceneTexture(source)])
+        for (src, dst, direction) in [(a, b, "1 0"), (b, a, "0 1")] {
+            try draw(
+                .init(shader: "effects/blur_gaussian", constants: ["direction": .string(direction)]), to: dst,
+                inputs: [0: SceneTexture(src)])
+        }
+        try draw(
+            .init(shader: "#bloom", constants: ["strength": .number(strength), "tint": tint]), to: target,
+            inputs: [0: SceneTexture(source), 1: SceneTexture(a)])
+        give(a); give(b)
+    }
+}
