@@ -1,0 +1,77 @@
+name: Kabe
+options:
+  bundleIdPrefix: dev.blueberrycongee
+  deploymentTarget:
+    macOS: "15.0"
+  xcodeVersion: "16.0"
+  minimumXcodeGenVersion: "2.38.0"
+  createIntermediateGroups: true
+  groupSortPosition: top
+
+packages:
+  Kabe:
+    path: .
+
+targets:
+  Kabe:
+    type: application
+    platform: macOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: Sources/KabeApp
+    dependencies:
+      - package: Kabe
+        product: KabeCore
+      - package: Kabe
+        product: KabeAssets
+      - package: Kabe
+        product: KabeShader
+      - package: Kabe
+        product: KabeScript
+      - package: Kabe
+        product: KabeAudio
+      - package: Kabe
+        product: KabeVideo
+      - package: Kabe
+        product: KabeScene
+      - package: Kabe
+        product: KabeWeb
+      - package: Kabe
+        product: KabeDesktop
+    settings:
+      base:
+        PRODUCT_NAME: Kabe
+        PRODUCT_BUNDLE_IDENTIFIER: dev.blueberrycongee.kabe
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        ARCHS: arm64
+        ONLY_ACTIVE_ARCH: YES
+        MACOSX_DEPLOYMENT_TARGET: "15.0"
+        SWIFT_VERSION: "6.0"
+        SWIFT_STRICT_CONCURRENCY: complete
+        GENERATE_INFOPLIST_FILE: YES
+        ENABLE_HARDENED_RUNTIME: YES
+        CODE_SIGN_STYLE: Automatic
+        COMBINE_HIDPI_IMAGES: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Kabe
+        INFOPLIST_KEY_LSApplicationCategoryType: "public.app-category.utilities"
+        INFOPLIST_KEY_NSHumanReadableCopyright: "Copyright © 2026 blueberrycongee. MIT License."
+    info:
+      path: .kabe-cache/Kabe-Info.plist
+      properties:
+        CFBundleName: Kabe
+        CFBundleDisplayName: Kabe
+        CFBundleIdentifier: dev.blueberrycongee.kabe
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+        LSMinimumSystemVersion: "15.0"
+        LSUIElement: false
+        NSPrincipalClass: NSApplication
+        NSHighResolutionCapable: true
+        NSSupportsAutomaticGraphicsSwitching: true
+        NSScreenCaptureUsageDescription: "Kabe uses ScreenCaptureKit audio capture to drive audio-reactive wallpapers and mute playback when other audio is playing."
+        NSAudioCaptureUsageDescription: "Kabe captures system audio for real-time FFT spectrum visualization in audio-reactive wallpapers."
+        NSMicrophoneUsageDescription: "Kabe may access audio input when configured by audio-reactive wallpapers."
+        NSDesktopFolderUsageDescription: "Kabe accesses folders you select to import local wallpapers and Steam Workshop content."
+        NSDocumentsFolderUsageDescription: "Kabe accesses folders you select to import local wallpapers and Steam Workshop content."
+        NSDownloadsFolderUsageDescription: "Kabe accesses folders you select to import downloaded wallpapers."
