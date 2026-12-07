@@ -305,9 +305,7 @@ public struct BuiltinAssetsProvider: VFSMount, Sendable {
         """)
         shader("passthrough", clipVertex, sampleFragment)
         shader("genericimage2", imageVertex, sampleFragment)
-        shader("genericimage4", imageVertex.replacingOccurrences(of: "vec2", with: "vec4"),
-               sampleFragment.replacingOccurrences(of: "vec2 v_TexCoord", with: "vec4 v_TexCoord")
-                .replacingOccurrences(of: ",v_TexCoord)", with: ",v_TexCoord.xy)"))
+        shader("genericimage4", image4Vertex, image4Fragment)
         shader("genericparticle", """
         #include "common_particles.h"
         attribute vec3 a_Position; attribute vec2 a_TexCoord; attribute vec4 a_Color;
@@ -369,13 +367,18 @@ public struct BuiltinAssetsProvider: VFSMount, Sendable {
         files["materials/util/noise.tex"] = noiseTex
         files["materials/util/clouds_256.tex"] = noiseTex
         let softDot = softParticleTexture(size: 32)
+        let ribbonTex = beamRibbonTexture(width: 32, height: 32)
         let haloTex = haloTexture(size: 64)
         let shaftTex = lightShaftTexture(width: 64, height: 128)
         files["materials/particle/soft.tex"] = softDot
         files["materials/particle/halo.tex"] = haloTex
         files["materials/particle/light_shafts.tex"] = shaftTex
         for pTex in ["particle/beam/beam_1", "particle/debris/debris1", "particle/particle_soft", "particle/circle", "particle/smoke", "particle/halo_2"] {
-            files["materials/\(pTex).tex"] = pTex.contains("halo") ? haloTex : softDot
+            if pTex.contains("beam") {
+                files["materials/\(pTex).tex"] = ribbonTex
+            } else {
+                files["materials/\(pTex).tex"] = pTex.contains("halo") ? haloTex : softDot
+            }
         }
         files["materials/particle/light/light_shafts_6.tex"] = shaftTex
         return MemoryVFSMount(name: "kabe-builtin", files: files)
@@ -387,13 +390,47 @@ public struct BuiltinAssetsProvider: VFSMount, Sendable {
     """
     static let imageVertex = """
     #include "common_vertex.h"
+    // [COMBO] {"combo":"SKINNING","type":"options","default":0}
     uniform mat4 g_ModelViewProjectionMatrix;
     attribute vec3 a_Position; attribute vec2 a_TexCoord; varying vec2 v_TexCoord;
-    void main() { gl_Position=ProjectVertex(g_ModelViewProjectionMatrix,a_Position); v_TexCoord=a_TexCoord; }
+    #if SKINNING
+    uniform mat4 g_Bones[128]; attribute uvec4 a_BoneIndices; attribute vec4 a_BoneWeights;
+    #endif
+    void main() {
+        vec4 p=vec4(a_Position,1.0);
+    #if SKINNING
+        mat4 skin=g_Bones[a_BoneIndices.x]*a_BoneWeights.x+g_Bones[a_BoneIndices.y]*a_BoneWeights.y+
+                  g_Bones[a_BoneIndices.z]*a_BoneWeights.z+g_Bones[a_BoneIndices.w]*a_BoneWeights.w;
+        p=mul(p,skin);
+    #endif
+        gl_Position=mul(p,g_ModelViewProjectionMatrix); v_TexCoord=a_TexCoord;
+    }
+    """
+    static let image4Vertex = """
+    #include "common_vertex.h"
+    // [COMBO] {"combo":"SKINNING","type":"options","default":0}
+    uniform mat4 g_ModelViewProjectionMatrix;
+    attribute vec3 a_Position; attribute vec4 a_TexCoord; varying vec4 v_TexCoord;
+    #if SKINNING
+    uniform mat4 g_Bones[128]; attribute uvec4 a_BoneIndices; attribute vec4 a_BoneWeights;
+    #endif
+    void main() {
+        vec4 p=vec4(a_Position,1.0);
+    #if SKINNING
+        mat4 skin=g_Bones[a_BoneIndices.x]*a_BoneWeights.x+g_Bones[a_BoneIndices.y]*a_BoneWeights.y+
+                  g_Bones[a_BoneIndices.z]*a_BoneWeights.z+g_Bones[a_BoneIndices.w]*a_BoneWeights.w;
+        p=mul(p,skin);
+    #endif
+        gl_Position=mul(p,g_ModelViewProjectionMatrix); v_TexCoord=a_TexCoord;
+    }
     """
     static let sampleFragment = """
     uniform sampler2D g_Texture0; varying vec2 v_TexCoord;
     void main() { gl_FragColor=texSample2D(g_Texture0,v_TexCoord); }
+    """
+    static let image4Fragment = """
+    uniform sampler2D g_Texture0; varying vec4 v_TexCoord;
+    void main() { gl_FragColor=texSample2D(g_Texture0,v_TexCoord.xy); }
     """
     static let meshVertex = """
     #include "common_vertex.h"
@@ -459,6 +496,27 @@ public struct BuiltinAssetsProvider: VFSMount, Sendable {
                 let dx = (Double(x) - half) / half, dy = (Double(y) - half) / half
                 let r = min(1.0, (dx * dx + dy * dy).squareRoot())
                 let alpha = UInt8(max(0, min(255, Int(((1.0 - r) * (1.0 - r) * 255.0).rounded()))))
+                pixels.append(contentsOf: [255, 255, 255, alpha])
+            }
+        }
+        d.append(contentsOf: pixels)
+        return d
+    }
+
+    private static func beamRibbonTexture(width: Int, height: Int) -> Data {
+        var d = Data("TEXV0005\0TEXI0001\0".utf8)
+        func ints(_ a: [Int32]) { for n in a { withUnsafeBytes(of: n.littleEndian) { d.append(contentsOf: $0) } } }
+        let w = Int32(width), h = Int32(height)
+        ints([0, 2, w, h, w, h, 0])
+        d.append(contentsOf: "TEXB0001\0".utf8)
+        ints([1, 1, w, h, w * h * 4])
+        var pixels: [UInt8] = []
+        pixels.reserveCapacity(width * height * 4)
+        for _ in 0..<height {
+            for x in 0..<width {
+                let u = abs(Double(x) / Double(max(1, width - 1)) * 2.0 - 1.0)
+                let falloff = pow(max(0.0, 1.0 - u), 2.2)
+                let alpha = UInt8(max(0, min(255, Int((falloff * 255.0).rounded()))))
                 pixels.append(contentsOf: [255, 255, 255, alpha])
             }
         }

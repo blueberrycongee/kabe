@@ -122,12 +122,16 @@ if [[ "$SKIP_NOTARIZE" -eq 0 ]]; then
 fi
 
 if [[ "$INSTALL_APP" -eq 1 ]]; then
-  echo "==> Installing to ~/Applications/Kabe.app"
-  mkdir -p "${HOME}/Applications"
+  INSTALL_TARGET="${KABE_INSTALL_APP:-/Applications/Kabe.app}"
+  echo "==> Installing to ${INSTALL_TARGET}"
+  mkdir -p "$(dirname "$INSTALL_TARGET")"
   pkill -x Kabe 2>/dev/null || true
-  rm -rf "${HOME}/Applications/Kabe.app"
-  ditto "$OUT_APP" "${HOME}/Applications/Kabe.app"
-  codesign --verify --deep --strict "${HOME}/Applications/Kabe.app"
+  rm -rf "$INSTALL_TARGET"
+  if [[ "$INSTALL_TARGET" != "${HOME}/Applications/Kabe.app" ]]; then
+    rm -rf "${HOME}/Applications/Kabe.app"
+  fi
+  ditto "$OUT_APP" "$INSTALL_TARGET"
+  codesign --verify --deep --strict "$INSTALL_TARGET"
 fi
 
 rm -rf Kabe.xcodeproj .kabe-cache

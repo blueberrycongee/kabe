@@ -49,7 +49,7 @@ public enum MdlParser: Sendable {
         for _ in 0..<meshCount {
             meshes.append(try mesh(&r, version: version, headerFormat: format, skins: skins))
         }
-        var skeleton: MdlSkeleton?, animations: [MdlAnimation] = []
+        var skeleton: MdlSkeleton?, animations: [MdlAnimation] = [], attachments: [MdlAttachment] = []
         while r.remaining > 0 {
             var next = r
             if try next.readUInt8() == 0 { r = next; continue }
@@ -73,7 +73,9 @@ public enum MdlParser: Sendable {
             switch prefix {
             case "MDLS": skeleton = try bones(&body)
             case "MDLA": animations += try clips(&body, version: v, meshCount: meshCount)
-            case "MDAT", "MDLE", "MDMP": break // Auxiliary attachments, element transforms, and morphs.
+            case "MDAT":
+                if v == 1 { attachments += try Self.attachments(&body) }
+            case "MDLE", "MDMP": break // Auxiliary element transforms and morphs.
             default: throw KabeError.unsupportedVersion(tag)
             }
         }
@@ -88,7 +90,7 @@ public enum MdlParser: Sendable {
                 }
             }
         }
-        return MdlFile(version: version, meshes: meshes, skeleton: skeleton, animations: animations)
+        return MdlFile(version: version, meshes: meshes, skeleton: skeleton, animations: animations, attachments: attachments)
     }
 
     public static func parseSkeleton(_ data: Data) throws -> MdlSkeleton {
@@ -183,5 +185,23 @@ public enum MdlParser: Sendable {
                                type: type, constraintsJSON: json.isEmpty ? nil : json))
         }
         return try MdlSkeleton(bones: bones)
+    }
+
+    private static func attachments(_ r: inout BinaryReader) throws -> [MdlAttachment] {
+        guard r.remaining >= 2 else { return [] }
+        let count = Int(try r.readUInt16())
+        guard count <= 4096 else { throw KabeError.corruptedData("Excessive MDAT attachments") }
+        var result: [MdlAttachment] = []
+        result.reserveCapacity(count)
+        for _ in 0..<count {
+            let rawBone = try r.readUInt16()
+            let name = try r.readNullTerminatedString()
+            let transform = try simd_float4x4(columns: (r.vec4(), r.vec4(), r.vec4(), r.vec4()))
+            result.append(MdlAttachment(
+                name: name,
+                boneIndex: rawBone == .max ? nil : Int(rawBone),
+                transform: transform))
+        }
+        return result
     }
 }

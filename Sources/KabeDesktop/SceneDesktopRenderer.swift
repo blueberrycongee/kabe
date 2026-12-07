@@ -146,18 +146,30 @@ public final class SceneDesktopRenderer: NSObject, DesktopSurfaceRenderer, MTKVi
         surface.resizeDrawable()
         surface.delegate = self
         surface.onWindowAttached = { [weak self] in
-            self?.presentInitialFrameIfNeeded()
+            self?.handleWindowAttached()
         }
-        let displayLinkTarget = SceneDisplayLinkTarget(owner: self)
-        self.displayLinkTarget = displayLinkTarget
-        let displayLink = surface.displayLink(
-            target: displayLinkTarget,
+        installDisplayLink()
+    }
+
+    private func handleWindowAttached() {
+        installDisplayLink()
+        presentInitialFrameIfNeeded()
+    }
+
+    private func installDisplayLink() {
+        displayLinkToken?.invalidate()
+        displayLink = nil
+        displayLinkToken = nil
+        let target = displayLinkTarget ?? SceneDisplayLinkTarget(owner: self)
+        displayLinkTarget = target
+        let link = surface.displayLink(
+            target: target,
             selector: #selector(SceneDisplayLinkTarget.fire(_:))
         )
-        displayLink.isPaused = true
-        displayLink.add(to: .main, forMode: .common)
-        self.displayLink = displayLink
-        displayLinkToken = SceneDisplayLinkToken(displayLink: displayLink)
+        link.isPaused = renderingPaused
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+        displayLinkToken = SceneDisplayLinkToken(displayLink: link)
         updateDisplayLinkFrameRate()
     }
 

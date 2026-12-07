@@ -37,6 +37,13 @@ import simd
     private var pointerDirty = false
     private var hoveredLayerID: Int?
     private var pressedLayerID: Int?
+    struct EvaluatedPuppetPose {
+        let cropOffset: SIMD2<Float>
+        let boneWorlds: [simd_float4x4]
+        let palette: [simd_float4x4]
+        let attachments: [String: MdlAttachment]
+    }
+    var evaluatedPoses: [Int: EvaluatedPuppetPose] = [:]
     var layerFallbackSizes: [Int: SIMD2<Float>] = [:]
 
     public init(
@@ -244,11 +251,22 @@ import simd
             colorFormat: useHDR ? .rgba16Float : .rgba8Unorm, globals: frame, bufferPool: bufferPool)
         var dest = try graph.take()
         try graph.clear(dest, MTLClearColorMake(c.x, c.y, c.z, state.clearEnabled ? 1 : 0))
+        evaluatedPoses.removeAll(keepingCapacity: true)
         var transforms: [Int: simd_float4x4] = [:]
         func world(_ l: SceneLayer) -> simd_float4x4 {
             if let m = transforms[l.id] { return m }
             let p = l.parent.withLock { $0 }, local = camera.localTransform(l)
-            let m = p.map { world($0) * local } ?? local
+            let m: simd_float4x4
+            if let p {
+                if let attachmentName = l.bag["attachment"]?.text, !attachmentName.isEmpty,
+                   let attachmentTransform = puppetAttachmentTransform(parent: p, name: attachmentName) {
+                    m = world(p) * attachmentTransform * local
+                } else {
+                    m = world(p) * local
+                }
+            } else {
+                m = local
+            }
             transforms[l.id] = m
             return m
         }
@@ -301,11 +319,22 @@ import simd
     }
 
     private func computeWorldTransforms() -> [Int: simd_float4x4] {
+        evaluatedPoses.removeAll(keepingCapacity: true)
         var transforms: [Int: simd_float4x4] = [:]
         func world(_ l: SceneLayer) -> simd_float4x4 {
             if let m = transforms[l.id] { return m }
             let p = l.parent.withLock { $0 }, local = camera.localTransform(l)
-            let m = p.map { world($0) * local } ?? local
+            let m: simd_float4x4
+            if let p {
+                if let attachmentName = l.bag["attachment"]?.text, !attachmentName.isEmpty,
+                   let attachmentTransform = puppetAttachmentTransform(parent: p, name: attachmentName) {
+                    m = world(p) * attachmentTransform * local
+                } else {
+                    m = world(p) * local
+                }
+            } else {
+                m = local
+            }
             transforms[l.id] = m
             return m
         }

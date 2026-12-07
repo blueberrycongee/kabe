@@ -29,6 +29,9 @@ import KabeCore
         let skeleton = try #require(model.skeleton)
         #expect(skeleton.bones.count == 71)
         #expect(model.meshes.first?.vertices.count == 4847)
+        #expect(model.attachments.count == 1)
+        #expect(model.attachments.first?.name == "Attachment")
+        #expect(model.attachments.first?.boneIndex == 40)
         let idle = try #require(model.animations.first { $0.id == 139 || $0.name == "idle" })
         let palette = MdlPoseEvaluator.palette(
             skeleton: skeleton, layers: [MdlPoseLayer(animation: idle, time: 1.0, blend: 1)])
@@ -38,6 +41,46 @@ import KabeCore
                 for row in 0..<4 { #expect(matrix[column][row].isFinite) }
             }
         }
+    }
+
+    @Test @MainActor func kobeniGenericImage4PuppetAnimatesCharacterAndAttachment() async throws {
+        let root = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Kabe/Workshops/kobeni-wallpaper")
+        guard FileManager.default.fileExists(atPath: root.appendingPathComponent("scene.json").path) else { return }
+        let scene = try await HeadlessSceneRenderer(directory: root, width: 320, height: 180)
+        // Disable CRT post-processing & clock so measured pixel motion comes purely from Kobeni + smoke.
+        scene.renderer.updateUserProperties([
+            "fxtogglecrtstyle": .bool(false),
+            "toggledatetime": .bool(false),
+            "toggleaudiovisualizer": .bool(false),
+        ])
+        _ = try scene.render(frames: 2, deltaTime: 1.0 / 30.0)
+        let frameA = scene.readRGBA()
+        let poseA = try #require(scene.renderer.evaluatedPoses[47])
+        _ = try scene.render(frames: 150, deltaTime: 1.0 / 30.0)
+        let frameB = scene.readRGBA()
+        let poseB = try #require(scene.renderer.evaluatedPoses[47])
+        // Verify bone 40 (cigarette hand attachment) actually moves across the idle loop.
+        let posA = poseA.boneWorlds[40].columns.3
+        let posB = poseB.boneWorlds[40].columns.3
+        let boneDisplacement = hypot(posA.x - posB.x, posA.y - posB.y)
+        #expect(boneDisplacement > 1.0)
+        // Verify rendered character region (center 40% x 60%) shows strong visible pixel motion.
+        var maxDelta = 0
+        var movedPixels = 0
+        for y in 36..<144 {
+            for x in 96..<224 {
+                let idx = (y * 320 + x) * 4
+                let dr = abs(Int(frameA[idx]) - Int(frameB[idx]))
+                let dg = abs(Int(frameA[idx + 1]) - Int(frameB[idx + 1]))
+                let db = abs(Int(frameA[idx + 2]) - Int(frameB[idx + 2]))
+                let d = max(dr, max(dg, db))
+                if d > maxDelta { maxDelta = d }
+                if d > 12 { movedPixels += 1 }
+            }
+        }
+        #expect(maxDelta > 40)
+        #expect(movedPixels > 200)
     }
 
     @Test @MainActor func conditionalComboBindingTogglesKobeniVignette() async throws {

@@ -34,10 +34,9 @@ extension SceneRenderer {
             let definition = try assets.imageSource(l)
             material = definition.material; descriptor = definition.descriptor
             if let model = definition.model {
-                try drawModel(
+                return try drawModel(
                     model, layer: l, material: material, world: world, cropOffset: descriptor.get("cropoffset", SIMD2<Float>.zero),
-                    source: source, blend: &blend, graph: graph)
-                return false
+                    source: &source, background: background, blend: &blend, graph: graph)
             }
             if let tex = definition.texture { image = try sample(tex, layer: l) }
         case .text: image = try SceneTexture(texts[l.id, default: SceneTextRenderer()].texture(for: l, device: device, vfs: assets.vfs))
@@ -378,46 +377,105 @@ extension SceneRenderer {
         graph.give(source); source = next
     }
 
+    func evaluatePuppetPose(
+        for l: SceneLayer, model: SceneModel, cropOffset: SIMD2<Float>
+    ) -> EvaluatedPuppetPose? {
+        if let cached = evaluatedPoses[l.id] { return cached }
+        guard let skeleton = model.skeleton else { return nil }
+        let boneWorlds: [simd_float4x4]
+        if l.animations.isEmpty {
+            boneWorlds = MdlPoseEvaluator.boneWorlds(skeleton: skeleton, animation: model.animations.first, at: elapsed)
+        } else {
+            var poseLayers: [MdlPoseLayer] = []
+            for a in l.animations where a.bag.get("visible", true) {
+                let id = a.bag.get("animation", a.bag.get("id", -1))
+                guard
+                    let clip = model.animations.first(where: { $0.id == id || $0.name == a.name }) ?? model.animations.first
+                else { continue }
+                a.bag["framecount"] = .number(Double(clip.frameCount))
+                if a.isPlaying && l.isPlaying { a.frame += Double(frame.dt * clip.fps) * a.rate }
+                var weight = a.blend
+                let seconds = a.frame / Double(clip.fps)
+                let fade = a.bag.get("blendtime", 0.5)
+                if a.bag.get("blendin", false), fade > 0 { weight *= min(1, max(0, seconds / fade)) }
+                if a.bag.get("blendout", false), fade > 0, clip.mode != .loop {
+                    weight *= min(1, max(0, (Double(clip.frameCount) / Double(clip.fps) - seconds) / fade))
+                }
+                poseLayers.append(
+                    MdlPoseLayer(
+                        animation: clip, time: seconds, blend: weight,
+                        visible: true, additive: a.bag.get("additive", false)))
+            }
+            boneWorlds = MdlPoseEvaluator.boneWorlds(skeleton: skeleton, layers: poseLayers)
+        }
+        var palette = zip(boneWorlds, skeleton.inverseBindMatrices).map(*)
+        palette += Array(repeating: matrix_identity_float4x4, count: max(0, 128 - palette.count))
+        let pose = EvaluatedPuppetPose(
+            cropOffset: cropOffset, boneWorlds: boneWorlds, palette: palette, attachments: model.attachments)
+        evaluatedPoses[l.id] = pose
+        return pose
+    }
+
+    func puppetAttachmentTransform(parent p: SceneLayer, name: String) -> simd_float4x4? {
+        guard [.image, .model].contains(p.kind),
+              let definition = try? assets.imageSource(p),
+              let model = definition.model,
+              let attachment = model.attachments[name] ?? model.attachments[name.lowercased()]
+        else { return nil }
+        let cropOffset = definition.descriptor.get("cropoffset", SIMD2<Float>.zero)
+        let boneMatrix: simd_float4x4
+        if let boneIndex = attachment.boneIndex,
+           let pose = evaluatePuppetPose(for: p, model: model, cropOffset: cropOffset),
+           pose.boneWorlds.indices.contains(boneIndex) {
+            boneMatrix = pose.boneWorlds[boneIndex]
+        } else {
+            boneMatrix = matrix_identity_float4x4
+        }
+        return translation(SIMD3(cropOffset, 0)) * boneMatrix * attachment.transform
+    }
+
     private func drawModel(
         _ model: SceneModel, layer l: SceneLayer, material: String?, world: simd_float4x4,
-        cropOffset: SIMD2<Float>, source: any MTLTexture, blend: inout String, graph: SceneRenderGraph
-    ) throws {
+        cropOffset: SIMD2<Float>, source: inout any MTLTexture, background: any MTLTexture,
+        blend: inout String, graph: SceneRenderGraph
+    ) throws -> Bool {
         var palette: (any MTLBuffer)?
-        if let skeleton = model.skeleton {
-            var matrices: [simd_float4x4]
-            if l.animations.isEmpty {
-                matrices = MdlPoseEvaluator.palette(skeleton: skeleton, animation: model.animations.first, at: elapsed)
-            } else {
-                var poseLayers: [MdlPoseLayer] = []
-                for a in l.animations where a.bag.get("visible", true) {
-                    let id = a.bag.get("animation", a.bag.get("id", -1))
-                    guard
-                        let clip = model.animations.first(where: { $0.id == id || $0.name == a.name }) ?? model.animations.first
-                    else { continue }
-                    a.bag["framecount"] = .number(Double(clip.frameCount))
-                    if a.isPlaying && l.isPlaying { a.frame += Double(frame.dt * clip.fps) * a.rate }
-                    var weight = a.blend
-                    let seconds = a.frame / Double(clip.fps)
-                    let fade = a.bag.get("blendtime", 0.5)
-                    if a.bag.get("blendin", false), fade > 0 { weight *= min(1, max(0, seconds / fade)) }
-                    if a.bag.get("blendout", false), fade > 0, clip.mode != .loop {
-                        weight *= min(1, max(0, (Double(clip.frameCount) / Double(clip.fps) - seconds) / fade))
-                    }
-                    poseLayers.append(
-                        MdlPoseLayer(
-                            animation: clip, time: seconds, blend: weight,
-                            visible: true, additive: a.bag.get("additive", false)))
-                }
-                matrices = MdlPoseEvaluator.palette(skeleton: skeleton, layers: poseLayers)
-            }
-            matrices += Array(repeating: matrix_identity_float4x4, count: max(0, 128 - matrices.count))
-            palette = try buffer(matrices, device)
+        if let pose = evaluatePuppetPose(for: l, model: model, cropOffset: cropOffset) {
+            palette = try buffer(pose.palette, device)
         }
-        let depth = try graph.take(depth: true)
-        defer { graph.give(depth) }
+        let applyEffectsPreSkinning = l.kind == .image && l.effects.contains { $0.visible && $0.alpha > 0 }
+        var prefilteredTextures: [String: any MTLTexture] = [:]
+        defer { for tex in prefilteredTextures.values { graph.give(tex) } }
+        var effectsApplied = false
+        var depth: (any MTLTexture)?
+        defer { if let depth { graph.give(depth) } }
         var load = false
+        var usedAlphaBlend = false
         for mesh in model.meshes {
             for var pass in try assets.meshPasses(mesh, material: material, layer: l) {
+                var inputs: [Int: SceneTexture] = [:]
+                if applyEffectsPreSkinning, let texName = pass.textures.first?.text, !texName.isEmpty, !texName.hasPrefix("_rt_") {
+                    let filteredTex: any MTLTexture
+                    if let cached = prefilteredTextures[texName] {
+                        filteredTex = cached
+                    } else {
+                        let base = try sample(texName, layer: l)
+                        var dim = SIMD2<Float>(Float(base.texture.width), Float(base.texture.height))
+                        let maxEdge = min(Float(max(graph.width, graph.height)), 2048)
+                        let longest = max(dim.x, dim.y)
+                        if longest > maxEdge, maxEdge > 0 { dim *= (maxEdge / longest) }
+                        var surface = try graph.take(width: max(1, Int(ceil(dim.x))), height: max(1, Int(ceil(dim.y))))
+                        try graph.draw(.init(shader: "passthrough"), to: surface, inputs: [0: base])
+                        surface = try graph.effects(l, source: surface, background: background)
+                        prefilteredTextures[texName] = surface
+                        filteredTex = surface
+                    }
+                    var wrapped = SceneTexture(filteredTex)
+                    wrapped.sampler = (try? assets.texture(texName, at: elapsed))?.sampler
+                    inputs[0] = wrapped
+                    pass.textures[0] = .null
+                    effectsApplied = true
+                }
                 if pass.shader == "#lit" || pass.shader == "generic3d" {
                     let state = bridge.sceneState()
                     pass.constants["ambient"] = ShaderValue(.init(state.ambientColor))
@@ -427,12 +485,32 @@ extension SceneRenderer {
                         pass.constants["lightDirection"] = ShaderValue(.init(light.origin - l.origin))
                     }
                 }
+                let lowerBlend = pass.blend.lowercased()
+                let useAlpha = !pass.depthTest || lowerBlend == "translucent" || lowerBlend == "additive"
+                let blendPreset: SceneGPU.BlendPreset? =
+                    lowerBlend == "additive" ? .additive : (useAlpha ? .alpha : nil)
+                let passDepth: (any MTLTexture)?
+                if pass.depthTest {
+                    if depth == nil { depth = try graph.take(depth: true) }
+                    passDepth = depth
+                } else {
+                    passDepth = nil
+                }
                 try graph.draw(
-                    pass, to: source, vertices: mesh.vertices, indices: mesh.indices, count: mesh.count,
-                    transform: world * translation(SIMD3(cropOffset, 0)), palette: palette, load: load, depth: depth)
+                    pass, to: source, inputs: inputs, vertices: mesh.vertices, indices: mesh.indices, count: mesh.count,
+                    transform: world * translation(SIMD3(cropOffset, 0)), palette: palette, load: load,
+                    alpha: useAlpha, blendPreset: blendPreset, depth: passDepth)
+                if useAlpha { usedAlphaBlend = true }
                 blend = pass.blend; load = true
             }
         }
-        if !load { try graph.clear(source) }
+        if !load {
+            try graph.clear(source)
+        } else if usedAlphaBlend {
+            let next = try graph.take()
+            try graph.draw(.init(shader: "#straight"), to: next, inputs: [0: SceneTexture(source)])
+            graph.give(source); source = next
+        }
+        return effectsApplied
     }
 }

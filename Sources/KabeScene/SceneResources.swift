@@ -88,6 +88,7 @@ struct SceneModel {
     let meshes: [SceneMesh]
     let skeleton: MdlSkeleton?
     let animations: [MdlAnimation]
+    let attachments: [String: MdlAttachment]
 }
 
 struct SceneImageSource {
@@ -101,6 +102,7 @@ final class SceneResources {
     let device: any MTLDevice
     let builtinLighting: Bool
     let builtinImageVertex: Bool
+    let builtinImage4Vertex: Bool
     private let bridge: SceneScriptBridge
     private struct MeshKey: Hashable { let path, skeleton: String; let clips: [String] }
     private var textures: [String: AnimatedTexture] = [:], models: [MeshKey: SceneModel] = [:]
@@ -144,6 +146,7 @@ final class SceneResources {
         self.device = device; self.bridge = bridge
         builtinLighting = !vfs.exists("shaders/generic3d.frag")
         builtinImageVertex = !vfs.exists("shaders/genericimage2.vert")
+        builtinImage4Vertex = !vfs.exists("shaders/genericimage4.vert")
         self.vfs = CompositeVFS(mounts: [SceneMount(source: vfs), BuiltinAssetsProvider()])
     }
     func json(_ path: String, layer: SceneLayer, effect: SceneEffect? = nil) throws -> SceneBag {
@@ -326,7 +329,12 @@ final class SceneResources {
                 vertices: buffer(vertices, device), indices: buffer(mesh.indices, device),
                 count: mesh.indices.count, material: mesh.materialPaths.first, skinned: skinned)
         }
-        let model = SceneModel(meshes: meshes, skeleton: skel, animations: clips)
+        var attachmentsByName: [String: MdlAttachment] = [:]
+        for attachment in file.attachments {
+            attachmentsByName[attachment.name] = attachment
+            attachmentsByName[attachment.name.lowercased()] = attachment
+        }
+        let model = SceneModel(meshes: meshes, skeleton: skel, animations: clips, attachments: attachmentsByName)
         models[key] = model
         return model
     }
@@ -355,12 +363,16 @@ struct ScenePass: Equatable {
     var constants: SceneFields = [:]
     var textures: [ShaderValue] = []
     var blend = "normal"
+    var depthTest = true
     var target: String?
     var targetScale: Float = 1
     var bindings: [Int: String] = [:]
 
     mutating func override(_ f: SceneFields) {
         shader = f.get("shader", shader); blend = f.get("blending", blend)
+        if let dt = f["depthtest"]?.text?.lowercased() {
+            depthTest = dt != "disabled" && dt != "false" && dt != "0"
+        }
         target = f["target"]?.text ?? target
         for binding in f.entries("bind") {
             if let slot = binding["index"].flatMap(Int.decodeSceneValue), (0..<16).contains(slot) {
@@ -390,7 +402,10 @@ extension SceneResources {
             pass.override(layer.bag.fields)
             if mesh.skinned {
                 pass.combos["SKINNING"] = 1
-                if pass.shader == "genericimage2", builtinImageVertex { pass.shader = "#puppet" }
+                if (pass.shader == "genericimage2" && builtinImageVertex)
+                    || (pass.shader == "genericimage4" && builtinImage4Vertex) {
+                    pass.shader = "#puppet"
+                }
             }
             if pass.shader == "generic3d", builtinLighting { pass.shader = "#lit" }
             return pass

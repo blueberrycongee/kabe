@@ -30,8 +30,8 @@ public enum MdlPoseEvaluator: Sendable {
         var scale: SIMD3<Float>
     }
 
-    public static func palette(skeleton: MdlSkeleton, animation: MdlAnimation? = nil,
-                               at time: TimeInterval = 0) -> [simd_float4x4] {
+    public static func boneWorlds(skeleton: MdlSkeleton, animation: MdlAnimation? = nil,
+                                  at time: TimeInterval = 0) -> [simd_float4x4] {
         // Historical single-clip helper used by simple/static callers. Semantically it is
         // equivalent to one fully opaque, non-additive layer for tracks that exist, while
         // missing tracks continue to inherit the bind pose exactly as before.
@@ -44,18 +44,17 @@ public enum MdlPoseEvaluator: Sendable {
             }
             worlds.append(bone.parentIndex.map { worlds[$0] * local } ?? local)
         }
-        return zip(worlds, skeleton.inverseBindMatrices).map(*)
+        return worlds
     }
 
-    /// Evaluates a complete Wallpaper Engine animation-layer stack.
-    ///
-    /// This intentionally does **not** lerp 4x4 matrices. Matrix lerp shears/skews skinned
-    /// meshes and is the main source of tearing on dense puppet meshes. Instead every clip
-    /// is sampled as TRS, normal layers contribute their first-frame pose plus the weighted
-    /// delta to the current frame, additive layers contribute only that delta, rotation is
-    /// composed as quaternion multiplication, and the resulting local transforms are then
-    /// hierarchically concatenated before multiplication by inverse-bind matrices.
-    public static func palette(skeleton: MdlSkeleton, layers: [MdlPoseLayer]) -> [simd_float4x4] {
+    public static func palette(skeleton: MdlSkeleton, animation: MdlAnimation? = nil,
+                               at time: TimeInterval = 0) -> [simd_float4x4] {
+        zip(boneWorlds(skeleton: skeleton, animation: animation, at: time), skeleton.inverseBindMatrices).map(*)
+    }
+
+    /// Evaluates a complete Wallpaper Engine animation-layer stack and returns world-space
+    /// bone matrices (used for both skinning palettes and MDAT bone attachments).
+    public static func boneWorlds(skeleton: MdlSkeleton, layers: [MdlPoseLayer]) -> [simd_float4x4] {
         struct WeightedLayer {
             let layer: MdlPoseLayer
             let poseBlend: Double
@@ -132,7 +131,19 @@ public enum MdlPoseEvaluator: Sendable {
             local.columns.3 = SIMD4(position, 1)
             worlds.append(bone.parentIndex.map { worlds[$0] * local } ?? local)
         }
-        return zip(worlds, skeleton.inverseBindMatrices).map(*)
+        return worlds
+    }
+
+    /// Evaluates a complete Wallpaper Engine animation-layer stack.
+    ///
+    /// This intentionally does **not** lerp 4x4 matrices. Matrix lerp shears/skews skinned
+    /// meshes and is the main source of tearing on dense puppet meshes. Instead every clip
+    /// is sampled as TRS, normal layers contribute their first-frame pose plus the weighted
+    /// delta to the current frame, additive layers contribute only that delta, rotation is
+    /// composed as quaternion multiplication, and the resulting local transforms are then
+    /// hierarchically concatenated before multiplication by inverse-bind matrices.
+    public static func palette(skeleton: MdlSkeleton, layers: [MdlPoseLayer]) -> [simd_float4x4] {
+        zip(boneWorlds(skeleton: skeleton, layers: layers), skeleton.inverseBindMatrices).map(*)
     }
 
     private static func interpolation(_ clip: MdlAnimation, track: [MdlKeyframe], at time: Double)

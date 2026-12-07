@@ -115,15 +115,29 @@ public struct MdlAnimation: Sendable {
     }
 }
 
+public struct MdlAttachment: Sendable, Equatable {
+    public let name: String
+    public let boneIndex: Int?
+    public let transform: simd_float4x4
+    public init(name: String, boneIndex: Int? = nil, transform: simd_float4x4 = matrix_identity_float4x4) {
+        self.name = name
+        self.boneIndex = boneIndex
+        self.transform = transform
+    }
+}
+
 public struct MdlFile: Sendable {
     public let version: Int
     public let meshes: [MdlMesh]
     public let skeleton: MdlSkeleton?
     public let animations: [MdlAnimation]
-    public init(version: Int = 23, meshes: [MdlMesh], skeleton: MdlSkeleton? = nil, animations: [MdlAnimation] = []) {
+    public let attachments: [MdlAttachment]
+    public init(version: Int = 23, meshes: [MdlMesh], skeleton: MdlSkeleton? = nil, animations: [MdlAnimation] = [],
+                attachments: [MdlAttachment] = []) {
         self.version = version
         self.meshes = meshes
         self.skeleton = skeleton
         self.animations = animations
+        self.attachments = attachments
     }
 }
