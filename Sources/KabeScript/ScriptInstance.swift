@@ -374,6 +374,34 @@ public final class ScriptInstance: @unchecked Sendable {
     public let id: String
     public let layerID: Int?
 
+    internal let updateFn: JSValue?
+    internal let initFn: JSValue?
+    internal let applyUserPropertiesFn: JSValue?
+    internal let cursorMoveFn: JSValue?
+    internal let cursorDownFn: JSValue?
+    internal let cursorUpFn: JSValue?
+    internal let cursorClickFn: JSValue?
+    internal let cursorEnterFn: JSValue?
+    internal let cursorLeaveFn: JSValue?
+    internal let mediaStatusChangedFn: JSValue?
+    internal let mediaPropertiesChangedFn: JSValue?
+    internal let mediaThumbnailChangedFn: JSValue?
+
+    public let hasInit: Bool
+    public let hasUpdate: Bool
+    public let hasCursorEventHandlers: Bool
+    internal let hasCursorMoveHandler: Bool
+    internal let hasCursorDownHandler: Bool
+    internal let hasCursorUpHandler: Bool
+    internal let hasCursorClickHandler: Bool
+    internal let hasCursorEnterHandler: Bool
+    internal let hasCursorLeaveHandler: Bool
+    internal let hasMediaStatusChangedHandler: Bool
+    internal let hasMediaPropertiesChangedHandler: Bool
+    internal let hasMediaThumbnailChangedHandler: Bool
+
+    public var hasCursorHandlers: Bool { hasCursorEventHandlers }
+
     private weak var engine: SceneScriptEngine?
     private weak var boundLayer: (any ScriptLayerProxy)?
     private let fallbackLayerName: String?
@@ -391,6 +419,19 @@ public final class ScriptInstance: @unchecked Sendable {
         initialError: String?,
         layer: (any ScriptLayerProxy)? = nil
     ) {
+        let updateFn = Self.exportedFunction(named: "update", from: exportsValue, in: engine)
+        let initFn = Self.exportedFunction(named: "init", from: exportsValue, in: engine)
+        let applyUserPropertiesFn = Self.exportedFunction(named: "applyUserProperties", from: exportsValue, in: engine)
+        let cursorMoveFn = Self.exportedFunction(named: "cursorMove", from: exportsValue, in: engine)
+        let cursorDownFn = Self.exportedFunction(named: "cursorDown", from: exportsValue, in: engine)
+        let cursorUpFn = Self.exportedFunction(named: "cursorUp", from: exportsValue, in: engine)
+        let cursorClickFn = Self.exportedFunction(named: "cursorClick", from: exportsValue, in: engine)
+        let cursorEnterFn = Self.exportedFunction(named: "cursorEnter", from: exportsValue, in: engine)
+        let cursorLeaveFn = Self.exportedFunction(named: "cursorLeave", from: exportsValue, in: engine)
+        let mediaStatusChangedFn = Self.exportedFunction(named: "mediaStatusChanged", from: exportsValue, in: engine)
+        let mediaPropertiesChangedFn = Self.exportedFunction(named: "mediaPropertiesChanged", from: exportsValue, in: engine)
+        let mediaThumbnailChangedFn = Self.exportedFunction(named: "mediaThumbnailChanged", from: exportsValue, in: engine)
+
         self.id = id
         self.engine = engine
         self.boundLayer = layer
@@ -398,6 +439,35 @@ public final class ScriptInstance: @unchecked Sendable {
         self.fallbackLayerName = layer?.name
         self.exportsValue = exportsValue
         self.lastCapturedError = initialError
+        self.updateFn = updateFn
+        self.initFn = initFn
+        self.applyUserPropertiesFn = applyUserPropertiesFn
+        self.cursorMoveFn = cursorMoveFn
+        self.cursorDownFn = cursorDownFn
+        self.cursorUpFn = cursorUpFn
+        self.cursorClickFn = cursorClickFn
+        self.cursorEnterFn = cursorEnterFn
+        self.cursorLeaveFn = cursorLeaveFn
+        self.mediaStatusChangedFn = mediaStatusChangedFn
+        self.mediaPropertiesChangedFn = mediaPropertiesChangedFn
+        self.mediaThumbnailChangedFn = mediaThumbnailChangedFn
+        self.hasInit = initFn != nil
+        self.hasUpdate = updateFn != nil
+        self.hasCursorMoveHandler = cursorMoveFn != nil
+        self.hasCursorDownHandler = cursorDownFn != nil
+        self.hasCursorUpHandler = cursorUpFn != nil
+        self.hasCursorClickHandler = cursorClickFn != nil
+        self.hasCursorEnterHandler = cursorEnterFn != nil
+        self.hasCursorLeaveHandler = cursorLeaveFn != nil
+        self.hasCursorEventHandlers = cursorMoveFn != nil
+            || cursorDownFn != nil
+            || cursorUpFn != nil
+            || cursorClickFn != nil
+            || cursorEnterFn != nil
+            || cursorLeaveFn != nil
+        self.hasMediaStatusChangedHandler = mediaStatusChangedFn != nil
+        self.hasMediaPropertiesChangedHandler = mediaPropertiesChangedFn != nil
+        self.hasMediaThumbnailChangedHandler = mediaThumbnailChangedFn != nil
     }
 
     public var isValid: Bool {
@@ -410,22 +480,6 @@ public final class ScriptInstance: @unchecked Sendable {
     public var lastError: String? {
         guard let engine else { return lastCapturedError }
         return engine.withLock { lastCapturedError }
-    }
-
-    public var hasInit: Bool {
-        hasExportedFunction("init")
-    }
-
-    public var hasUpdate: Bool {
-        hasExportedFunction("update")
-    }
-
-    public var hasCursorEventHandlers: Bool {
-        hasExportedFunction("cursorEnter")
-            || hasExportedFunction("cursorLeave")
-            || hasExportedFunction("cursorDown")
-            || hasExportedFunction("cursorUp")
-            || hasExportedFunction("cursorClick")
     }
 
     public var scriptProperties: [String: ScriptValue] {
@@ -445,88 +499,98 @@ public final class ScriptInstance: @unchecked Sendable {
     }
 
     public func hasExportedFunction(_ name: String) -> Bool {
-        guard let engine else { return false }
-        return engine.withLock {
-            guard let exportsValue,
-                  let fn = exportsValue.forProperty(name),
-                  !fn.isUndefined,
-                  !fn.isNull else {
-                return false
+        switch name {
+        case "init": return hasInit
+        case "update": return hasUpdate
+        case "applyUserProperties": return applyUserPropertiesFn != nil
+        case "cursorMove": return hasCursorMoveHandler
+        case "cursorDown": return hasCursorDownHandler
+        case "cursorUp": return hasCursorUpHandler
+        case "cursorClick": return hasCursorClickHandler
+        case "cursorEnter": return hasCursorEnterHandler
+        case "cursorLeave": return hasCursorLeaveHandler
+        case "mediaStatusChanged": return hasMediaStatusChangedHandler
+        case "mediaPropertiesChanged": return hasMediaPropertiesChangedHandler
+        case "mediaThumbnailChanged": return hasMediaThumbnailChangedHandler
+        default:
+            guard let engine else { return false }
+            return engine.withLock {
+                resolveFunction(name, in: engine) != nil
             }
-            return engine.isJSFunction(fn)
         }
     }
 
     @discardableResult
     public func evaluateInit(_ initialValue: ScriptValue = .null) -> ScriptValue {
-        invokeValueTransform(functionName: "init", argument: initialValue) ?? initialValue
+        guard hasInit else { return initialValue }
+        return invokeValueTransform(function: initFn, functionName: "init", argument: initialValue) ?? initialValue
     }
 
     @discardableResult
     public func evaluateUpdate(_ currentValue: ScriptValue = .null) -> ScriptValue {
-        invokeValueTransform(functionName: "update", argument: currentValue) ?? currentValue
+        guard hasUpdate else { return currentValue }
+        return invokeValueTransform(function: updateFn, functionName: "update", argument: currentValue) ?? currentValue
     }
 
     /// Evaluates `init(value)` and returns `nil` if the function returned `undefined` (for example,
     /// when mutating `thisLayer` properties directly rather than returning a transformed value).
     public func evaluateInitIfReturned(_ initialValue: ScriptValue = .null) -> ScriptValue? {
-        invokeValueTransform(functionName: "init", argument: initialValue)
+        guard hasInit else { return nil }
+        return invokeValueTransform(function: initFn, functionName: "init", argument: initialValue)
     }
 
     /// Evaluates `update(value)` and returns `nil` if the function returned `undefined` (for example,
     /// clock/date scripts that assign `thisLayer.text = ...` directly without returning a value).
     public func evaluateUpdateIfReturned(_ currentValue: ScriptValue = .null) -> ScriptValue? {
-        invokeValueTransform(functionName: "update", argument: currentValue)
+        guard hasUpdate else { return nil }
+        return invokeValueTransform(function: updateFn, functionName: "update", argument: currentValue)
     }
 
     public func applyUserProperties(_ changedProperties: [String: ScriptValue]) {
-        guard let engine else { return }
+        guard let applyUserPropertiesFn, let engine else { return }
         engine.withLock {
-            guard let fn = resolveFunction("applyUserProperties", in: engine) else { return }
             let jsArg = ScriptValueBridge.jsValue(from: .object(changedProperties), in: engine.context)
-            _ = callSafely(fn, arguments: [jsArg], functionName: "applyUserProperties", in: engine)
+            _ = callSafely(applyUserPropertiesFn, arguments: [jsArg], functionName: "applyUserProperties", in: engine)
         }
     }
 
     public func cursorMove(_ event: ScriptCursorEvent) {
-        dispatchCursorEvent(functionName: "cursorMove", event: event)
+        dispatchCursorEvent(function: cursorMoveFn, functionName: "cursorMove", event: event)
     }
 
     public func cursorDown(_ event: ScriptCursorEvent) {
-        dispatchCursorEvent(functionName: "cursorDown", event: event)
+        dispatchCursorEvent(function: cursorDownFn, functionName: "cursorDown", event: event)
     }
 
     public func cursorUp(_ event: ScriptCursorEvent) {
-        dispatchCursorEvent(functionName: "cursorUp", event: event)
+        dispatchCursorEvent(function: cursorUpFn, functionName: "cursorUp", event: event)
     }
 
     public func cursorClick(_ event: ScriptCursorEvent) {
-        dispatchCursorEvent(functionName: "cursorClick", event: event)
+        dispatchCursorEvent(function: cursorClickFn, functionName: "cursorClick", event: event)
     }
 
     public func cursorEnter(_ event: ScriptCursorEvent) {
-        dispatchCursorEvent(functionName: "cursorEnter", event: event)
+        dispatchCursorEvent(function: cursorEnterFn, functionName: "cursorEnter", event: event)
     }
 
     public func cursorLeave(_ event: ScriptCursorEvent) {
-        dispatchCursorEvent(functionName: "cursorLeave", event: event)
+        dispatchCursorEvent(function: cursorLeaveFn, functionName: "cursorLeave", event: event)
     }
 
     public func mediaStatusChanged(_ event: ScriptMediaStatusEvent) {
-        guard let engine else { return }
+        guard let mediaStatusChangedFn, let engine else { return }
         engine.withLock {
-            guard let fn = resolveFunction("mediaStatusChanged", in: engine) else { return }
             let obj = JSValue(newObjectIn: engine.context)!
             obj.setObject(event.enabled, forKeyedSubscript: "enabled" as NSString)
             obj.setObject(event.state.rawValue, forKeyedSubscript: "state" as NSString)
-            _ = callSafely(fn, arguments: [obj], functionName: "mediaStatusChanged", in: engine)
+            _ = callSafely(mediaStatusChangedFn, arguments: [obj], functionName: "mediaStatusChanged", in: engine)
         }
     }
 
     public func mediaPropertiesChanged(_ event: ScriptMediaPropertiesEvent) {
-        guard let engine else { return }
+        guard let mediaPropertiesChangedFn, let engine else { return }
         engine.withLock {
-            guard let fn = resolveFunction("mediaPropertiesChanged", in: engine) else { return }
             let obj = JSValue(newObjectIn: engine.context)!
             obj.setObject(event.title, forKeyedSubscript: "title" as NSString)
             obj.setObject(event.artist, forKeyedSubscript: "artist" as NSString)
@@ -535,14 +599,13 @@ public final class ScriptInstance: @unchecked Sendable {
             obj.setObject(event.albumArtist, forKeyedSubscript: "albumArtist" as NSString)
             obj.setObject(event.genres, forKeyedSubscript: "genres" as NSString)
             obj.setObject(event.contentType, forKeyedSubscript: "contentType" as NSString)
-            _ = callSafely(fn, arguments: [obj], functionName: "mediaPropertiesChanged", in: engine)
+            _ = callSafely(mediaPropertiesChangedFn, arguments: [obj], functionName: "mediaPropertiesChanged", in: engine)
         }
     }
 
     public func mediaThumbnailChanged(_ event: ScriptMediaThumbnailEvent) {
-        guard let engine else { return }
+        guard let mediaThumbnailChangedFn, let engine else { return }
         engine.withLock {
-            guard let fn = resolveFunction("mediaThumbnailChanged", in: engine) else { return }
             let ctx = engine.context
             let obj = JSValue(newObjectIn: ctx)!
             obj.setObject(event.hasThumbnail, forKeyedSubscript: "hasThumbnail" as NSString)
@@ -551,7 +614,7 @@ public final class ScriptInstance: @unchecked Sendable {
             obj.setObject(ScriptValueBridge.jsVec3(event.tertiaryColor, in: ctx), forKeyedSubscript: "tertiaryColor" as NSString)
             obj.setObject(ScriptValueBridge.jsVec3(event.textColor, in: ctx), forKeyedSubscript: "textColor" as NSString)
             obj.setObject(ScriptValueBridge.jsVec3(event.highContrastColor, in: ctx), forKeyedSubscript: "highContrastColor" as NSString)
-            _ = callSafely(fn, arguments: [obj], functionName: "mediaThumbnailChanged", in: engine)
+            _ = callSafely(mediaThumbnailChangedFn, arguments: [obj], functionName: "mediaThumbnailChanged", in: engine)
         }
     }
 
@@ -568,34 +631,50 @@ public final class ScriptInstance: @unchecked Sendable {
         }
     }
 
-    // MARK: - Private helpers (must be called under engine lock)
+    // MARK: - Private helpers (must be called under engine lock unless otherwise noted)
 
     private var functionCache: [String: JSValue?] = [:]
 
-    private func resolveFunction(_ name: String, in engine: SceneScriptEngine) -> JSValue? {
-        if let cached = functionCache[name] {
-            return cached
-        }
+    private static func exportedFunction(named name: String, from exportsValue: JSValue?, in engine: SceneScriptEngine) -> JSValue? {
         guard let exportsValue,
               let fn = exportsValue.forProperty(name),
               !fn.isUndefined,
               !fn.isNull,
               engine.isJSFunction(fn) else {
-            functionCache[name] = .some(nil)
             return nil
         }
+        return fn
+    }
+
+    private func resolveFunction(_ name: String, in engine: SceneScriptEngine) -> JSValue? {
+        switch name {
+        case "init": return initFn
+        case "update": return updateFn
+        case "applyUserProperties": return applyUserPropertiesFn
+        case "cursorMove": return cursorMoveFn
+        case "cursorDown": return cursorDownFn
+        case "cursorUp": return cursorUpFn
+        case "cursorClick": return cursorClickFn
+        case "cursorEnter": return cursorEnterFn
+        case "cursorLeave": return cursorLeaveFn
+        case "mediaStatusChanged": return mediaStatusChangedFn
+        case "mediaPropertiesChanged": return mediaPropertiesChangedFn
+        case "mediaThumbnailChanged": return mediaThumbnailChangedFn
+        default: break
+        }
+        if let cached = functionCache[name] {
+            return cached
+        }
+        let fn = Self.exportedFunction(named: name, from: exportsValue, in: engine)
         functionCache[name] = fn
         return fn
     }
 
-    private func invokeValueTransform(functionName: String, argument: ScriptValue) -> ScriptValue? {
-        guard let engine else { return nil }
+    private func invokeValueTransform(function: JSValue?, functionName: String, argument: ScriptValue) -> ScriptValue? {
+        guard let function, let engine else { return nil }
         return engine.withLock {
-            guard let fn = resolveFunction(functionName, in: engine) else {
-                return nil
-            }
             let jsArg = ScriptValueBridge.jsValue(from: argument, in: engine.context)
-            guard let result = callSafely(fn, arguments: [jsArg], functionName: functionName, in: engine) else {
+            guard let result = callSafely(function, arguments: [jsArg], functionName: functionName, in: engine) else {
                 return nil
             }
             if result.isUndefined {
@@ -605,16 +684,15 @@ public final class ScriptInstance: @unchecked Sendable {
         }
     }
 
-    private func dispatchCursorEvent(functionName: String, event: ScriptCursorEvent) {
-        guard let engine else { return }
+    private func dispatchCursorEvent(function: JSValue?, functionName: String, event: ScriptCursorEvent) {
+        guard let function, let engine else { return }
         engine.withLock {
-            guard let fn = resolveFunction(functionName, in: engine) else { return }
             let ctx = engine.context
             let obj = JSValue(newObjectIn: ctx)!
             obj.setObject(ScriptValueBridge.jsVec3(event.worldPosition, in: ctx), forKeyedSubscript: "worldPosition" as NSString)
             obj.setObject(ScriptValueBridge.jsVec2(event.screenPosition, in: ctx), forKeyedSubscript: "screenPosition" as NSString)
             obj.setObject(event.button, forKeyedSubscript: "button" as NSString)
-            _ = callSafely(fn, arguments: [obj], functionName: functionName, in: engine)
+            _ = callSafely(function, arguments: [obj], functionName: functionName, in: engine)
         }
     }
 

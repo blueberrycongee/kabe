@@ -71,8 +71,17 @@ public final class SceneScriptEngine: @unchecked Sendable {
     private var animationIDMap: [ObjectIdentifier: Int] = [:]
 
     private var activeInstances: [String: ScriptInstance] = [:]
-    private var activeInstanceOrder: [String] = []
+    private var orderedInstances: [ScriptInstance] = []
+    internal private(set) var updateFastPathInstances: [ScriptInstance] = []
     private var capturedLogs: [ScriptLogMessage] = []
+
+    private var engineJSObject: JSValue?
+    private let frametimePropertyName: JSStringRef = JSStringCreateWithUTF8CString("_frametime")
+    private let runtimePropertyName: JSStringRef = JSStringCreateWithUTF8CString("_runtime")
+    private let resolutionPropertyName: JSStringRef = JSStringCreateWithUTF8CString("resolution")
+    private let leftPropertyName: JSStringRef = JSStringCreateWithUTF8CString("left")
+    private let rightPropertyName: JSStringRef = JSStringCreateWithUTF8CString("right")
+    private let averagePropertyName: JSStringRef = JSStringCreateWithUTF8CString("average")
 
     public init(
         host: (any SceneScriptHost)? = nil,
@@ -91,6 +100,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
         installNativeBridge()
         ctx.evaluateScript(SceneScriptStdlib.coreJavaScript, withSourceURL: URL(string: "kabe://stdlib/scenescript.js"))
         _ = consumeException(scriptID: "__stdlib__", contextLabel: "init")
+        engineJSObject = context.objectForKeyedSubscript("engine")
 
         if let host {
             for (k, v) in host.userPropertiesSnapshot() {
@@ -102,6 +112,15 @@ public final class SceneScriptEngine: @unchecked Sendable {
                 )
             }
         }
+    }
+
+    deinit {
+        JSStringRelease(frametimePropertyName)
+        JSStringRelease(runtimePropertyName)
+        JSStringRelease(resolutionPropertyName)
+        JSStringRelease(leftPropertyName)
+        JSStringRelease(rightPropertyName)
+        JSStringRelease(averagePropertyName)
     }
 
     // MARK: - Public State & Accessors
@@ -201,20 +220,24 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func unloadScript(id: String) {
         withLock {
-            _ = activeInstances.removeValue(forKey: id)
-            activeInstanceOrder.removeAll { $0 == id }
+            guard let removed = activeInstances.removeValue(forKey: id) else { return }
+            orderedInstances.removeAll { $0 === removed }
+            rebuildUpdateFastPath()
         }
     }
 
     private func registerActiveInstance(_ instance: ScriptInstance) {
-        if activeInstances[instance.id] == nil {
-            activeInstanceOrder.append(instance.id)
+        if let existingIndex = orderedInstances.firstIndex(where: { $0.id == instance.id }) {
+            orderedInstances[existingIndex] = instance
+        } else {
+            orderedInstances.append(instance)
         }
         activeInstances[instance.id] = instance
+        rebuildUpdateFastPath()
     }
 
-    private var orderedInstances: [ScriptInstance] {
-        activeInstanceOrder.compactMap { activeInstances[$0] }
+    private func rebuildUpdateFastPath() {
+        updateFastPathInstances = orderedInstances.filter { $0.hasUpdate }
     }
 
     public func script(withID id: String) -> ScriptInstance? {
@@ -242,8 +265,90 @@ public final class SceneScriptEngine: @unchecked Sendable {
             let dt = max(0.0, deltaTime)
             frametimeSeconds = dt
             runtimeSeconds += dt
+            updateEngineClockProperties()
             let targetMs = runtimeSeconds * 1000.0
             fireDueTimers(upToMs: targetMs)
+        }
+    }
+
+    @inline(__always)
+    private func updateEngineClockProperties() {
+        setNumericProperty(frametimePropertyName, value: frametimeSeconds, on: engineJSObject)
+        setNumericProperty(runtimePropertyName, value: runtimeSeconds, on: engineJSObject)
+    }
+
+    @inline(__always)
+    private func setNumericProperty(_ propertyName: JSStringRef, value: Double, on objectValue: JSValue?) {
+        guard let objectValue,
+              let ctxRef = context.jsGlobalContextRef,
+              let objectValueRef = objectValue.jsValueRef,
+              JSValueIsObject(ctxRef, objectValueRef),
+              let objectRef = JSValueToObject(ctxRef, objectValueRef, nil) else {
+            return
+        }
+        JSObjectSetProperty(ctxRef, objectRef, propertyName, JSValueMakeNumber(ctxRef, value), 0, nil)
+    }
+
+    private func objectRefProperty(_ propertyName: JSStringRef, of objectValue: JSValue) -> JSObjectRef? {
+        guard let ctxRef = context.jsGlobalContextRef,
+              let objectValueRef = objectValue.jsValueRef,
+              JSValueIsObject(ctxRef, objectValueRef),
+              let objectRef = JSValueToObject(ctxRef, objectValueRef, nil) else {
+            return nil
+        }
+        guard let propertyValue = JSObjectGetProperty(ctxRef, objectRef, propertyName, nil),
+              JSValueIsObject(ctxRef, propertyValue) else {
+            return nil
+        }
+        return JSValueToObject(ctxRef, propertyValue, nil)
+    }
+
+    private func numericProperty(_ propertyName: JSStringRef, of objectValue: JSValue) -> Double? {
+        guard let ctxRef = context.jsGlobalContextRef,
+              let objectValueRef = objectValue.jsValueRef,
+              JSValueIsObject(ctxRef, objectValueRef),
+              let objectRef = JSValueToObject(ctxRef, objectValueRef, nil),
+              let propertyValue = JSObjectGetProperty(ctxRef, objectRef, propertyName, nil),
+              JSValueIsNumber(ctxRef, propertyValue) else {
+            return nil
+        }
+        return JSValueToNumber(ctxRef, propertyValue, nil)
+    }
+
+    private func syncAudioBufferInPlace(_ buffer: JSValue) {
+        guard let resolutionValue = numericProperty(resolutionPropertyName, of: buffer) else { return }
+        let resolution: Int
+        switch Int(resolutionValue) {
+        case ..<17: resolution = 16
+        case ..<33: resolution = 32
+        default: resolution = 64
+        }
+        let snapshot = latestAudioSnapshot
+        let sourceLeft: [Float]
+        let sourceRight: [Float]
+        switch resolution {
+        case 16:
+            sourceLeft = snapshot.left16
+            sourceRight = snapshot.right16
+        case 32:
+            sourceLeft = snapshot.left32
+            sourceRight = snapshot.right32
+        default:
+            sourceLeft = snapshot.left64
+            sourceRight = snapshot.right64
+        }
+        guard let ctxRef = context.jsGlobalContextRef,
+              let leftArray = objectRefProperty(leftPropertyName, of: buffer),
+              let rightArray = objectRefProperty(rightPropertyName, of: buffer),
+              let averageArray = objectRefProperty(averagePropertyName, of: buffer) else {
+            return
+        }
+        for index in 0..<resolution {
+            let left = index < sourceLeft.count ? Double(sourceLeft[index]) : 0.0
+            let right = index < sourceRight.count ? Double(sourceRight[index]) : 0.0
+            JSObjectSetPropertyAtIndex(ctxRef, leftArray, UInt32(index), JSValueMakeNumber(ctxRef, left), nil)
+            JSObjectSetPropertyAtIndex(ctxRef, rightArray, UInt32(index), JSValueMakeNumber(ctxRef, right), nil)
+            JSObjectSetPropertyAtIndex(ctxRef, averageArray, UInt32(index), JSValueMakeNumber(ctxRef, (left + right) * 0.5), nil)
         }
     }
 
@@ -306,7 +411,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
             }
 
             let notifyPayload = changed.isEmpty ? properties : changed
-            for instance in orderedInstances {
+            for instance in orderedInstances where instance.applyUserPropertiesFn != nil {
                 instance.applyUserProperties(notifyPayload)
             }
         }
@@ -319,13 +424,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
                   !fn.isUndefined else {
                 return
             }
-            let l16 = snapshot.left16.map { Double($0) }
-            let r16 = snapshot.right16.map { Double($0) }
-            let l32 = snapshot.left32.map { Double($0) }
-            let r32 = snapshot.right32.map { Double($0) }
-            let l64 = snapshot.left64.map { Double($0) }
-            let r64 = snapshot.right64.map { Double($0) }
-            fn.call(withArguments: [l16, r16, l32, r32, l64, r64])
+            fn.call(withArguments: [])
             _ = consumeException(scriptID: "__audio__", contextLabel: "updateAudioSpectrum")
         }
     }
@@ -345,7 +444,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchCursorMove(_ event: ScriptCursorEvent) {
         withLock {
-            for instance in orderedInstances where instance.hasCursorEventHandlers {
+            for instance in orderedInstances where instance.hasCursorMoveHandler {
                 instance.cursorMove(event)
             }
         }
@@ -353,7 +452,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchCursorMove(_ event: ScriptCursorEvent, layerID: Int) {
         withLock {
-            for instance in orderedInstances where instance.layerID == layerID && instance.hasCursorEventHandlers {
+            for instance in orderedInstances where instance.layerID == layerID && instance.hasCursorMoveHandler {
                 instance.cursorMove(event)
             }
         }
@@ -361,7 +460,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchCursorMove(_ event: ScriptCursorEvent, layerName: String) {
         withLock {
-            for instance in orderedInstances where instance.layerName == layerName {
+            for instance in orderedInstances where instance.layerName == layerName && instance.hasCursorMoveHandler {
                 instance.cursorMove(event)
             }
         }
@@ -369,7 +468,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchCursorDown(_ event: ScriptCursorEvent) {
         withLock {
-            for instance in orderedInstances where instance.hasCursorEventHandlers {
+            for instance in orderedInstances where instance.hasCursorDownHandler {
                 instance.cursorDown(event)
             }
         }
@@ -377,7 +476,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchCursorDown(_ event: ScriptCursorEvent, layerID: Int) {
         withLock {
-            for instance in orderedInstances where instance.layerID == layerID && instance.hasCursorEventHandlers {
+            for instance in orderedInstances where instance.layerID == layerID && instance.hasCursorDownHandler {
                 instance.cursorDown(event)
             }
         }
@@ -385,7 +484,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchCursorDown(_ event: ScriptCursorEvent, layerName: String) {
         withLock {
-            for instance in orderedInstances where instance.layerName == layerName {
+            for instance in orderedInstances where instance.layerName == layerName && instance.hasCursorDownHandler {
                 instance.cursorDown(event)
             }
         }
@@ -393,7 +492,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchSceneCursorDown(_ event: ScriptCursorEvent) {
         withLock {
-            for instance in orderedInstances where instance.layerID == nil && instance.hasCursorEventHandlers {
+            for instance in orderedInstances where instance.layerID == nil && instance.hasCursorDownHandler {
                 instance.cursorDown(event)
             }
         }
@@ -401,7 +500,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchCursorUp(_ event: ScriptCursorEvent) {
         withLock {
-            for instance in orderedInstances where instance.hasCursorEventHandlers {
+            for instance in orderedInstances where instance.hasCursorUpHandler {
                 instance.cursorUp(event)
             }
         }
@@ -409,7 +508,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchCursorUp(_ event: ScriptCursorEvent, layerID: Int) {
         withLock {
-            for instance in orderedInstances where instance.layerID == layerID && instance.hasCursorEventHandlers {
+            for instance in orderedInstances where instance.layerID == layerID && instance.hasCursorUpHandler {
                 instance.cursorUp(event)
             }
         }
@@ -417,7 +516,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchCursorUp(_ event: ScriptCursorEvent, layerName: String) {
         withLock {
-            for instance in orderedInstances where instance.layerName == layerName {
+            for instance in orderedInstances where instance.layerName == layerName && instance.hasCursorUpHandler {
                 instance.cursorUp(event)
             }
         }
@@ -425,7 +524,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchSceneCursorUp(_ event: ScriptCursorEvent) {
         withLock {
-            for instance in orderedInstances where instance.layerID == nil && instance.hasCursorEventHandlers {
+            for instance in orderedInstances where instance.layerID == nil && instance.hasCursorUpHandler {
                 instance.cursorUp(event)
             }
         }
@@ -433,7 +532,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchCursorClick(_ event: ScriptCursorEvent) {
         withLock {
-            for instance in orderedInstances where instance.hasCursorEventHandlers {
+            for instance in orderedInstances where instance.hasCursorClickHandler {
                 instance.cursorClick(event)
             }
         }
@@ -441,7 +540,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchCursorClick(_ event: ScriptCursorEvent, layerID: Int) {
         withLock {
-            for instance in orderedInstances where instance.layerID == layerID && instance.hasCursorEventHandlers {
+            for instance in orderedInstances where instance.layerID == layerID && instance.hasCursorClickHandler {
                 instance.cursorClick(event)
             }
         }
@@ -449,7 +548,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchCursorClick(_ event: ScriptCursorEvent, layerName: String) {
         withLock {
-            for instance in orderedInstances where instance.layerName == layerName {
+            for instance in orderedInstances where instance.layerName == layerName && instance.hasCursorClickHandler {
                 instance.cursorClick(event)
             }
         }
@@ -457,7 +556,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchCursorEnter(_ event: ScriptCursorEvent) {
         withLock {
-            for instance in orderedInstances {
+            for instance in orderedInstances where instance.hasCursorEnterHandler {
                 instance.cursorEnter(event)
             }
         }
@@ -465,7 +564,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchCursorEnter(_ event: ScriptCursorEvent, layerID: Int) {
         withLock {
-            for instance in orderedInstances where instance.layerID == layerID && instance.hasCursorEventHandlers {
+            for instance in orderedInstances where instance.layerID == layerID && instance.hasCursorEnterHandler {
                 instance.cursorEnter(event)
             }
         }
@@ -473,7 +572,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchCursorEnter(_ event: ScriptCursorEvent, layerName: String) {
         withLock {
-            for instance in orderedInstances where instance.layerName == layerName {
+            for instance in orderedInstances where instance.layerName == layerName && instance.hasCursorEnterHandler {
                 instance.cursorEnter(event)
             }
         }
@@ -481,7 +580,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchCursorLeave(_ event: ScriptCursorEvent) {
         withLock {
-            for instance in orderedInstances {
+            for instance in orderedInstances where instance.hasCursorLeaveHandler {
                 instance.cursorLeave(event)
             }
         }
@@ -489,7 +588,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchCursorLeave(_ event: ScriptCursorEvent, layerID: Int) {
         withLock {
-            for instance in orderedInstances where instance.layerID == layerID && instance.hasCursorEventHandlers {
+            for instance in orderedInstances where instance.layerID == layerID && instance.hasCursorLeaveHandler {
                 instance.cursorLeave(event)
             }
         }
@@ -497,7 +596,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchCursorLeave(_ event: ScriptCursorEvent, layerName: String) {
         withLock {
-            for instance in orderedInstances where instance.layerName == layerName {
+            for instance in orderedInstances where instance.layerName == layerName && instance.hasCursorLeaveHandler {
                 instance.cursorLeave(event)
             }
         }
@@ -505,7 +604,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchMediaStatusChanged(_ event: ScriptMediaStatusEvent) {
         withLock {
-            for instance in orderedInstances {
+            for instance in orderedInstances where instance.hasMediaStatusChangedHandler {
                 instance.mediaStatusChanged(event)
             }
         }
@@ -513,7 +612,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchMediaPropertiesChanged(_ event: ScriptMediaPropertiesEvent) {
         withLock {
-            for instance in orderedInstances {
+            for instance in orderedInstances where instance.hasMediaPropertiesChangedHandler {
                 instance.mediaPropertiesChanged(event)
             }
         }
@@ -521,7 +620,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchMediaThumbnailChanged(_ event: ScriptMediaThumbnailEvent) {
         withLock {
-            for instance in orderedInstances {
+            for instance in orderedInstances where instance.hasMediaThumbnailChangedHandler {
                 instance.mediaThumbnailChanged(event)
             }
         }
@@ -733,27 +832,8 @@ public final class SceneScriptEngine: @unchecked Sendable {
         let isEditor: @convention(block) () -> Bool = { [weak self] in
             self?.configuration.isRunningInEditor ?? false
         }
-        let syncAudioBuffer: @convention(block) (JSValue) -> Void = { [weak self] buf in
-            guard let self else { return }
-            let res = Int(buf.forProperty("resolution")?.toInt32() ?? 16)
-            let snap = self.latestAudioSnapshot
-            let srcL: [Float]
-            let srcR: [Float]
-            switch res {
-            case 16: srcL = snap.left16; srcR = snap.right16
-            case 32: srcL = snap.left32; srcR = snap.right32
-            default: srcL = snap.left64; srcR = snap.right64
-            }
-            let leftArr = buf.forProperty("left")
-            let rightArr = buf.forProperty("right")
-            let avgArr = buf.forProperty("average")
-            for i in 0..<res {
-                let l = i < srcL.count ? Double(srcL[i]) : 0.0
-                let r = i < srcR.count ? Double(srcR[i]) : 0.0
-                leftArr?.setValue(l, at: i)
-                rightArr?.setValue(r, at: i)
-                avgArr?.setValue((l + r) * 0.5, at: i)
-            }
+        let syncAudioBuffer: @convention(block) (JSValue) -> Void = { [weak self] buffer in
+            self?.syncAudioBufferInPlace(buffer)
         }
         let setTimeoutBlock: @convention(block) (JSValue, Double) -> Int = { [weak self] callback, delayMs in
             guard let self, self.isJSFunction(callback) else { return 0 }
