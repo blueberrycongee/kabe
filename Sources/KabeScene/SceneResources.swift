@@ -112,6 +112,31 @@ final class SceneResources {
     private struct LayerPassCacheKey: Hashable { let material: String; let defaultShader: String; let layer: Int }
     private struct LayerPassCacheEntry { let input: SceneFields; let base: [ScenePass]; let result: [ScenePass] }
     private var layerPassCache: [LayerPassCacheKey: LayerPassCacheEntry] = [:]
+    private struct ImageSourceCacheEntry {
+        let layerRevision: UInt64
+        let descriptorBag: SceneBag?
+        let descriptorRevision: UInt64
+        let source: SceneImageSource
+    }
+    private var imageSourceCache: [Int: ImageSourceCacheEntry] = [:]
+    private struct MeshPassCacheKey: Hashable { let layer: Int; let material: String; let skinned: Bool }
+    private struct MeshPassCacheEntry {
+        let layerRevision: UInt64
+        let materialBag: SceneBag?
+        let materialRevision: UInt64
+        let passes: [ScenePass]
+    }
+    private var meshPassCache: [MeshPassCacheKey: MeshPassCacheEntry] = [:]
+    private struct EffectPassCacheKey: Hashable { let layer: Int; let effect: ObjectIdentifier }
+    private struct BagRevisionDependency { let bag: SceneBag; let revision: UInt64 }
+    private struct EffectPassCacheEntry {
+        let effectRevision: UInt64
+        let definitionBag: SceneBag
+        let definitionRevision: UInt64
+        let materialDependencies: [BagRevisionDependency]
+        let passes: [ScenePass]
+    }
+    private var effectPassCache: [EffectPassCacheKey: EffectPassCacheEntry] = [:]
     private var vfsExistsCache: [String: Bool] = [:]
     private var resolvedPathCache: [String: String] = [:]
 
@@ -131,12 +156,20 @@ final class SceneResources {
         return bag
     }
     func imageSource(_ layer: SceneLayer) throws -> SceneImageSource {
+        if let cached = imageSourceCache[layer.id],
+           cached.layerRevision == layer.bag.revision,
+           cached.descriptorRevision == (cached.descriptorBag?.revision ?? 0) {
+            return cached.source
+        }
         let f = layer.bag.fields
         var result = SceneImageSource(material: f["material"]?.text)
         let path = f["model"]?.text ?? f["image"]?.text ?? f["fullscreen"]?.text
         var mesh = f["puppet"]?.text
+        var descriptorBag: SceneBag?
         if let path, path.lowercased().hasSuffix(".json") {
-            let d = try json(path, layer: layer).fields
+            let bag = try json(path, layer: layer)
+            descriptorBag = bag
+            let d = bag.fields
             result.descriptor = d; result.material = result.material ?? d["material"]?.text
             result.texture = d["texture"]?.text
             mesh = mesh ?? d["puppet"]?.text ?? d["model"]?.text
@@ -152,6 +185,11 @@ final class SceneResources {
             }
             result.model = try model(mesh, skeleton: skeleton, tracks: tracks)
         }
+        imageSourceCache[layer.id] = ImageSourceCacheEntry(
+            layerRevision: layer.bag.revision,
+            descriptorBag: descriptorBag,
+            descriptorRevision: descriptorBag?.revision ?? 0,
+            source: result)
         return result
     }
     func vfsExistsCached(_ path: String) -> Bool {
@@ -195,7 +233,7 @@ final class SceneResources {
             } else {
                 fallback = nil
             }
-            guard let fallback, vfs.exists(fallback) else { throw KabeError.fileNotFound(name) }
+            guard let fallback, vfsExistsCached(fallback) else { throw KabeError.fileNotFound(name) }
             path = fallback
         }
         let result: AnimatedTexture
@@ -255,15 +293,15 @@ final class SceneResources {
         return result
     }
 
-    private func model(_ path: String, skeleton: String?, tracks: [String]) throws -> SceneModel {
+    func model(_ path: String, skeleton: String?, tracks: [String]) throws -> SceneModel {
         let base = (path as NSString).deletingPathExtension
         var files = tracks
-        if files.isEmpty, vfs.exists(base + ".mdla") { files.append(base + ".mdla") }
+        if files.isEmpty, vfsExistsCached(base + ".mdla") { files.append(base + ".mdla") }
         let key = MeshKey(path: path, skeleton: skeleton ?? base + ".mdls", clips: files)
         if let model = models[key] { return model }
         let file = try MdlParser.parse(vfs.readData(path))
         let skel =
-            try skeleton != nil || vfs.exists(key.skeleton)
+            try skeleton != nil || vfsExistsCached(key.skeleton)
             ? MdlParser.parseSkeleton(vfs.readData(key.skeleton)) : file.skeleton
         var clips = file.animations, loaded = Set<String>()
         for name in files where loaded.insert(name).inserted {
@@ -340,7 +378,14 @@ struct ScenePass: Equatable {
 extension SceneResources {
     func meshPasses(_ mesh: SceneMesh, material: String?, layer: SceneLayer) throws -> [ScenePass] {
         let path = material ?? mesh.material.flatMap { $0.isEmpty ? nil : $0 }
-        return try passes(material: path, defaultShader: "generic3d", layer: layer).map {
+        let key = MeshPassCacheKey(layer: layer.id, material: path ?? "", skinned: mesh.skinned)
+        if let cached = meshPassCache[key],
+           cached.layerRevision == layer.bag.revision,
+           cached.materialRevision == (cached.materialBag?.revision ?? 0) {
+            return cached.passes
+        }
+        let resolved = try passesWithMaterial(material: path, defaultShader: "generic3d", layer: layer)
+        let result = resolved.passes.map {
             var pass = $0
             pass.override(layer.bag.fields)
             if mesh.skinned {
@@ -350,20 +395,31 @@ extension SceneResources {
             if pass.shader == "generic3d", builtinLighting { pass.shader = "#lit" }
             return pass
         }
+        meshPassCache[key] = MeshPassCacheEntry(
+            layerRevision: layer.bag.revision,
+            materialBag: resolved.materialBag,
+            materialRevision: resolved.materialBag?.revision ?? 0,
+            passes: result)
+        return result
     }
     func passes(material: String?, defaultShader: String, layer: SceneLayer, effect: SceneEffect? = nil) throws -> [ScenePass] {
-        guard let material, !material.isEmpty else { return [.init(shader: defaultShader)] }
+        try passesWithMaterial(material: material, defaultShader: defaultShader, layer: layer, effect: effect).passes
+    }
+    func passesWithMaterial(
+        material: String?, defaultShader: String, layer: SceneLayer, effect: SceneEffect? = nil
+    ) throws -> (materialBag: SceneBag?, passes: [ScenePass]) {
+        guard let material, !material.isEmpty else { return (nil, [.init(shader: defaultShader)]) }
         let path = resolveFirstCached([material, "materials/\(material).json"], key: "mat:\(material)") ?? material
         let bag = try json(path, layer: layer, effect: effect)
         let key = PassCacheKey(material: material, defaultShader: defaultShader, layer: layer.id, effect: effect.map(ObjectIdentifier.init))
-        if let cached = passCache[key], cached.revision == bag.revision { return cached.passes }
+        if let cached = passCache[key], cached.revision == bag.revision { return (bag, cached.passes) }
         let definitions = bag.fields.entries("passes")
         guard !definitions.isEmpty else { throw KabeError.invalidFormat("No passes in \(path)") }
         let result = definitions.map {
             var pass = ScenePass(shader: defaultShader); pass.override($0); return pass
         }
         passCache[key] = PassCacheEntry(revision: bag.revision, passes: result)
-        return result
+        return (bag, result)
     }
     func layerPasses(material: String?, defaultShader: String, layer: SceneLayer) throws -> [ScenePass] {
         let base = try passes(material: material, defaultShader: defaultShader, layer: layer)
@@ -382,13 +438,26 @@ extension SceneResources {
     }
     func effects(_ effect: SceneEffect, layer: SceneLayer) throws -> [ScenePass] {
         let file = effect.bag.get("file", ""), path = vfsExistsCached(file) ? file : "effects/\(file)/effect.json"
-        let definition = try json(path, layer: layer, effect: effect).fields
+        let definitionBag = try json(path, layer: layer, effect: effect)
+        let key = EffectPassCacheKey(layer: layer.id, effect: ObjectIdentifier(effect))
+        if let cached = effectPassCache[key],
+           cached.effectRevision == effect.bag.revision,
+           cached.definitionRevision == cached.definitionBag.revision,
+           cached.materialDependencies.allSatisfy({ $0.revision == $0.bag.revision }) {
+            return cached.passes
+        }
+        let definition = definitionBag.fields
         let entries = definition.entries("passes")
         let overrides = effect.bag.fields.entries("passes")
         var result: [ScenePass] = []
+        var materialBags: [ObjectIdentifier: SceneBag] = [:]
         for entry in entries {
-            var passes = try passes(
+            let resolved = try passesWithMaterial(
                 material: entry["material"]?.text, defaultShader: "passthrough", layer: layer, effect: effect)
+            if let bag = resolved.materialBag {
+                materialBags[ObjectIdentifier(bag)] = bag
+            }
+            var passes = resolved.passes
             for i in passes.indices {
                 passes[i].override(entry)
                 if overrides.indices.contains(result.count) { passes[i].override(overrides[result.count]) }
@@ -401,6 +470,12 @@ extension SceneResources {
                 result.append(passes[i])
             }
         }
+        effectPassCache[key] = EffectPassCacheEntry(
+            effectRevision: effect.bag.revision,
+            definitionBag: definitionBag,
+            definitionRevision: definitionBag.revision,
+            materialDependencies: materialBags.values.map { BagRevisionDependency(bag: $0, revision: $0.revision) },
+            passes: result)
         return result
     }
 }

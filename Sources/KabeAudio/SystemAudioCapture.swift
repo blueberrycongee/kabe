@@ -1,3 +1,4 @@
+import Accelerate
 import CoreAudioTypes
 import CoreMedia
 import Foundation
@@ -40,6 +41,15 @@ public final class SystemAudioCapture: NSObject, SCStreamOutput, @unchecked Send
     private var pcmHandler: PCMHandler?
     private var stateHandler: StateHandler?
     private var lastNonSilentAudioTimestamp: TimeInterval = 0
+    private var hasNonSilentAudio = false
+    private var consecutiveSilentFrames = 0
+    static let silenceDeliveryGraceInterval: TimeInterval = 0.6
+
+    var consecutiveSilentFrameCount: Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return consecutiveSilentFrames
+    }
 
     public override init() {
         super.init()
@@ -130,22 +140,43 @@ public final class SystemAudioCapture: NSObject, SCStreamOutput, @unchecked Send
         guard type == .audio, let audio = SystemAudioCapture.decodeStereoPCM(from: sampleBuffer) else {
             return
         }
+        processDecodedStereoAudio(audio, mediaTime: CACurrentMediaTime())
+    }
 
-        var peak: Float = 0
-        for sample in audio.left {
-            peak = max(peak, abs(sample))
-        }
-        for sample in audio.right {
-            peak = max(peak, abs(sample))
-        }
+    @discardableResult
+    func processDecodedStereoAudio(_ audio: CapturedStereoAudio, mediaTime: TimeInterval = CACurrentMediaTime()) -> Bool {
+        let peak = max(
+            SystemAudioCapture.peakMagnitude(audio.left),
+            SystemAudioCapture.peakMagnitude(audio.right))
 
         stateLock.lock()
+        let shouldDeliver: Bool
         if peak > 0.0001 {
-            lastNonSilentAudioTimestamp = CACurrentMediaTime()
+            hasNonSilentAudio = true
+            lastNonSilentAudioTimestamp = mediaTime
+            consecutiveSilentFrames = 0
+            shouldDeliver = true
+        } else {
+            consecutiveSilentFrames += 1
+            let elapsedSinceAudio = max(0, mediaTime - lastNonSilentAudioTimestamp)
+            shouldDeliver = hasNonSilentAudio && elapsedSinceAudio <= Self.silenceDeliveryGraceInterval
         }
         let handler = pcmHandler
         stateLock.unlock()
+
+        guard shouldDeliver else { return false }
         handler?(audio)
+        return true
+    }
+
+    static func peakMagnitude(_ samples: [Float]) -> Float {
+        guard !samples.isEmpty else { return 0 }
+        var peak: Float = 0
+        samples.withUnsafeBufferPointer { buffer in
+            guard let baseAddress = buffer.baseAddress else { return }
+            vDSP_maxmgv(baseAddress, 1, &peak, vDSP_Length(buffer.count))
+        }
+        return peak
     }
 
     private func storeStream(_ newStream: SCStream?) {
@@ -246,34 +277,54 @@ public final class SystemAudioCapture: NSObject, SCStreamOutput, @unchecked Send
         let audioBuffers = UnsafeMutableAudioBufferListPointer(audioBufferList)
         guard !audioBuffers.isEmpty else { return nil }
 
-        var left = [Float]()
-        var right = [Float]()
-        left.reserveCapacity(packetFrameCount)
-        right.reserveCapacity(packetFrameCount)
+        let frameCount: Int
+        var copyNonInterleavedFloat = false
+        if isNonInterleaved {
+            let firstBuffer = audioBuffers[0]
+            let secondBuffer = audioBuffers.count > 1 ? audioBuffers[1] : firstBuffer
+            let firstFrames = Int(firstBuffer.mDataByteSize) / bytesPerFrame
+            let secondFrames = Int(secondBuffer.mDataByteSize) / bytesPerFrame
+            frameCount = min(packetFrameCount, firstFrames, channelCount > 1 ? secondFrames : firstFrames)
+            copyNonInterleavedFloat = isFloat && bytesPerSample == 4 && !isBigEndian && bytesPerFrame == bytesPerSample
+        } else {
+            let buffer = audioBuffers[0]
+            frameCount = min(packetFrameCount, Int(buffer.mDataByteSize) / bytesPerFrame)
+        }
 
+        var left = [Float](repeating: 0, count: frameCount)
+        var right = [Float](repeating: 0, count: frameCount)
         if isNonInterleaved {
             let firstBuffer = audioBuffers[0]
             let secondBuffer = audioBuffers.count > 1 ? audioBuffers[1] : firstBuffer
             let firstBase = firstBuffer.mData.map { UnsafeRawPointer($0) }
             let secondBase = secondBuffer.mData.map { UnsafeRawPointer($0) }
-            let firstFrames = Int(firstBuffer.mDataByteSize) / bytesPerFrame
-            let secondFrames = Int(secondBuffer.mDataByteSize) / bytesPerFrame
-            let frameCount = min(packetFrameCount, firstFrames, channelCount > 1 ? secondFrames : firstFrames)
-            for frame in 0..<frameCount {
-                let byteOffset = frame * bytesPerFrame
-                left.append(scalar(in: firstBase, byteOffset: byteOffset, byteLimit: Int(firstBuffer.mDataByteSize)))
-                right.append(scalar(in: secondBase, byteOffset: byteOffset, byteLimit: Int(secondBuffer.mDataByteSize)))
+            if copyNonInterleavedFloat {
+                left.withUnsafeMutableBufferPointer { destination in
+                    if let destinationBase = destination.baseAddress, let firstBase {
+                        memcpy(destinationBase, firstBase, frameCount * MemoryLayout<Float>.stride)
+                    }
+                }
+                right.withUnsafeMutableBufferPointer { destination in
+                    if let destinationBase = destination.baseAddress, let secondBase {
+                        memcpy(destinationBase, secondBase, frameCount * MemoryLayout<Float>.stride)
+                    }
+                }
+            } else {
+                for frame in 0..<frameCount {
+                    let byteOffset = frame * bytesPerFrame
+                    left[frame] = scalar(in: firstBase, byteOffset: byteOffset, byteLimit: Int(firstBuffer.mDataByteSize))
+                    right[frame] = scalar(in: secondBase, byteOffset: byteOffset, byteLimit: Int(secondBuffer.mDataByteSize))
+                }
             }
         } else {
             let buffer = audioBuffers[0]
             let base = buffer.mData.map { UnsafeRawPointer($0) }
             let byteLimit = Int(buffer.mDataByteSize)
-            let frameCount = min(packetFrameCount, byteLimit / bytesPerFrame)
             for frame in 0..<frameCount {
                 let firstOffset = frame * bytesPerFrame
                 let secondOffset = channelCount > 1 ? firstOffset + bytesPerSample : firstOffset
-                left.append(scalar(in: base, byteOffset: firstOffset, byteLimit: byteLimit))
-                right.append(scalar(in: base, byteOffset: secondOffset, byteLimit: byteLimit))
+                left[frame] = scalar(in: base, byteOffset: firstOffset, byteLimit: byteLimit)
+                right[frame] = scalar(in: base, byteOffset: secondOffset, byteLimit: byteLimit)
             }
         }
 
