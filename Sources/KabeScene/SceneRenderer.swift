@@ -192,7 +192,7 @@ import simd
                     if soundEnabled && l.isPlaying { try sound(l); audible.insert(l.id) }
                     continue
                 }
-                if l.kind == .light { continue }
+                if l.kind == .light || l.kind == .group { continue }
                 var source = try graph.take(), blend = l.bag.get("blending", "normal")
                 var filtered = false
                 if l.kind == .composition {

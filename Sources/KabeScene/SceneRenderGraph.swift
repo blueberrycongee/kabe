@@ -155,13 +155,21 @@ final class SceneRenderGraph {
                 }
                 for (slot, name) in slots {
                     let texture: any MTLTexture
-                    switch name {
-                    case "previous", "_rt_ImageLayerComposite": texture = current
-                    case "original": texture = initial
-                    case "_rt_FullFrameBuffer", "_rt_Scene": texture = background
-                    default:
-                        guard let t = named[name] else { throw KabeError.invalidFormat("Unknown effect target \(name)") }
+                    let lower = name.lowercased()
+                    if let t = named[name] {
                         texture = t
+                    } else if lower == "previous" {
+                        texture = current
+                    } else if lower == "original" || lower == "_rt_default" {
+                        texture = initial
+                    } else if lower.hasPrefix("_rt_imagelayercomposite") {
+                        texture = slot == 0 ? current : initial
+                    } else if lower.hasPrefix("_rt_fullframebuffer") || lower == "_rt_scene" {
+                        texture = background
+                    } else if lower.hasPrefix("_rt_") {
+                        texture = initial
+                    } else {
+                        throw KabeError.invalidFormat("Unknown effect target \(name)")
                     }
                     inputs[slot] = SceneTexture(texture)
                     if pass.textures.indices.contains(slot) { pass.textures[slot] = .null }

@@ -110,21 +110,60 @@ enum Dialect {
     }
     static func spell(_ t: String) -> String { names[t] ?? id(t) }
 
-    static func render(_ tokens: [String], structs: Set<String>, depth: Int = 0) throws -> String {
+    static func render(_ tokens: [String], structs: Set<String>, varWidths: [String: Int] = [:], depth: Int = 0) throws -> String {
         guard depth < 128 else { throw shaderError("Expression nesting limit") }
         var result: [String] = [], i = 0
+        var widths = varWidths
+        let vecWidths: [String: Int] = ["float2": 2, "float3": 3, "float4": 4, "int2": 2, "int3": 3, "int4": 4, "uint2": 2, "uint3": 3, "uint4": 4]
         while i < tokens.count {
             let t = tokens[i]; i += 1
             if ["lowp", "mediump", "highp"].contains(t) { continue }
             let name = spell(t)
             let constructor = constructors.contains(name)
+            // Track local vector variable declaration and apply HLSL-style implicit truncation on '=' init
+            if let vw = vecWidths[name], i + 1 < tokens.count, ShaderTokens.identifier(tokens[i]), tokens[i + 1] != "(" {
+                let varName = tokens[i]
+                widths[varName] = vw
+                if i + 2 < tokens.count, tokens[i + 1] == "=" {
+                    // Find end of initializer expression (top-level ';' or ',')
+                    var j = i + 2, pDepth = 0, bDepth = 0
+                    while j < tokens.count {
+                        let tk = tokens[j]
+                        if tk == "(" { pDepth += 1 }
+                        else if tk == ")" { pDepth -= 1 }
+                        else if tk == "{" { bDepth += 1 }
+                        else if tk == "}" { bDepth -= 1 }
+                        else if pDepth == 0 && bDepth == 0 && (tk == ";" || tk == ",") { break }
+                        j += 1
+                    }
+                    let exprTokens = Array(tokens[(i + 2)..<j])
+                    if !exprTokens.isEmpty && exprTokens.first != "{" {
+                        let renderedExpr = try render(exprTokens, structs: structs, varWidths: widths, depth: depth + 1)
+                        result.append(name)
+                        result.append(id(varName))
+                        result.append("=")
+                        result.append("kabe_\(name)(\(renderedExpr))")
+                        i = j
+                        continue
+                    }
+                }
+            }
+            // HLSL implicit truncation: wideVecVar (-|+|*|/) CAST2/vec2(...) -> wideVecVar.xy op ...
+            if let lw = widths[t], i + 2 < tokens.count, ["+", "-", "*", "/"].contains(tokens[i]) {
+                let rhsName = spell(tokens[i + 1])
+                if let rw = vecWidths[rhsName], rw < lw, tokens[i + 2] == "(" {
+                    let swizzle = rw == 2 ? ".xy" : ".xyz"
+                    result.append(name + swizzle)
+                    continue
+                }
+            }
             if i < tokens.count, tokens[i] == "(",
                constructor || structs.contains(t) || ["mul", "saturate", "texSample2D", "texSample2DLod", "texSample2DBias", "texture2D"].contains(t) {
                 let (raw, end) = try ShaderTokens.arguments(tokens, open: i)
-                let a = try raw.map { try render($0, structs: structs, depth: depth + 1) }
+                let a = try raw.map { try render($0, structs: structs, varWidths: widths, depth: depth + 1) }
                 i = end
                 switch t {
-                case "mul" where a.count == 2: result.append("((\(a[0])) * (\(a[1])))")
+                case "mul" where a.count == 2: result.append("kabeMul((\(a[0])), (\(a[1])))")
                 case "saturate" where a.count == 1: result.append("clamp(\(a[0]), 0.0f, 1.0f)")
                 case "texture2D", "texSample2D", "texSample2DLod", "texSample2DBias":
                     let plain = t == "texture2D" || t == "texSample2D"
@@ -146,7 +185,7 @@ enum Dialect {
         return result.joined(separator: " ")
     }
 
-    static func function(_ tokens: [String], structs: Set<String>) throws -> String {
+    static func function(_ tokens: [String], structs: Set<String>, varWidths: [String: Int] = [:]) throws -> String {
         guard let i = tokens.firstIndex(of: "(") else { throw shaderError("Invalid function") }
         let (args, end) = try ShaderTokens.arguments(tokens, open: i)
         let params = try args.filter { $0 != ["void"] }.map { a in
@@ -164,7 +203,7 @@ enum Dialect {
             return (ref ? "thread " : "") + (try render(parts, structs: structs))
         }
         return try render(Array(tokens[..<i]), structs: structs) + "(" + params.joined(separator: ", ") + ") " +
-            render(Array(tokens[end...]), structs: structs)
+            render(Array(tokens[end...]), structs: structs, varWidths: varWidths)
     }
 
     private static let constructors = Set(UniformType.allCases.filter { $0.lanes > 1 }.map(\.msl))
@@ -177,6 +216,23 @@ enum Dialect {
         inline float4 kabeSamplePackedLod(KabeSampler2D t, float4 p) { return t.tex.sample(t.smp, p.xy, level(p.w)); }
         inline float4 kabeSamplePackedBias(KabeSampler2D t, float4 p) { return t.tex.sample(t.smp, p.xy, bias(p.w)); }
         template<typename T, typename U> inline T kabeMod(T x, U y) { return x - y * floor(x / y); }
+        template<typename A, typename B> inline auto kabeMul(A a, B b) -> decltype(a * b) { return a * b; }
+        inline float4 kabeMul(float4 v, float4x4 m) { return m * v; }
+        inline float3 kabeMul(float3 v, float3x3 m) { return m * v; }
+        inline float2 kabeMul(float2 v, float2x2 m) { return m * v; }
+        inline float2x2 inverse(float2x2 m) {
+            float det = m[0][0] * m[1][1] - m[1][0] * m[0][1];
+            float inv = abs(det) > 1e-8f ? 1.0f / det : 0.0f;
+            return float2x2(float2(m[1][1], -m[0][1]) * inv, float2(-m[1][0], m[0][0]) * inv);
+        }
+        inline float3x3 inverse(float3x3 m) {
+            float3 c0 = cross(m[1], m[2]);
+            float3 c1 = cross(m[2], m[0]);
+            float3 c2 = cross(m[0], m[1]);
+            float det = dot(m[0], c0);
+            float inv = abs(det) > 1e-8f ? 1.0f / det : 0.0f;
+            return transpose(float3x3(c0 * inv, c1 * inv, c2 * inv));
+        }
         template<typename T> struct KabeWidth { enum { value = 1 }; };
         template<typename T,int N> struct KabeWidth<vec<T,N>> { enum { value = N }; };
         template<typename... A> struct KabeTotal;

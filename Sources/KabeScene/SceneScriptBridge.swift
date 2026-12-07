@@ -209,6 +209,9 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
             for e in l.effects { try bind(e.bag, layer: l, effect: e, vfs: vfs) }
             for a in l.animations { try bind(a.bag, layer: l, vfs: vfs) }
         }
+        if !users.isEmpty {
+            engine?.updateUserProperties(users)
+        }
     }
     func bind(_ bag: SceneBag, layer: SceneLayer? = nil, effect: SceneEffect? = nil, vfs: any VirtualFileSystem) throws {
         typealias Read = () -> ShaderValue

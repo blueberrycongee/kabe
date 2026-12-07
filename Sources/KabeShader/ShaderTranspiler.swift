@@ -172,7 +172,11 @@ public struct ShaderTranspiler: Sendable {
             member("KabeSampler2D \(t)", "{\(t), \(t)_sampler}")
         }
         members += try stage.privateVars.map { try Dialect.render($0, structs: structs) }
-        members += try stage.functions.map { try Dialect.function($0, structs: structs) }
+        var stageWidths: [String: Int] = [:]
+        for v in stage.uniforms + stage.attributes + stage.varyings {
+            if let ut = UniformType(dialect: v.type), ut.lanes > 1, !ut.matrix { stageWidths[v.name] = ut.lanes }
+        }
+        members += try stage.functions.map { try Dialect.function($0, structs: structs, varWidths: stageWidths) }
         declarations.append("struct KabeInvocation {\n" + members.joined(separator: "\n") + "\n};\n}")
         let result = vertex ? "vertex KabeStageIO kabeVertex" : "fragment float4 kabeFragment"
         declarations.append("\(result)(\(params.joined(separator: ",\n"))) {\nkabeUser::KabeInvocation env {\(args.joined(separator: ", "))};\nenv.we_main();")
