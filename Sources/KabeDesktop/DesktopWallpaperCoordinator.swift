@@ -104,6 +104,7 @@ public final class DesktopWallpaperCoordinator {
     }
 
     private var audioTimer: Timer?
+    var isAudioForwardingActive: Bool { audioTimer != nil }
     private var wantsCapture = false
     private var captureTransition: Task<Void, Never>?
     private var isUserPaused = false
@@ -156,8 +157,8 @@ public final class DesktopWallpaperCoordinator {
         guard !isRunning else { return }
         isRunning = true
         powerMonitor.startMonitoring()
-        inputTracker.start()
         updateInputAndAudioActivity()
+        inputTracker.start()
     }
 
     public func stop() {
@@ -367,7 +368,8 @@ public final class DesktopWallpaperCoordinator {
         guard forwardsAudioSpectrum else { return }
         let snapshot = audioMonitoringService.latestSnapshot
         for (displayID, renderer) in renderersByDisplay {
-            guard powerMonitor.latestDecisions[displayID]?.isPlaying != false else { continue }
+            guard audioReactiveDisplays.contains(displayID),
+                  powerMonitor.latestDecisions[displayID]?.isPlaying != false else { continue }
             renderer.updateAudioSpectrum(snapshot)
         }
     }
@@ -467,7 +469,8 @@ public final class DesktopWallpaperCoordinator {
 
     private func updateAudioForwardingState(anyPlaying: Bool? = nil) {
         let active = anyPlaying ?? renderersByDisplay.keys.contains { displayID in
-            powerMonitor.latestDecisions[displayID]?.isPlaying ?? !isUserPaused
+            audioReactiveDisplays.contains(displayID)
+                && (powerMonitor.latestDecisions[displayID]?.isPlaying ?? !isUserPaused)
         }
         if active && forwardsAudioSpectrum && isRunning {
             startAudioForwardingIfNeeded()

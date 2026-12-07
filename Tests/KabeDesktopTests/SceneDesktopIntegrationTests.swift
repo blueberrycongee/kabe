@@ -32,7 +32,10 @@ final class SceneDesktopIntegrationTests: XCTestCase {
         let renderer = try XCTUnwrap(loaded as? SceneDesktopRenderer)
         let view = try XCTUnwrap(renderer.view as? MTKView)
         XCTAssertTrue(manager.window(for: display.id)?.contentView === view)
-        XCTAssertFalse(view.isPaused)
+        XCTAssertTrue(view.isPaused, "MTKView's own display link must remain permanently paused")
+        XCTAssertFalse(renderer.isRenderingPaused)
+        XCTAssertTrue(renderer.hasDisplayLink)
+        XCTAssertFalse(renderer.displayLinkIsPaused)
         view.draw()
         let deadline = ContinuousClock.now + .seconds(3)
         while coordinator.currentMetrics().frameTimeMsP50 == 0 && ContinuousClock.now < deadline {
@@ -62,6 +65,22 @@ final class SceneDesktopIntegrationTests: XCTestCase {
         policy.targetFPS = 24
         coordinator.updatePowerPolicy(policy)
         XCTAssertEqual(view.preferredFramesPerSecond, 24)
+        let frameRateRange = try XCTUnwrap(renderer.displayLinkFrameRateRange)
+        XCTAssertEqual(frameRateRange.minimum, Float(24))
+        XCTAssertEqual(frameRateRange.maximum, Float(24))
+        XCTAssertEqual(frameRateRange.preferred, Float(24))
+        for _ in 0..<4 {
+            renderer.setPaused(true)
+            XCTAssertTrue(renderer.isRenderingPaused)
+            XCTAssertTrue(renderer.displayLinkIsPaused)
+            renderer.setPaused(false)
+            XCTAssertFalse(renderer.isRenderingPaused)
+            XCTAssertFalse(renderer.displayLinkIsPaused)
+        }
+        renderer.setTargetFPS(30)
+        XCTAssertEqual(renderer.displayLinkFrameRateRange?.minimum, Float(30))
+        XCTAssertEqual(renderer.displayLinkFrameRateRange?.maximum, Float(30))
+        renderer.setTargetFPS(24)
         let oldSize = view.drawableSize
         policy.resolutionScale = 0.5
         coordinator.updatePowerPolicy(policy)
@@ -71,15 +90,21 @@ final class SceneDesktopIntegrationTests: XCTestCase {
             snapshots.windows = [TestFixtures.window(owner: "Editor", bounds: CGRect(x: 0, y: 0, width: width, height: 100))]
             monitor.evaluateNow()
             XCTAssertTrue(view.isPaused)
+            XCTAssertTrue(renderer.isRenderingPaused)
+            XCTAssertTrue(renderer.displayLinkIsPaused)
             XCTAssertNil(try renderer.renderFrame(to: target))
             XCTAssertEqual(coordinator.currentMetrics().activePlaybackState, expectedState)
             snapshots.windows = []
             monitor.evaluateNow()
-            XCTAssertFalse(view.isPaused)
+            XCTAssertTrue(view.isPaused)
+            XCTAssertFalse(renderer.isRenderingPaused)
+            XCTAssertFalse(renderer.displayLinkIsPaused)
             XCTAssertEqual(try pixel(), [0, 255, 0, 255])
         }
         coordinator.teardown()
         XCTAssertTrue(view.isPaused)
+        XCTAssertTrue(renderer.isRenderingPaused)
+        XCTAssertFalse(renderer.hasDisplayLink)
         XCTAssertNil(view.delegate)
         XCTAssertNil(view.window)
         XCTAssertNil(coordinator.renderer(for: display.id))

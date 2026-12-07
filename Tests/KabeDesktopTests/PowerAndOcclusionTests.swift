@@ -1,4 +1,5 @@
 import XCTest
+import AppKit
 import KabeCore
 @testable import KabeDesktop
 
@@ -146,6 +147,17 @@ final class PowerPolicyEvaluatorTests: XCTestCase {
         )
     }
 
+    func testDisplaySleepPausesImmediatelyWithZeroFPS() {
+        let decision = PowerPolicyEvaluator.evaluate(
+            occlusion: occlusion(),
+            powerState: SystemPowerState(isDisplayAsleep: true),
+            policy: .balanced
+        )
+        XCTAssertEqual(decision.playbackState, .pausedByLockScreen)
+        XCTAssertEqual(decision.effectiveFPS, 0)
+        XCTAssertTrue(decision.shouldMuteAudio)
+    }
+
     func testThrottleAndKeepRunningPolicies() {
         var policy = PowerPolicy.balanced
         policy.targetFPS = 60
@@ -210,11 +222,102 @@ final class PowerAndOcclusionMonitorTests: XCTestCase {
         XCTAssertEqual(callbackCount, 2)
         XCTAssertEqual(latest[displayB.id]?.playbackState, .pausedByLockScreen)
     }
+
+    func testDisplaySleepAndWakeNotificationsPauseAndResumeImmediately() async {
+        let display = TestFixtures.display(id: 1, x: 0, width: 100, height: 100)
+        let powerProvider = MutableSystemPowerProvider()
+        let monitor = PowerAndOcclusionMonitor(
+            displays: [display],
+            windowSnapshotProvider: MutableWindowSnapshotProvider(),
+            systemPowerProvider: powerProvider,
+            fallbackEvaluationInterval: 60,
+            startAutomatically: true
+        )
+        defer { monitor.teardown() }
+        XCTAssertEqual(monitor.latestDecisions[display.id]?.playbackState, .playing)
+
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        powerProvider.state = SystemPowerState(isDisplayAsleep: true)
+        workspaceCenter.post(name: NSWorkspace.screensDidSleepNotification, object: NSWorkspace.shared)
+        let paused = await waitForMainActorCondition {
+            monitor.latestDecisions[display.id]?.playbackState == .pausedByLockScreen
+        }
+        XCTAssertTrue(paused, "display sleep notification must pause without waiting for fallback polling")
+        XCTAssertEqual(monitor.latestDecisions[display.id]?.effectiveFPS, 0)
+
+        powerProvider.state = SystemPowerState()
+        workspaceCenter.post(name: NSWorkspace.screensDidWakeNotification, object: NSWorkspace.shared)
+        let resumed = await waitForMainActorCondition {
+            monitor.latestDecisions[display.id]?.playbackState == .playing
+        }
+        XCTAssertTrue(resumed, "display wake notification must resume without waiting for fallback polling")
+    }
+
+    func testDefaultPowerProviderTracksDisplayAndSystemSleepNotifications() {
+        let provider = DefaultSystemPowerProvider()
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        workspaceCenter.post(name: NSWorkspace.screensDidWakeNotification, object: NSWorkspace.shared)
+        workspaceCenter.post(name: NSWorkspace.didWakeNotification, object: NSWorkspace.shared)
+        XCTAssertFalse(provider.currentPowerState().isDisplayAsleep)
+
+        workspaceCenter.post(name: NSWorkspace.screensDidSleepNotification, object: NSWorkspace.shared)
+        XCTAssertTrue(provider.currentPowerState().isDisplayAsleep)
+        workspaceCenter.post(name: NSWorkspace.screensDidWakeNotification, object: NSWorkspace.shared)
+        XCTAssertFalse(provider.currentPowerState().isDisplayAsleep)
+
+        workspaceCenter.post(name: NSWorkspace.willSleepNotification, object: NSWorkspace.shared)
+        XCTAssertTrue(provider.currentPowerState().isDisplayAsleep)
+        workspaceCenter.post(name: NSWorkspace.screensDidSleepNotification, object: NSWorkspace.shared)
+        workspaceCenter.post(name: NSWorkspace.screensDidWakeNotification, object: NSWorkspace.shared)
+        XCTAssertTrue(provider.currentPowerState().isDisplayAsleep, "screen wake must not clear an active system-sleep state")
+        workspaceCenter.post(name: NSWorkspace.didWakeNotification, object: NSWorkspace.shared)
+        XCTAssertFalse(provider.currentPowerState().isDisplayAsleep)
+    }
+
+    func testWorkspaceEvaluationBurstsAreDebounced() async {
+        let display = TestFixtures.display(id: 1, x: 0, width: 100, height: 100)
+        let windowsProvider = MutableWindowSnapshotProvider()
+        let monitor = PowerAndOcclusionMonitor(
+            displays: [display],
+            windowSnapshotProvider: windowsProvider,
+            systemPowerProvider: MutableSystemPowerProvider(),
+            fallbackEvaluationInterval: 60,
+            eventEvaluationDebounceInterval: 0.05,
+            startAutomatically: true
+        )
+        defer { monitor.teardown() }
+        let baselineSnapshots = windowsProvider.snapshotCount
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        for _ in 0..<8 {
+            workspaceCenter.post(name: NSWorkspace.didActivateApplicationNotification, object: NSWorkspace.shared)
+            workspaceCenter.post(name: NSWorkspace.didHideApplicationNotification, object: NSWorkspace.shared)
+            workspaceCenter.post(name: NSWorkspace.didUnhideApplicationNotification, object: NSWorkspace.shared)
+        }
+
+        let evaluated = await waitForMainActorCondition {
+            windowsProvider.snapshotCount > baselineSnapshots
+        }
+        XCTAssertTrue(evaluated)
+        XCTAssertEqual(windowsProvider.snapshotCount, baselineSnapshots + 1, "workspace notification bursts must coalesce into one CGWindow snapshot")
+    }
+}
+
+@MainActor
+private func waitForMainActorCondition(_ condition: @MainActor () -> Bool) async -> Bool {
+    for _ in 0..<100 {
+        if condition() { return true }
+        try? await Task.sleep(nanoseconds: 10_000_000)
+    }
+    return condition()
 }
 
 final class MutableWindowSnapshotProvider: WindowSnapshotProvider, @unchecked Sendable {
     var windows: [WindowSnapshot] = []
-    func snapshotWindows() -> [WindowSnapshot] { windows }
+    var snapshotCount = 0
+    func snapshotWindows() -> [WindowSnapshot] {
+        snapshotCount += 1
+        return windows
+    }
 }
 
 final class MutableSystemPowerProvider: SystemPowerProvider, @unchecked Sendable {
