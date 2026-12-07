@@ -198,48 +198,60 @@ final class SceneResources {
             guard let fallback, vfs.exists(fallback) else { throw KabeError.fileNotFound(name) }
             path = fallback
         }
-        let data = try vfs.readData(path)
         let result: AnimatedTexture
+        let sourceByteCount: Int
         if path.lowercased().hasSuffix(".tex") {
-            let tex = try TexParser.parse(data)
-            if let mp4 = tex.embeddedVideoData {
-                let player = VideoWallpaperController(configuration: .init(isMuted: true))
-                try player.load(data: mp4, fileExtension: "mp4")
-                try player.play()
-                result = try AnimatedTexture(images: [texture("util/black")], sprite: nil, video: player)
-            } else {
-                let sampler = device.makeSamplerState(descriptor: TexMetalUploader.samplerDescriptor(for: tex.flags))
-                let lowerPath = path.lowercased()
-                let uploadCap: Int? =
-                    tex.animation == nil && [.rgba8888, .rg88, .r8].contains(tex.format)
-                    ? (lowerPath.contains("masks/") ? 1024 : 2048) : nil
-                let images = try tex.images.indices.map { i -> SceneTexture in
-                    var image = try SceneTexture(TexMetalUploader.upload(tex, imageIndex: i, device: device, maxDimension: uploadCap))
-                    image.logicalSize = [Float(tex.imageWidth), Float(tex.imageHeight)]
-                    let sourceWidth = Float(max(1, tex.images[i].first?.width ?? image.texture.width))
-                    let sourceHeight = Float(max(1, tex.images[i].first?.height ?? image.texture.height))
-                    let uploadedWidth = Float(max(1, image.texture.width))
-                    let uploadedHeight = Float(max(1, image.texture.height))
-                    let resolutionLogical = SIMD2<Float>(
-                        image.logicalSize.x * uploadedWidth / sourceWidth,
-                        image.logicalSize.y * uploadedHeight / sourceHeight)
-                    if image.texture.width != Int(sourceWidth) || image.texture.height != Int(sourceHeight) {
-                        image.resolutionLogicalSize = resolutionLogical
+            let decoded = try autoreleasepool { () throws -> (AnimatedTexture, Int) in
+                let data = try vfs.readData(path)
+                let tex = try TexParser.parse(data)
+                let animated: AnimatedTexture
+                if let mp4 = tex.embeddedVideoData {
+                    let player = VideoWallpaperController(configuration: .init(isMuted: true))
+                    try player.load(data: mp4, fileExtension: "mp4")
+                    try player.play()
+                    animated = try AnimatedTexture(images: [texture("util/black")], sprite: nil, video: player)
+                } else {
+                    let sampler = device.makeSamplerState(descriptor: TexMetalUploader.samplerDescriptor(for: tex.flags))
+                    let lowerPath = path.lowercased()
+                    let uploadCap: Int? =
+                        tex.animation == nil && [.rgba8888, .rg88, .r8].contains(tex.format)
+                        ? (lowerPath.contains("masks/") ? 1024 : 2048) : nil
+                    let images = try tex.images.indices.map { i -> SceneTexture in
+                        var image = try SceneTexture(
+                            TexMetalUploader.upload(
+                                tex, imageIndex: i, device: device, maxDimension: uploadCap,
+                                allowChannelCompression: true))
+                        image.logicalSize = [Float(tex.imageWidth), Float(tex.imageHeight)]
+                        let sourceWidth = Float(max(1, tex.images[i].first?.width ?? image.texture.width))
+                        let sourceHeight = Float(max(1, tex.images[i].first?.height ?? image.texture.height))
+                        let uploadedWidth = Float(max(1, image.texture.width))
+                        let uploadedHeight = Float(max(1, image.texture.height))
+                        let resolutionLogical = SIMD2<Float>(
+                            image.logicalSize.x * uploadedWidth / sourceWidth,
+                            image.logicalSize.y * uploadedHeight / sourceHeight)
+                        if image.texture.width != Int(sourceWidth) || image.texture.height != Int(sourceHeight) {
+                            image.resolutionLogicalSize = resolutionLogical
+                        }
+                        image.uv.columns.0.x = min(1, resolutionLogical.x / uploadedWidth)
+                        image.uv.columns.1.y = min(1, resolutionLogical.y / uploadedHeight)
+                        image.sampler = sampler
+                        return image
                     }
-                    image.uv.columns.0.x = min(1, resolutionLogical.x / uploadedWidth)
-                    image.uv.columns.1.y = min(1, resolutionLogical.y / uploadedHeight)
-                    image.sampler = sampler
-                    return image
+                    guard !images.isEmpty else { throw KabeError.invalidFormat("Empty TEX: \(path)") }
+                    animated = AnimatedTexture(images: images, sprite: tex.animation, video: nil)
                 }
-                guard !images.isEmpty else { throw KabeError.invalidFormat("Empty TEX: \(path)") }
-                result = AnimatedTexture(images: images, sprite: tex.animation, video: nil)
+                return (animated, data.count)
             }
+            result = decoded.0
+            sourceByteCount = decoded.1
         } else {
+            let data = try vfs.readData(path)
+            sourceByteCount = data.count
             let t = try MTKTextureLoader(device: device).newTexture(data: data, options: [.SRGB: false])
             result = AnimatedTexture(images: [SceneTexture(t)], sprite: nil, video: nil)
         }
         textures[name] = result
-        if data.count > 1024 * 1024 { malloc_zone_pressure_relief(malloc_default_zone(), 0) }
+        if sourceByteCount > 1024 * 1024 { malloc_zone_pressure_relief(malloc_default_zone(), 0) }
         return result
     }
 

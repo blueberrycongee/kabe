@@ -99,24 +99,30 @@ public enum TexParser: Sendable {
     }
 
     private static func rgba(_ data: Data, width: Int, height: Int) throws -> Data {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              props[kCGImagePropertyPixelWidth] as? Int == width, props[kCGImagePropertyPixelHeight] as? Int == height,
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil), image.width == width, image.height == height,
-              let space = CGColorSpace(name: CGColorSpace.sRGB) else {
-            throw KabeError.corruptedData("Invalid embedded image or mismatched dimensions")
+        try autoreleasepool {
+            let decodeOptions = [
+                kCGImageSourceShouldCache: false,
+                kCGImageSourceShouldCacheImmediately: false
+            ] as CFDictionary
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                  props[kCGImagePropertyPixelWidth] as? Int == width, props[kCGImagePropertyPixelHeight] as? Int == height,
+                  let image = CGImageSourceCreateImageAtIndex(source, 0, decodeOptions), image.width == width, image.height == height,
+                  let space = CGColorSpace(name: CGColorSpace.sRGB) else {
+                throw KabeError.corruptedData("Invalid embedded image or mismatched dimensions")
+            }
+            // CGContext would premultiply, destroying RGB in fully transparent and low-alpha texels.
+            let info = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.last.rawValue)
+            guard var format = vImage_CGImageFormat(bitsPerComponent: 8, bitsPerPixel: 32, colorSpace: space, bitmapInfo: info) else {
+                throw KabeError.invalidFormat("Cannot create straight-alpha RGBA format")
+            }
+            var pixels = Data(count: width * height * 4)
+            let status = pixels.withUnsafeMutableBytes { buf in
+                var dst = vImage_Buffer(data: buf.baseAddress, height: UInt(height), width: UInt(width), rowBytes: width * 4)
+                return vImageBuffer_InitWithCGImage(&dst, &format, nil, image, vImage_Flags(kvImageNoAllocate))
+            }
+            guard status == kvImageNoError else { throw KabeError.corruptedData("Image conversion failed: \(status)") }
+            return pixels
         }
-        // CGContext would premultiply, destroying RGB in fully transparent and low-alpha texels.
-        let info = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.last.rawValue)
-        guard var format = vImage_CGImageFormat(bitsPerComponent: 8, bitsPerPixel: 32, colorSpace: space, bitmapInfo: info) else {
-            throw KabeError.invalidFormat("Cannot create straight-alpha RGBA format")
-        }
-        var pixels = Data(count: width * height * 4)
-        let status = pixels.withUnsafeMutableBytes { buf in
-            var dst = vImage_Buffer(data: buf.baseAddress, height: UInt(height), width: UInt(width), rowBytes: width * 4)
-            return vImageBuffer_InitWithCGImage(&dst, &format, nil, image, vImage_Flags(kvImageNoAllocate))
-        }
-        guard status == kvImageNoError else { throw KabeError.corruptedData("Image conversion failed: \(status)") }
-        return pixels
     }
 }
