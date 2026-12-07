@@ -140,7 +140,7 @@ public final class DesktopWindowManager: NSObject {
         }
         window.contentView = view
         if view == nil { window.orderOut(nil) }
-        else if ordersWindowsVisible { window.orderBack(nil) }
+        else if ordersWindowsVisible { window.orderFrontRegardless() }
     }
 
     public func setWindowLevelOffset(_ offset: Int) {

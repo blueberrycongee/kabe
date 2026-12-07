@@ -50,8 +50,14 @@ private final class SceneMetalView: MTKView {
         if drawableSize != size { drawableSize = size }
     }
 
+    var onWindowAttached: (() -> Void)?
     override func layout() { super.layout(); resizeDrawable() }
     override func viewDidChangeBackingProperties() { super.viewDidChangeBackingProperties(); resizeDrawable() }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        resizeDrawable()
+        if window != nil { onWindowAttached?() }
+    }
 }
 
 @MainActor
@@ -91,6 +97,9 @@ public final class SceneDesktopRenderer: NSObject, DesktopSurfaceRenderer, MTKVi
         surface.displayScale = display.backingScaleFactor
         surface.resizeDrawable()
         surface.delegate = self
+        surface.onWindowAttached = { [weak self] in
+            self?.presentInitialFrameIfNeeded()
+        }
     }
 
     public func setPaused(_ paused: Bool) {
@@ -124,6 +133,24 @@ public final class SceneDesktopRenderer: NSObject, DesktopSurfaceRenderer, MTKVi
     public func updateAudioSpectrum(_ spectrum: AudioSpectrumSnapshot) { scene?.updateAudioSpectrum(spectrum) }
     public func setMuted(_ muted: Bool) { scene?.setMuted(muted); audio?.setMuted(muted) }
     public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+
+    private var hasPresentedFrame = false
+
+    private func presentInitialFrameIfNeeded() {
+        guard !hasPresentedFrame, scene != nil, surface.window != nil else { return }
+        surface.resizeDrawable()
+        guard let drawable = surface.currentDrawable else { return }
+        do {
+            let wasPaused = surface.isPaused
+            surface.isPaused = false
+            defer { surface.isPaused = wasPaused }
+            if try renderFrame(to: drawable.texture, presenting: drawable, signalOnComplete: false) != nil {
+                hasPresentedFrame = true
+            }
+        } catch {
+            Self.log.error("Initial scene frame failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
 
     public func draw(in view: MTKView) {
         guard !surface.isPaused else { return }
@@ -162,6 +189,7 @@ public final class SceneDesktopRenderer: NSObject, DesktopSurfaceRenderer, MTKVi
             }
         }
         commands.commit()
+        hasPresentedFrame = true
         return commands
     }
 

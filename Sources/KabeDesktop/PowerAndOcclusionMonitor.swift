@@ -59,8 +59,15 @@ public struct CGWindowSnapshotProvider: WindowSnapshotProvider {
                 return nil
             }
             let ownerPID = Int32(numericValue(raw[kCGWindowOwnerPID as String]) ?? 0)
+            if ownerPID == ProcessInfo.processInfo.processIdentifier { return nil }
             let ownerName = raw[kCGWindowOwnerName as String] as? String ?? ""
-            let bundleIdentifier = NSRunningApplication(processIdentifier: pid_t(ownerPID))?.bundleIdentifier
+            let runningApp = ownerPID > 0 ? NSRunningApplication(processIdentifier: pid_t(ownerPID)) : nil
+            // Ignore macOS system chrome (Dock/程序坞, Control Center, Notification Center, Window Server)
+            // and transparent background utility overlays whose activationPolicy is not .regular.
+            if let runningApp, runningApp.activationPolicy != .regular {
+                return nil
+            }
+            let bundleIdentifier = runningApp?.bundleIdentifier
             let cgY = CGFloat(y)
             let cgHeight = CGFloat(height)
             let convertedBounds = CGRect(
@@ -232,14 +239,31 @@ public struct OcclusionConfiguration: Sendable, Equatable {
 
     public static let defaultIgnoredOwnerNames: Set<String> = [
         "Window Server",
+        "WindowManager",
         "Dock",
+        "程序坞",
         "Control Center",
         "ControlCentre",
+        "控制中心",
         "SystemUIServer",
         "Notification Center",
+        "通知中心",
+        "Wallpaper",
+        "WallpaperAgent",
         "Kabe",
         "KabeApp",
         "kabe-cli",
+    ]
+
+    public static let defaultIgnoredBundleIdentifiers: Set<String> = [
+        "com.apple.dock",
+        "com.apple.controlcenter",
+        "com.apple.notificationcenterui",
+        "com.apple.systemuiserver",
+        "com.apple.WindowManager",
+        "com.apple.Spotlight",
+        "com.apple.WallpaperAgent",
+        "dev.blueberrycongee.kabe",
     ]
 
     public init(
@@ -382,7 +406,10 @@ public struct DisplayOcclusionAnalyzer: Sendable, Equatable {
               window.bounds.width > 0,
               window.bounds.height > 0,
               window.layer >= 0,
-              !configuration.ignoredOwnerNames.contains(where: { $0.caseInsensitiveCompare(window.ownerName) == .orderedSame }) else {
+              !configuration.ignoredOwnerNames.contains(where: { $0.caseInsensitiveCompare(window.ownerName) == .orderedSame }),
+              !(window.bundleIdentifier.map { bid in
+                  OcclusionConfiguration.defaultIgnoredBundleIdentifiers.contains(where: { $0.caseInsensitiveCompare(bid) == .orderedSame })
+              } ?? false) else {
             return false
         }
         return true
