@@ -25,6 +25,81 @@ public enum UserPropertyValue: Codable, Sendable, Equatable {
     case color(r: Double, g: Double, b: Double)
     case string(String)
 
+    public init(from decoder: Decoder) throws {
+        if let singleValue = try? decoder.singleValueContainer() {
+            if let value = try? singleValue.decode(Bool.self) {
+                self = .bool(value)
+                return
+            }
+            if let value = try? singleValue.decode(Double.self) {
+                self = .number(value)
+                return
+            }
+            if let value = try? singleValue.decode(String.self) {
+                self = .string(value)
+                return
+            }
+        }
+
+        let container = try decoder.container(keyedBy: UserPropertyValueCodingKey.self)
+        if let value = try? container.decodeIfPresent(Bool.self, forKey: UserPropertyValueCodingKey("bool")) {
+            self = .bool(value)
+            return
+        }
+        if let value = try? container.decodeIfPresent(Double.self, forKey: UserPropertyValueCodingKey("number")) {
+            self = .number(value)
+            return
+        }
+        if let value = try? container.decodeIfPresent(String.self, forKey: UserPropertyValueCodingKey("string")) {
+            self = .string(value)
+            return
+        }
+        if let color = try? container.nestedContainer(keyedBy: UserPropertyValueCodingKey.self, forKey: UserPropertyValueCodingKey("color")),
+           let red = try color.decodeIfPresent(Double.self, forKey: UserPropertyValueCodingKey("r")),
+           let green = try color.decodeIfPresent(Double.self, forKey: UserPropertyValueCodingKey("g")),
+           let blue = try color.decodeIfPresent(Double.self, forKey: UserPropertyValueCodingKey("b")) {
+            self = .color(r: red, g: green, b: blue)
+            return
+        }
+
+        if let legacyBool = try? container.nestedContainer(keyedBy: UserPropertyValueCodingKey.self, forKey: UserPropertyValueCodingKey("bool")),
+           let value = try legacyBool.decodeIfPresent(Bool.self, forKey: UserPropertyValueCodingKey("_0")) {
+            self = .bool(value)
+            return
+        }
+        if let legacyNumber = try? container.nestedContainer(keyedBy: UserPropertyValueCodingKey.self, forKey: UserPropertyValueCodingKey("number")),
+           let value = try legacyNumber.decodeIfPresent(Double.self, forKey: UserPropertyValueCodingKey("_0")) {
+            self = .number(value)
+            return
+        }
+        if let legacyString = try? container.nestedContainer(keyedBy: UserPropertyValueCodingKey.self, forKey: UserPropertyValueCodingKey("string")),
+           let value = try legacyString.decodeIfPresent(String.self, forKey: UserPropertyValueCodingKey("_0")) {
+            self = .string(value)
+            return
+        }
+
+        throw DecodingError.dataCorrupted(
+            DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Invalid user property value")
+        )
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: UserPropertyValueCodingKey.self)
+        switch self {
+        case .bool(let value):
+            try container.encode(value, forKey: UserPropertyValueCodingKey("bool"))
+        case .number(let value):
+            try container.encode(value, forKey: UserPropertyValueCodingKey("number"))
+        case .string(let value):
+            try container.encode(value, forKey: UserPropertyValueCodingKey("string"))
+        case .color(let red, let green, let blue):
+            var color = container.nestedContainer(keyedBy: UserPropertyValueCodingKey.self, forKey: UserPropertyValueCodingKey("color"))
+            try color.encode(red, forKey: UserPropertyValueCodingKey("r"))
+            try color.encode(green, forKey: UserPropertyValueCodingKey("g"))
+            try color.encode(blue, forKey: UserPropertyValueCodingKey("b"))
+        }
+    }
+
     public var colorSIMD: SIMD3<Float>? {
         guard case let .color(r, g, b) = self else { return nil }
         return SIMD3<Float>(Float(r), Float(g), Float(b))
@@ -34,6 +109,26 @@ public enum UserPropertyValue: Codable, Sendable, Equatable {
         let parts = raw.split(whereSeparator: { $0 == " " || $0 == "," }).compactMap { Double($0) }
         guard parts.count >= 3 else { return nil }
         return .color(r: parts[0], g: parts[1], b: parts[2])
+    }
+}
+
+private struct UserPropertyValueCodingKey: CodingKey {
+    var stringValue: String
+    var intValue: Int?
+
+    init(_ stringValue: String) {
+        self.stringValue = stringValue
+        self.intValue = nil
+    }
+
+    init?(stringValue: String) {
+        self.stringValue = stringValue
+        self.intValue = nil
+    }
+
+    init?(intValue: Int) {
+        self.stringValue = String(intValue)
+        self.intValue = intValue
     }
 }
 
@@ -138,6 +233,19 @@ public struct PowerPolicy: Codable, Sendable, Equatable {
         self.occludedDesktopAction = occludedDesktopAction
         self.muteWhenOtherAudioPlays = muteWhenOtherAudioPlays
         self.resolutionScale = resolutionScale
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            targetFPS: try container.decodeIfPresent(Int.self, forKey: .targetFPS) ?? 60,
+            batteryFPS: try container.decodeIfPresent(Int.self, forKey: .batteryFPS) ?? 30,
+            lowPowerModeAction: try container.decodeIfPresent(PauseBehavior.self, forKey: .lowPowerModeAction) ?? .pause,
+            fullscreenAction: try container.decodeIfPresent(PauseBehavior.self, forKey: .fullscreenAction) ?? .pause,
+            occludedDesktopAction: try container.decodeIfPresent(PauseBehavior.self, forKey: .occludedDesktopAction) ?? .pause,
+            muteWhenOtherAudioPlays: try container.decodeIfPresent(Bool.self, forKey: .muteWhenOtherAudioPlays) ?? true,
+            resolutionScale: try container.decodeIfPresent(Float.self, forKey: .resolutionScale) ?? 1.0
+        )
     }
 }
 

@@ -30,6 +30,24 @@ public enum VFSPath {
         }
         return parts.joined(separator: "/")
     }
+
+    public static func strictNormalize(_ raw: String) -> String? {
+        var s = raw.replacingOccurrences(of: "\\", with: "/")
+        while s.hasPrefix("/") { s.removeFirst() }
+        while s.hasPrefix("./") { s.removeFirst(2) }
+
+        var parts: [String] = []
+        for comp in s.split(separator: "/", omittingEmptySubsequences: true) {
+            if comp == "." { continue }
+            if comp == ".." { return nil }
+            parts.append(String(comp))
+        }
+        return parts.joined(separator: "/")
+    }
+
+    public static func isSafeRelativePath(_ raw: String) -> Bool {
+        strictNormalize(raw) != nil
+    }
 }
 
 public final class MemoryVFSMount: VFSMount, @unchecked Sendable {
