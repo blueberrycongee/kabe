@@ -58,16 +58,25 @@ private struct ControlCenterRootView: View {
     @Bindable var state: KabeAppState
 
     var body: some View {
-        NavigationSplitView {
+        HStack(spacing: 0) {
             sidebar
-        } detail: {
+                .frame(width: 220)
+                .frame(maxHeight: .infinity)
+                .background(.ultraThinMaterial)
+
+            Divider()
+
             detailContent
-                .inspector(isPresented: inspectorBinding) {
-                    InspectorView(state: state)
-                        .inspectorColumnWidth(min: 300, ideal: 340, max: 420)
-                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if showInspector {
+                Divider()
+                InspectorView(state: state)
+                    .frame(width: 340)
+                    .frame(maxHeight: .infinity)
+                    .background(.background)
+            }
         }
-        .navigationSplitViewStyle(.balanced)
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
@@ -129,11 +138,8 @@ private struct ControlCenterRootView: View {
         )
     }
 
-    private var inspectorBinding: Binding<Bool> {
-        Binding(
-            get: { state.selectedSection == .library && state.isInspectorPresented && state.selectedItem != nil },
-            set: { state.isInspectorPresented = $0 }
-        )
+    private var showInspector: Bool {
+        state.selectedSection == .library && state.isInspectorPresented && state.selectedItem != nil
     }
 
     private var sidebar: some View {
@@ -173,7 +179,6 @@ private struct ControlCenterRootView: View {
                 }
             }
         }
-        .navigationSplitViewColumnWidth(min: 190, ideal: 215, max: 250)
         .safeAreaInset(edge: .bottom) {
             VStack(alignment: .leading, spacing: 6) {
                 Divider()

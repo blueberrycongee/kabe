@@ -38,8 +38,13 @@ private final class SceneMetalView: MTKView {
     var resolutionScale: CGFloat = 1
     var displayScale: CGFloat = 1
 
+    private static let maxRenderWidth: CGFloat = 2560
+
     func resizeDrawable() {
-        let scale = (window?.backingScaleFactor ?? displayScale) * resolutionScale
+        let backing = window?.backingScaleFactor ?? displayScale
+        let rawWidth = bounds.width * backing
+        let capScale = rawWidth > Self.maxRenderWidth ? (Self.maxRenderWidth / rawWidth) : 1.0
+        let scale = backing * resolutionScale * capScale
         let size = CGSize(width: max(1, (bounds.width * scale).rounded()),
                           height: max(1, (bounds.height * scale).rounded()))
         if drawableSize != size { drawableSize = size }
@@ -58,6 +63,7 @@ public final class SceneDesktopRenderer: NSObject, DesktopSurfaceRenderer, MTKVi
     private var scene: SceneRenderer?
     private var audio: DesktopSceneAudio?
     private var lastFrameTime: CFTimeInterval?
+    private let inFlightSemaphore = DispatchSemaphore(value: 2)
     public var view: NSView { surface }
 
     public init(project: WallpaperProject, display: DisplayDescriptor, resourceProvider: WallpaperResourceProvider,
@@ -78,6 +84,10 @@ public final class SceneDesktopRenderer: NSObject, DesktopSurfaceRenderer, MTKVi
         surface.isPaused = true
         surface.enableSetNeedsDisplay = false
         surface.autoResizeDrawable = false
+        if let metalLayer = surface.layer as? CAMetalLayer {
+            metalLayer.maximumDrawableCount = 3
+            metalLayer.allowsNextDrawableTimeout = true
+        }
         surface.displayScale = display.backingScaleFactor
         surface.resizeDrawable()
         surface.delegate = self
@@ -116,24 +126,35 @@ public final class SceneDesktopRenderer: NSObject, DesktopSurfaceRenderer, MTKVi
     public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
     public func draw(in view: MTKView) {
-        guard !surface.isPaused, let drawable = view.currentDrawable else { return }
+        guard !surface.isPaused else { return }
+        guard inFlightSemaphore.wait(timeout: .now()) == .success else { return }
+        guard let drawable = view.currentDrawable else {
+            inFlightSemaphore.signal()
+            return
+        }
         do {
-            try renderFrame(to: drawable.texture, presenting: drawable)
+            if try renderFrame(to: drawable.texture, presenting: drawable, signalOnComplete: true) == nil {
+                inFlightSemaphore.signal()
+            }
         } catch {
+            inFlightSemaphore.signal()
             Self.log.error("Scene render failed: \(error.localizedDescription, privacy: .public)")
             setPaused(true)
         }
     }
 
     @discardableResult
-    func renderFrame(to target: any MTLTexture, presenting drawable: (any CAMetalDrawable)? = nil) throws -> (any MTLCommandBuffer)? {
+    func renderFrame(to target: any MTLTexture, presenting drawable: (any CAMetalDrawable)? = nil,
+                     signalOnComplete: Bool = false) throws -> (any MTLCommandBuffer)? {
         guard !surface.isPaused, let scene else { return nil }
         let start = CACurrentMediaTime()
         guard let commands = queue.makeCommandBuffer() else { throw KabeError.metalUnavailable }
         try scene.render(to: target, commandBuffer: commands, deltaTime: lastFrameTime.map { start - $0 } ?? 0)
         lastFrameTime = start
         if let drawable { commands.present(drawable) }
+        let semaphore = signalOnComplete ? inFlightSemaphore : nil
         commands.addCompletedHandler { [telemetry] buffer in
+            semaphore?.signal()
             if buffer.status == .completed {
                 telemetry.recordFrame(startedAt: start, endedAt: CACurrentMediaTime())
             } else {
