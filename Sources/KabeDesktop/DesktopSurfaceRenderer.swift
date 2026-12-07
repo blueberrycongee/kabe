@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 import KabeCore
 
-/// Common surface contract implemented by video, web, and (in Phase 3) scene renderers.
+/// Common surface contract implemented by video, web, and scene renderers.
 /// All methods are main-actor because they manipulate AppKit/Metal/WebKit view state.
 @MainActor
 public protocol DesktopSurfaceRenderer: AnyObject {
@@ -10,6 +10,7 @@ public protocol DesktopSurfaceRenderer: AnyObject {
 
     func setPaused(_ paused: Bool)
     func setTargetFPS(_ fps: Int)
+    func setResolutionScale(_ scale: Float)
     func updateUserProperties(_ properties: [String: UserPropertyValue])
     func updatePointer(normalized: CGPoint, leftDown: Bool)
     func updateAudioSpectrum(_ spectrum: AudioSpectrumSnapshot)
@@ -18,6 +19,8 @@ public protocol DesktopSurfaceRenderer: AnyObject {
 }
 
 extension DesktopSurfaceRenderer {
+    public func setResolutionScale(_ scale: Float) {}
+
     public func updatePointer(event: NormalizedPointerEvent) {
         updatePointer(normalized: event.normalizedPoint, leftDown: event.leftDown)
     }
@@ -32,10 +35,9 @@ public typealias SceneRendererCreation = @MainActor (
     WallpaperProject,
     DisplayDescriptor,
     WallpaperResourceProvider
-) throws -> any DesktopSurfaceRenderer
+) async throws -> any DesktopSurfaceRenderer
 
-/// Pluggable scene-renderer factory. Phase 3 can inject the real `KabeScene.SceneRenderer`
-/// adapter without changing the coordinator or desktop windowing code.
+/// Allows a caller to substitute the scene surface without changing window management.
 @MainActor
 public final class SceneSurfaceRendererFactory {
     private var creation: SceneRendererCreation?
@@ -56,9 +58,9 @@ public final class SceneSurfaceRendererFactory {
         project: WallpaperProject,
         display: DisplayDescriptor,
         resourceProvider: WallpaperResourceProvider
-    ) throws -> any DesktopSurfaceRenderer {
+    ) async throws -> any DesktopSurfaceRenderer {
         guard let creation else { throw DesktopRendererFactoryError.sceneRendererUnavailable }
-        return try creation(project, display, resourceProvider)
+        return try await creation(project, display, resourceProvider)
     }
 }
 

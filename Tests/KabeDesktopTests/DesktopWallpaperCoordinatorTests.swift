@@ -83,7 +83,10 @@ final class DesktopWallpaperCoordinatorTests: XCTestCase {
 
         monitor.setOtherAudioPlaying(true)
         XCTAssertEqual(renderer.mutedHistory.last, true)
+        coordinator.setUserMuted(true)
         monitor.setOtherAudioPlaying(false)
+        XCTAssertEqual(renderer.mutedHistory.last, true)
+        coordinator.setUserMuted(false)
         XCTAssertEqual(renderer.mutedHistory.last, false)
 
         tracker.processEvent(globalPoint: CGPoint(x: 50, y: 25), kind: .leftMouseDown)
@@ -126,7 +129,7 @@ final class DesktopWallpaperCoordinatorTests: XCTestCase {
         XCTAssertNil(store.configuration.activeWallpaper(forDisplay: display.id.description))
         XCTAssertNil(coordinator.renderer(for: display.id))
     }
-    func testConfiguredWallpaperRestoresUsingPersistedDirectory() throws {
+    func testConfiguredWallpaperRestoresUsingPersistedDirectory() async throws {
         let display = TestFixtures.display(id: 1, x: 0, width: 100, height: 100)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let wallpaperDirectory = root.appendingPathComponent("wallpaper")
@@ -152,7 +155,7 @@ final class DesktopWallpaperCoordinatorTests: XCTestCase {
         )
         defer { coordinator.teardown() }
 
-        _ = try coordinator.loadWallpaper(from: wallpaperDirectory, for: display.id, persist: true)
+        _ = try await coordinator.loadWallpaper(from: wallpaperDirectory, for: display.id, persist: true)
         XCTAssertEqual(provider.renderers.count, 1)
         XCTAssertEqual(
             store.configuration.activeWallpaper(forDisplay: display.id.description)?.directoryURL?.standardizedFileURL,
@@ -160,7 +163,7 @@ final class DesktopWallpaperCoordinatorTests: XCTestCase {
         )
 
         coordinator.unloadWallpaper(for: display.id, persist: false)
-        try coordinator.restoreConfiguredWallpapers()
+        try await coordinator.restoreConfiguredWallpapers()
         XCTAssertEqual(provider.renderers.count, 2)
         XCTAssertNotNil(coordinator.renderer(for: display.id))
     }

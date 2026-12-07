@@ -23,19 +23,7 @@ targets:
       - package: Kabe
         product: KabeCore
       - package: Kabe
-        product: KabeAssets
-      - package: Kabe
         product: KabeShader
-      - package: Kabe
-        product: KabeScript
-      - package: Kabe
-        product: KabeAudio
-      - package: Kabe
-        product: KabeVideo
-      - package: Kabe
-        product: KabeScene
-      - package: Kabe
-        product: KabeWeb
       - package: Kabe
         product: KabeDesktop
     settings:

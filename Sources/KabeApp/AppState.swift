@@ -165,7 +165,7 @@ public final class KabeAppState {
         runtimeBridge: (any WallpaperRuntimeBridge)? = nil
     ) {
         self.configStore = configStore
-        self.runtimeBridge = runtimeBridge ?? DefaultWallpaperRuntimeBridge(configStore: configStore)
+        self.runtimeBridge = runtimeBridge ?? LiveDesktopWallpaperBridge.makeDefault(configStore: configStore)
 
         let config = configStore?.configuration ?? KabeConfiguration()
         self.activeWallpapersByDisplay = config.activeWallpapersByDisplay
@@ -181,6 +181,20 @@ public final class KabeAppState {
         )
 
         refreshScreens()
+        if let live = self.runtimeBridge as? LiveDesktopWallpaperBridge {
+            activeWallpapersByDisplay.removeAll()
+            for display in displays {
+                guard let ref = config.activeWallpapersByDisplay[display.id] else { continue }
+                Task { [weak self] in
+                    do {
+                        try await live.restore(ref, onDisplay: display.id)
+                        self?.activeWallpapersByDisplay[display.id] = ref
+                    } catch is CancellationError {} catch {
+                        self?.errorMessage = "Could not restore \(display.name): \(error.localizedDescription)"
+                    }
+                }
+            }
+        }
         refreshAssetDetection()
         startObservers()
 
@@ -386,9 +400,8 @@ public final class KabeAppState {
                 config.setPropertyOverride(value, key: key, wallpaperID: item.id)
             }
             let effective = propertySet.effectiveValues
-            let targetDisplay = assignedDisplays(for: item).first?.id
             Task { [weak self] in
-                await self?.runtimeBridge.updateUserProperties(effective, forWallpaper: item.id, onDisplay: targetDisplay)
+                await self?.runtimeBridge.updateUserProperties(effective, forWallpaper: item.id, onDisplay: nil)
             }
         } catch {
             errorMessage = error.localizedDescription
@@ -436,27 +449,24 @@ public final class KabeAppState {
         let effectiveProps = propSet.effectiveValues
         let ref = ActiveWallpaperReference(wallpaperID: item.id, directoryURL: item.directoryURL)
 
-        for screen in targetDisplays {
-            activeWallpapersByDisplay[screen.id] = ref
-        }
-        recordRecent(item.id)
         if isPaused {
             isPaused = false
         }
 
-        Task { [weak self] in
-            guard let self else { return }
-            await self.runtimeBridge.setPaused(false)
-            for screen in targetDisplays {
-                try? await self.runtimeBridge.activateWallpaper(item, onDisplay: screen.id, properties: effectiveProps)
+        for screen in targetDisplays {
+            Task { [weak self] in
+                guard let self else { return }
+                await self.runtimeBridge.setPaused(false)
+                do {
+                    try await self.runtimeBridge.activateWallpaper(item, onDisplay: screen.id, properties: effectiveProps)
+                    self.activeWallpapersByDisplay[screen.id] = ref
+                    self.recordRecent(item.id)
+                    self.statusMessage = "Applied \"\(self.displayTitle(for: item))\" to \(screen.name)"
+                } catch is CancellationError {} catch {
+                    self.errorMessage = "Could not apply to \(screen.name): \(error.localizedDescription)"
+                }
+                await self.refreshMetrics()
             }
-            await self.refreshMetrics()
-        }
-
-        if targetDisplays.count == 1, let first = targetDisplays.first {
-            statusMessage = "Applied \"\(displayTitle(for: item))\" to \(first.name)"
-        } else {
-            statusMessage = "Applied \"\(displayTitle(for: item))\" across \(targetDisplays.count) displays"
         }
     }
 

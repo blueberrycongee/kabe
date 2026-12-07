@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 enum KabeCLI {
-    static func run(arguments: [String]) async -> Int32 {
+    @MainActor static func run(arguments: [String]) async -> Int32 {
         guard let subcommand = arguments.first else {
             printUsage()
             return 0
@@ -34,9 +34,9 @@ enum KabeCLI {
             case "audio-check":
                 try RuntimeAndAudioCommands.runAudioCheck(args: rest)
             case "render":
-                try RuntimeAndAudioCommands.runRender(args: rest)
+                try await RuntimeAndAudioCommands.runRender(args: rest)
             case "benchmark":
-                try RuntimeAndAudioCommands.runBenchmark(args: rest)
+                try await RuntimeAndAudioCommands.runBenchmark(args: rest)
             case "run":
                 try RuntimeAndAudioCommands.runRun(args: rest)
             default:
@@ -69,9 +69,9 @@ enum KabeCLI {
           list-builtin-effects              List all 37 built-in MIT-licensed compatible effects
           eval-script <js-file>             Execute a SceneScript file in JavaScriptCore
           audio-check                       Self-test vDSP FFT spectrum analyzer & system audio status
-          render <wallpaper-dir>            Prepare/render frames to PNG (Phase 3 KabeScene hook)
-          benchmark <wallpaper-dir>         Prepare/run frame-time benchmark (Phase 3 KabeScene hook)
-          run <wallpaper-dir>               Prepare/run wallpaper on desktop (Phase 3 KabeDesktop hook)
+          render <wallpaper-dir>            Render a scene to PNG with Metal
+          benchmark <wallpaper-dir>         Measure Metal scene frame timings
+          run <wallpaper-dir>               Run a wallpaper on the macOS desktop
           version                           Print CLI version
 
         GLOBAL OPTIONS:

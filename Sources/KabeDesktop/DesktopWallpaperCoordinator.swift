@@ -11,19 +11,29 @@ public protocol DesktopWallpaperRendererProviding {
         project: WallpaperProject,
         display: DisplayDescriptor,
         resourceProvider: WallpaperResourceProvider
-    ) throws -> any DesktopSurfaceRenderer
+    ) async throws -> any DesktopSurfaceRenderer
 }
 
-/// Default renderer factory used by the coordinator. Web wallpapers are backed by
-/// `WebWallpaperEngine`; video wallpapers by zero-copy Metal/VideoToolbox; scenes are delegated
-/// to the pluggable `SceneSurfaceRendererFactory` seam for Phase 3.
+/// Production renderers; only the scene factory needs to await Metal shader preparation.
 @MainActor
 public struct DefaultDesktopSurfaceRendererProvider: DesktopWallpaperRendererProviding {
     public var sceneFactory: SceneSurfaceRendererFactory
     public var ffmpegPath: String?
+    private let configStore: KabeConfigStore?
+    private let assetsPath: URL?
 
-    public init(sceneFactory: SceneSurfaceRendererFactory = SceneSurfaceRendererFactory(), ffmpegPath: String? = nil) {
-        self.sceneFactory = sceneFactory
+    public init(
+        sceneFactory: SceneSurfaceRendererFactory? = nil, ffmpegPath: String? = nil,
+        telemetryCollector: TelemetryCollector = TelemetryCollector(), configStore: KabeConfigStore? = nil,
+        assetsPath: URL? = nil
+    ) {
+        self.assetsPath = assetsPath
+        self.configStore = configStore
+        self.sceneFactory = sceneFactory ?? SceneSurfaceRendererFactory { project, display, resources in
+            try await SceneDesktopRenderer(
+                project: project, display: display, resourceProvider: resources,
+                assetsPath: assetsPath ?? configStore?.configuration.assetsPath, telemetry: telemetryCollector)
+        }
         self.ffmpegPath = ffmpegPath
     }
 
@@ -31,10 +41,10 @@ public struct DefaultDesktopSurfaceRendererProvider: DesktopWallpaperRendererPro
         project: WallpaperProject,
         display: DisplayDescriptor,
         resourceProvider: WallpaperResourceProvider
-    ) throws -> any DesktopSurfaceRenderer {
+    ) async throws -> any DesktopSurfaceRenderer {
         switch project.type {
         case .web:
-            let vfs = try resourceProvider.makeVirtualFileSystem()
+            let vfs = try resourceProvider.makeRuntimeVFS(assetsPath: assetsPath ?? configStore?.configuration.assetsPath)
             let renderer = WebDesktopRenderer(frame: CGRect(origin: .zero, size: display.frame.size), vfs: vfs)
             do {
                 try renderer.loadWallpaper(project: project)
@@ -65,7 +75,7 @@ public struct DefaultDesktopSurfaceRendererProvider: DesktopWallpaperRendererPro
                 throw error
             }
         case .scene:
-            return try sceneFactory.makeRenderer(project: project, display: display, resourceProvider: resourceProvider)
+            return try await sceneFactory.makeRenderer(project: project, display: display, resourceProvider: resourceProvider)
         case .application, .unknown:
             throw DesktopRendererFactoryError.unsupportedWallpaperType(project.type)
         }
@@ -94,7 +104,11 @@ public final class DesktopWallpaperCoordinator {
     }
 
     private var audioTimer: Timer?
+    private var wantsCapture = false
+    private var captureTransition: Task<Void, Never>?
     private var isUserPaused = false
+    private var isUserMuted = false
+    private var pendingLoads: [DisplayID: UUID] = [:]
 
     public init(
         windowManager: DesktopWindowManager? = nil,
@@ -103,6 +117,7 @@ public final class DesktopWallpaperCoordinator {
         audioMonitoringService: AudioMonitoringService = AudioMonitoringService(),
         telemetryCollector: TelemetryCollector = TelemetryCollector(),
         configStore: KabeConfigStore? = nil,
+        assetsPath: URL? = nil,
         rendererProvider: (any DesktopWallpaperRendererProviding)? = nil,
         assignmentMode: DisplayAssignmentMode = .independent
     ) {
@@ -113,7 +128,8 @@ public final class DesktopWallpaperCoordinator {
         self.audioMonitoringService = audioMonitoringService
         self.telemetryCollector = telemetryCollector
         self.configStore = configStore
-        self.rendererProvider = rendererProvider ?? DefaultDesktopSurfaceRendererProvider()
+        self.rendererProvider = rendererProvider ?? DefaultDesktopSurfaceRendererProvider(
+            telemetryCollector: telemetryCollector, configStore: configStore, assetsPath: assetsPath)
         self.assignmentMode = assignmentMode
 
         if let configuredPolicy = configStore?.configuration.powerPolicy {
@@ -135,11 +151,6 @@ public final class DesktopWallpaperCoordinator {
         powerMonitor.startMonitoring()
         inputTracker.start()
         updateInputAndAudioActivity()
-        if configStore?.configuration.audioCaptureEnabled == true {
-            Task { [audioMonitoringService] in
-                await audioMonitoringService.startSystemCapture()
-            }
-        }
     }
 
     public func stop() {
@@ -148,9 +159,7 @@ public final class DesktopWallpaperCoordinator {
         powerMonitor.stopMonitoring()
         inputTracker.stop()
         stopAudioForwarding()
-        Task { [audioMonitoringService] in
-            await audioMonitoringService.stopSystemCapture()
-        }
+        setCaptureActive(false)
     }
 
     /// Hot-loads or hot-swaps a wallpaper on one display. The replacement renderer is fully
@@ -162,16 +171,23 @@ public final class DesktopWallpaperCoordinator {
         for displayID: DisplayID,
         wallpaperID: String? = nil,
         persist: Bool = false
-    ) throws -> any DesktopSurfaceRenderer {
+    ) async throws -> any DesktopSurfaceRenderer {
         guard let display = windowManager.display(for: displayID) else {
             throw KabeError.fileNotFound("Display \(displayID)")
         }
 
-        let renderer = try rendererProvider.makeRenderer(
+        let load = UUID()
+        pendingLoads[displayID] = load
+        defer { if pendingLoads[displayID] == load { pendingLoads[displayID] = nil } }
+        let renderer = try await rendererProvider.makeRenderer(
             project: project,
             display: display,
             resourceProvider: resourceProvider
         )
+        guard !Task.isCancelled, pendingLoads[displayID] == load else {
+            renderer.teardown()
+            throw CancellationError()
+        }
         install(
             renderer: renderer,
             project: project,
@@ -188,11 +204,11 @@ public final class DesktopWallpaperCoordinator {
         from directoryURL: URL,
         for displayID: DisplayID,
         persist: Bool = false
-    ) throws -> any DesktopSurfaceRenderer {
+    ) async throws -> any DesktopSurfaceRenderer {
         let projectURL = directoryURL.appendingPathComponent("project.json")
         let project = try WallpaperProject(contentsOf: projectURL)
         let wallpaperID = project.workshopID ?? directoryURL.lastPathComponent
-        return try loadWallpaper(
+        return try await loadWallpaper(
             project: project,
             resourceProvider: .directory(directoryURL.standardizedFileURL),
             for: displayID,
@@ -211,6 +227,7 @@ public final class DesktopWallpaperCoordinator {
         persist: Bool = false,
         directoryURL: URL? = nil
     ) {
+        pendingLoads[displayID] = nil
         let oldRenderer = renderersByDisplay[displayID]
         renderersByDisplay[displayID] = renderer
         if let wallpaperID {
@@ -220,8 +237,6 @@ public final class DesktopWallpaperCoordinator {
         }
 
         windowManager.setContentView(renderer.view, for: displayID)
-        applyCurrentDecision(to: renderer, displayID: displayID)
-
         if let wallpaperID, let overrides = configStore?.configuration.propertyOverrides(for: wallpaperID), !overrides.isEmpty {
             renderer.updateUserProperties(overrides)
         } else if let project {
@@ -229,6 +244,7 @@ public final class DesktopWallpaperCoordinator {
         }
 
         oldRenderer?.teardown()
+        applyCurrentDecision(to: renderer, displayID: displayID)
 
         if persist, let wallpaperID {
             _ = try? configStore?.update { configuration in
@@ -242,6 +258,7 @@ public final class DesktopWallpaperCoordinator {
     }
 
     public func unloadWallpaper(for displayID: DisplayID, persist: Bool = false) {
+        pendingLoads[displayID] = nil
         renderersByDisplay.removeValue(forKey: displayID)?.teardown()
         wallpaperIDsByDisplay.removeValue(forKey: displayID)
         windowManager.setContentView(nil, for: displayID)
@@ -257,14 +274,14 @@ public final class DesktopWallpaperCoordinator {
         renderersByDisplay[displayID]
     }
 
-    public func restoreConfiguredWallpapers() throws {
+    public func restoreConfiguredWallpapers() async throws {
         guard let configuration = configStore?.configuration else { return }
         for display in windowManager.displays {
             guard let reference = configuration.activeWallpaper(forDisplay: display.id.description),
                   let directoryURL = reference.directoryURL else {
                 continue
             }
-            _ = try loadWallpaper(from: directoryURL, for: display.id, persist: false)
+            _ = try await loadWallpaper(from: directoryURL, for: display.id, persist: false)
         }
     }
 
@@ -284,10 +301,18 @@ public final class DesktopWallpaperCoordinator {
 
     public func updatePowerPolicy(_ policy: PowerPolicy, persist: Bool = false) {
         powerMonitor.updatePolicy(policy)
+        for renderer in renderersByDisplay.values { renderer.setResolutionScale(policy.resolutionScale) }
         if persist {
             _ = try? configStore?.update { configuration in
                 configuration.powerPolicy = policy
             }
+        }
+    }
+
+    public func setUserMuted(_ muted: Bool) {
+        isUserMuted = muted
+        for (id, renderer) in renderersByDisplay {
+            renderer.setMuted(muted || powerMonitor.latestDecisions[id]?.shouldMuteAudio == true)
         }
     }
 
@@ -343,6 +368,7 @@ public final class DesktopWallpaperCoordinator {
     }
 
     public func teardown() {
+        pendingLoads.removeAll()
         stop()
         for renderer in renderersByDisplay.values {
             renderer.teardown()
@@ -370,6 +396,7 @@ public final class DesktopWallpaperCoordinator {
         inputTracker.updateDisplays(displays)
         powerMonitor.updateDisplays(displays)
         for removedDisplay in removedDisplays {
+            pendingLoads[removedDisplay] = nil
             renderersByDisplay.removeValue(forKey: removedDisplay)?.teardown()
             wallpaperIDsByDisplay.removeValue(forKey: removedDisplay)
         }
@@ -379,20 +406,23 @@ public final class DesktopWallpaperCoordinator {
     private func applyPowerDecisions(_ decisions: [DisplayID: DisplayPowerDecision]) {
         for (displayID, renderer) in renderersByDisplay {
             if let decision = decisions[displayID] {
-                renderer.setPaused(!decision.isPlaying)
-                renderer.setTargetFPS(decision.effectiveFPS)
-                renderer.setMuted(decision.shouldMuteAudio)
+                apply(decision, to: renderer)
             }
         }
         updateInputAndAudioActivity()
     }
 
     private func applyCurrentDecision(to renderer: any DesktopSurfaceRenderer, displayID: DisplayID) {
-        let decision = powerMonitor.latestDecisions[displayID]
-        let paused = decision.map { !$0.isPlaying } ?? isUserPaused
-        renderer.setPaused(paused)
-        renderer.setTargetFPS(decision?.effectiveFPS ?? powerMonitor.policy.targetFPS)
-        renderer.setMuted(decision?.shouldMuteAudio ?? false)
+        renderer.setResolutionScale(powerMonitor.policy.resolutionScale)
+        apply(powerMonitor.latestDecisions[displayID] ?? DisplayPowerDecision(
+            playbackState: isUserPaused ? .pausedByUser : .playing,
+            effectiveFPS: powerMonitor.policy.targetFPS, shouldMuteAudio: false), to: renderer)
+    }
+
+    private func apply(_ decision: DisplayPowerDecision, to renderer: any DesktopSurfaceRenderer) {
+        renderer.setMuted(isUserMuted || decision.shouldMuteAudio)
+        renderer.setTargetFPS(decision.effectiveFPS)
+        renderer.setPaused(!decision.isPlaying)
     }
 
     private func updateInputAndAudioActivity() {
@@ -401,6 +431,18 @@ public final class DesktopWallpaperCoordinator {
         }
         inputTracker.setPaused(!anyPlaying)
         updateAudioForwardingState(anyPlaying: anyPlaying)
+        setCaptureActive(isRunning && anyPlaying && configStore?.configuration.audioCaptureEnabled == true)
+    }
+
+    private func setCaptureActive(_ active: Bool) {
+        guard wantsCapture != active else { return }
+        wantsCapture = active
+        // SCStream startup can suspend for permission. Never race it against stop or restart.
+        captureTransition = Task { [captureTransition, audioMonitoringService] in
+            await captureTransition?.value
+            if active { await audioMonitoringService.startSystemCapture() }
+            else { await audioMonitoringService.stopSystemCapture() }
+        }
     }
 
     private func updateAudioForwardingState(anyPlaying: Bool? = nil) {
@@ -431,7 +473,8 @@ public final class DesktopWallpaperCoordinator {
     }
 
     private func aggregatePlaybackState() -> PlaybackState {
-        let states = powerMonitor.latestDecisions.values.map(\.playbackState)
+        guard !renderersByDisplay.isEmpty else { return .stopped }
+        let states = renderersByDisplay.keys.compactMap { powerMonitor.latestDecisions[$0]?.playbackState }
         if states.contains(.playing) { return .playing }
         if let first = states.first { return first }
         return isUserPaused ? .pausedByUser : .stopped
