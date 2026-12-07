@@ -14,43 +14,55 @@ private func wpeLatticeHash(_ x: Int32, _ y: Int32, _ z: Int32, _ salt: UInt32) 
     return Float(h >> 8) / Float(1 << 24) * 2 - 1
 }
 
-/// Smooth trilinear noise in approximately [-1, 1]. Wallpaper Engine uses Perlin noise;
+@inline(__always)
+private func wpeFadeDerivative(_ x: Float) -> Float { 30 * x * x * (x - 1) * (x - 1) }
+
+/// Smooth trilinear noise derivatives in approximately [-1, 1]. Wallpaper Engine uses Perlin noise;
 /// this lattice noise has the same continuity and amplitude characteristics while staying
 /// allocation-free in the particle inner loop.
-private func wpeNoise(_ p: SIMD3<Float>, salt: UInt32 = 0) -> Float {
+@inline(__always)
+private func wpeNoiseGradient(_ p: SIMD3<Float>, salt: UInt32) -> SIMD3<Float> {
     let i0 = SIMD3<Float>(p.x.rounded(.down), p.y.rounded(.down), p.z.rounded(.down))
     let f = p - i0
     let u = wpeFade(f.x), v = wpeFade(f.y), w = wpeFade(f.z)
+    let du = wpeFadeDerivative(f.x), dv = wpeFadeDerivative(f.y), dw = wpeFadeDerivative(f.z)
     let x0 = Int32(i0.x), y0 = Int32(i0.y), z0 = Int32(i0.z)
-    func h(_ dx: Int32, _ dy: Int32, _ dz: Int32) -> Float { wpeLatticeHash(x0 + dx, y0 + dy, z0 + dz, salt) }
-    let x00 = h(0,0,0) + (h(1,0,0) - h(0,0,0)) * u
-    let x10 = h(0,1,0) + (h(1,1,0) - h(0,1,0)) * u
-    let x01 = h(0,0,1) + (h(1,0,1) - h(0,0,1)) * u
-    let x11 = h(0,1,1) + (h(1,1,1) - h(0,1,1)) * u
+    let h000 = wpeLatticeHash(x0, y0, z0, salt)
+    let h100 = wpeLatticeHash(x0 + 1, y0, z0, salt)
+    let h010 = wpeLatticeHash(x0, y0 + 1, z0, salt)
+    let h110 = wpeLatticeHash(x0 + 1, y0 + 1, z0, salt)
+    let h001 = wpeLatticeHash(x0, y0, z0 + 1, salt)
+    let h101 = wpeLatticeHash(x0 + 1, y0, z0 + 1, salt)
+    let h011 = wpeLatticeHash(x0, y0 + 1, z0 + 1, salt)
+    let h111 = wpeLatticeHash(x0 + 1, y0 + 1, z0 + 1, salt)
+    let x00 = h000 + (h100 - h000) * u
+    let x10 = h010 + (h110 - h010) * u
+    let x01 = h001 + (h101 - h001) * u
+    let x11 = h011 + (h111 - h011) * u
     let y0v = x00 + (x10 - x00) * v
     let y1v = x01 + (x11 - x01) * v
-    return y0v + (y1v - y0v) * w
+    let dx00 = (h100 - h000) * du
+    let dx10 = (h110 - h010) * du
+    let dx01 = (h101 - h001) * du
+    let dx11 = (h111 - h011) * du
+    let dy0x = dx00 + (dx10 - dx00) * v
+    let dy1x = dx01 + (dx11 - dx01) * v
+    let dx = dy0x + (dy1x - dy0x) * w
+    let dy0 = (x10 - x00) * dv
+    let dy1 = (x11 - x01) * dv
+    let dy = dy0 + (dy1 - dy0) * w
+    let dz = (y1v - y0v) * dw
+    return SIMD3(dx, dy, dz)
 }
 
-@inline(__always)
-func wpeNoiseVector(_ p: SIMD3<Float>) -> SIMD3<Float> {
-    SIMD3(
-        wpeNoise(p, salt: 0x243f6a88),
-        wpeNoise(p + SIMD3<Float>(89.2, 33.1, 57.3), salt: 0x85a308d3),
-        wpeNoise(p + SIMD3<Float>(100.3, 120.1, 142.2), salt: 0x452821e6))
-}
-
-/// Finite-difference curl of three independent noise potentials, matching the structure
+/// Analytical curl of three independent noise potentials, matching the structure
 /// used by the Windows-parity implementations for turbulence and turbulent velocity.
+@inline(__always)
 func wpeCurlNoise(_ p: SIMD3<Float>) -> SIMD3<Float> {
-    let e: Float = 0.1
-    let dx = SIMD3<Float>(e, 0, 0), dy = SIMD3<Float>(0, e, 0), dz = SIMD3<Float>(0, 0, e)
-    let x0 = wpeNoiseVector(p - dx), x1 = wpeNoiseVector(p + dx)
-    let y0 = wpeNoiseVector(p - dy), y1 = wpeNoiseVector(p + dy)
-    let z0 = wpeNoiseVector(p - dz), z1 = wpeNoiseVector(p + dz)
-    let denominator = 2 * e
-    let dxv = (x1 - x0) / denominator, dyv = (y1 - y0) / denominator, dzv = (z1 - z0) / denominator
-    return SIMD3(dyv.z - dzv.y, dzv.x - dxv.z, dxv.y - dyv.x)
+    let x = wpeNoiseGradient(p, salt: 0x243f6a88)
+    let y = wpeNoiseGradient(p + SIMD3<Float>(89.2, 33.1, 57.3), salt: 0x85a308d3)
+    let z = wpeNoiseGradient(p + SIMD3<Float>(100.3, 120.1, 142.2), salt: 0x452821e6)
+    return SIMD3(z.y - y.z, x.z - z.x, y.x - x.y)
 }
 
 @inline(__always)

@@ -217,6 +217,7 @@ final class SceneGPU {
         let vertex, fragment: any MTLFunction
         let reflection: ShaderReflection
         let textureDefaults: [Int: String]
+        let cacheKey: String
     }
     private struct TextureMeta {
         let combos: [Int: String]
@@ -237,7 +238,7 @@ final class SceneGPU {
     init(device: any MTLDevice, vfs: any VirtualFileSystem) throws {
         self.device = device
         self.vfs = vfs
-        compiler = ShaderCompiler(device: device, persistLibraries: false)
+        compiler = ShaderCompiler(device: device, persistLibraries: true)
         transpiler = ShaderTranspiler(vfs: vfs)
         preprocessor = ShaderPreprocessor(vfs: vfs)
         let s = MTLSamplerDescriptor()
@@ -250,6 +251,8 @@ final class SceneGPU {
         self.sampler = sampler; depthState = depth
         clip = try buffer(sceneQuad(), device)
     }
+
+    func textureDefaults(for shader: String) -> [Int: String] { textureMetadata(for: shader).defaults }
 
     private func textureMetadata(for shader: String) -> TextureMeta {
         if let cached = textureMetaCache[shader] { return cached }
@@ -336,7 +339,7 @@ final class SceneGPU {
         let transpiled = try await Self.transpileAsync(key, transpiler: transpiler, preprocessor: preprocessor)
         try Task.checkCancellation()
         let p = try await compiler.compile(transpiled)
-        functions[key] = Functions(vertex: p.vertexFunction, fragment: p.fragmentFunction, reflection: p.reflection, textureDefaults: meta.defaults)
+        functions[key] = Functions(vertex: p.vertexFunction, fragment: p.fragmentFunction, reflection: p.reflection, textureDefaults: meta.defaults, cacheKey: p.cacheKey)
         let id = Key(program: key, format: MTLPixelFormat.rgba16Float.rawValue, blend: .none, depth: false)
         pipelines[id] = try await Pipeline(
             state: compiler.makeRenderPipeline(for: p, colorPixelFormat: .rgba16Float),
@@ -362,7 +365,10 @@ final class SceneGPU {
             else {
                 throw KabeError.shaderCompilationFailed(pass.shader)
             }
-            functions[program] = Functions(vertex: v, fragment: f, reflection: s.reflection, textureDefaults: meta.defaults)
+            let vertexKey = ShaderCompiler.cacheHash([compiler.cacheIdentity, s.vertexMSL])
+            let fragmentKey = ShaderCompiler.cacheHash([compiler.cacheIdentity, s.fragmentMSL])
+            let programCacheKey = ShaderCompiler.cacheHash([vertexKey, fragmentKey, v.name, f.name])
+            functions[program] = Functions(vertex: v, fragment: f, reflection: s.reflection, textureDefaults: meta.defaults, cacheKey: programCacheKey)
         }
         let f = functions[program]!, d = MTLRenderPipelineDescriptor()
         d.vertexFunction = f.vertex; d.fragmentFunction = f.fragment
@@ -379,7 +385,12 @@ final class SceneGPU {
             c.isBlendingEnabled = true; c.sourceRGBBlendFactor = .sourceAlpha; c.sourceAlphaBlendFactor = .zero
             c.destinationRGBBlendFactor = .one; c.destinationAlphaBlendFactor = .one
         }
-        let pipeline = try Pipeline(state: device.makeRenderPipelineState(descriptor: d), reflection: f.reflection, textureDefaults: f.textureDefaults)
+        let pipelineCacheKey = ShaderCompiler.cacheHash([
+            f.cacheKey, "\(format.rawValue)", "\(blend.rawValue)", "\(depth)"
+        ])
+        let state = try ShaderCompiler.makeArchivedRenderPipeline(
+            device: device, descriptor: d, cacheKey: pipelineCacheKey, cacheDirectory: compiler.cacheDirectory)
+        let pipeline = Pipeline(state: state, reflection: f.reflection, textureDefaults: f.textureDefaults)
         pipelines[key] = pipeline
         return pipeline
     }

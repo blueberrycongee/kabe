@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 import KabeCore
 import Metal
@@ -73,9 +74,89 @@ public enum TexMetalUploader: Sendable {
         }
     }
 
-    public static func upload(_ file: TexFile, imageIndex: Int = 0, device: any MTLDevice) throws -> any MTLTexture {
+    private static func check(_ error: vImage_Error, _ name: String) throws {
+        guard error == kvImageNoError else { throw KabeError.ioError("\(name) failed with vImage error \(error)") }
+    }
+
+    private static func scalePlanar8(_ data: Data, width: Int, height: Int, toWidth dw: Int, toHeight dh: Int) throws -> Data {
+        guard width != dw || height != dh else { return data }
+        var out = Data(count: dw * dh)
+        let error = out.withUnsafeMutableBytes { dstBytes in
+            data.withUnsafeBytes { srcBytes in
+                var src = vImage_Buffer(
+                    data: UnsafeMutableRawPointer(mutating: srcBytes.baseAddress!), height: vImagePixelCount(height),
+                    width: vImagePixelCount(width), rowBytes: width)
+                var dst = vImage_Buffer(
+                    data: dstBytes.baseAddress!, height: vImagePixelCount(dh),
+                    width: vImagePixelCount(dw), rowBytes: dw)
+                return vImageScale_Planar8(&src, &dst, nil, vImage_Flags(kvImageHighQualityResampling))
+            }
+        }
+        try check(error, "Planar8 texture scale")
+        return out
+    }
+
+    private static func scaleRGBA8888(_ data: Data, width: Int, height: Int, toWidth dw: Int, toHeight dh: Int) throws -> Data {
+        guard width != dw || height != dh else { return data }
+        var out = Data(count: dw * dh * 4)
+        let error = out.withUnsafeMutableBytes { dstBytes in
+            data.withUnsafeBytes { srcBytes in
+                var src = vImage_Buffer(
+                    data: UnsafeMutableRawPointer(mutating: srcBytes.baseAddress!), height: vImagePixelCount(height),
+                    width: vImagePixelCount(width), rowBytes: width * 4)
+                var dst = vImage_Buffer(
+                    data: dstBytes.baseAddress!, height: vImagePixelCount(dh),
+                    width: vImagePixelCount(dw), rowBytes: dw * 4)
+                return vImageScale_ARGB8888(&src, &dst, nil, vImage_Flags(kvImageHighQualityResampling))
+            }
+        }
+        try check(error, "RGBA8888 texture scale")
+        return out
+    }
+
+    private static func scaleRG88(_ data: Data, width: Int, height: Int, toWidth dw: Int, toHeight dh: Int) throws -> Data {
+        guard width != dw || height != dh else { return data }
+        let count = width * height
+        var planes = [Data(count: count), Data(count: count)]
+        data.withUnsafeBytes { src in
+            for channel in 0..<2 {
+                planes[channel].withUnsafeMutableBytes { dst in
+                    guard let s = src.baseAddress, let d = dst.baseAddress else { return }
+                    for i in 0..<count { d.storeBytes(of: s.load(fromByteOffset: i * 2 + channel, as: UInt8.self), toByteOffset: i, as: UInt8.self) }
+                }
+            }
+        }
+        let scaled = try planes.map { try scalePlanar8($0, width: width, height: height, toWidth: dw, toHeight: dh) }
+        var out = Data(count: dw * dh * 2)
+        out.withUnsafeMutableBytes { dstBytes in
+            guard let dst = dstBytes.baseAddress else { return }
+            for channel in 0..<2 {
+                scaled[channel].withUnsafeBytes { srcBytes in
+                    guard let src = srcBytes.baseAddress else { return }
+                    for i in 0..<(dw * dh) {
+                        dst.storeBytes(of: src.load(fromByteOffset: i, as: UInt8.self), toByteOffset: i * 2 + channel, as: UInt8.self)
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    private static func scaledUploadData(_ data: Data, format: TexFormat, width: Int, height: Int, toWidth dw: Int, toHeight dh: Int) throws -> Data {
+        switch format {
+        case .rgba8888: return try scaleRGBA8888(data, width: width, height: height, toWidth: dw, toHeight: dh)
+        case .rg88: return try scaleRG88(data, width: width, height: height, toWidth: dw, toHeight: dh)
+        case .r8: return try scalePlanar8(data, width: width, height: height, toWidth: dw, toHeight: dh)
+        default: return uploadData(data, format: format)
+        }
+    }
+
+    public static func upload(
+        _ file: TexFile, imageIndex: Int = 0, device: any MTLDevice, maxDimension: Int? = nil
+    ) throws -> any MTLTexture {
         guard file.embeddedVideoData == nil, file.images.indices.contains(imageIndex),
               let first = file.images[imageIndex].first else { throw KabeError.invalidFormat("Not a texture image") }
+        if let maxDimension, maxDimension < 1 { throw KabeError.invalidFormat("Invalid texture maximum dimension") }
         let mips = file.images[imageIndex], format = file.format
         guard first.width <= 16384, first.height <= 16384,
               mips.count <= Int.bitWidth - max(first.width, first.height).leadingZeroBitCount else {
@@ -84,18 +165,44 @@ public enum TexMetalUploader: Sendable {
         if format.blockSize > 1 && !device.supportsBCTextureCompression {
             throw KabeError.unsupportedVersion("Device cannot sample BC textures")
         }
-        var uploadMips: [TexMipmap] = []
-        uploadMips.reserveCapacity(mips.count)
         for (i, mip) in mips.enumerated() {
             guard mip.width == max(1, first.width >> i), mip.height == max(1, first.height >> i),
                   mip.data.count == format.byteCount(mip.width, mip.height) else {
                 throw KabeError.corruptedData("Invalid mip \(i) for upload")
             }
-            uploadMips.append(TexMipmap(width: mip.width, height: mip.height, data: uploadData(mip.data, format: format)))
+        }
+
+        let cap = maxDimension ?? Int.max
+        let scalable = maxDimension != nil && [.rgba8888, .rg88, .r8].contains(format)
+        let longest = max(first.width, first.height)
+        let shouldScale = scalable && longest > cap
+        let baseWidth: Int, baseHeight: Int
+        if shouldScale {
+            let scale = Double(cap) / Double(longest)
+            baseWidth = max(1, min(cap, Int((Double(first.width) * scale).rounded())))
+            baseHeight = max(1, min(cap, Int((Double(first.height) * scale).rounded())))
+        } else {
+            baseWidth = first.width
+            baseHeight = first.height
+        }
+
+        var uploadMips: [TexMipmap] = []
+        uploadMips.reserveCapacity(mips.count)
+        for level in mips.indices {
+            let source = mips[level]
+            let width = max(1, baseWidth >> level), height = max(1, baseHeight >> level)
+            let data: Data
+            if shouldScale {
+                data = try scaledUploadData(
+                    mips[0].data, format: format, width: first.width, height: first.height, toWidth: width, toHeight: height)
+            } else {
+                data = uploadData(source.data, format: format)
+            }
+            uploadMips.append(TexMipmap(width: width, height: height, data: data))
         }
         let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format.metalPixelFormat,
-                                                         width: first.width, height: first.height, mipmapped: false)
-        d.mipmapLevelCount = mips.count
+                                                         width: baseWidth, height: baseHeight, mipmapped: false)
+        d.mipmapLevelCount = uploadMips.count
         d.storageMode = device.hasUnifiedMemory ? .shared : .managed
         d.usage = .shaderRead
         guard let texture = device.makeTexture(descriptor: d) else { throw KabeError.metalUnavailable }

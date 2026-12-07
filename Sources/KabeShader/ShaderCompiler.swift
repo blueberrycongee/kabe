@@ -20,10 +20,10 @@ public struct ShaderCacheStatistics: Sendable {
 
 public actor ShaderCompiler {
     public let device: any MTLDevice
-    public let cacheDirectory: URL?
+    public nonisolated let cacheDirectory: URL?
     public private(set) var statistics = ShaderCacheStatistics()
     private let persistLibraries: Bool
-    private let identity: String
+    public nonisolated let cacheIdentity: String
     private var libraries: [String: any MTLLibrary] = [:]
     private var insertionOrder: [String] = []
     private static let toolchain: [String]? = {
@@ -42,11 +42,11 @@ public actor ShaderCompiler {
                 cacheDirectory: URL? = URL.cachesDirectory.appendingPathComponent("Kabe/Shaders"),
                 persistLibraries: Bool = true) {
         self.device = device; self.cacheDirectory = cacheDirectory; self.persistLibraries = persistLibraries
-        identity = "kabe-msl2.4-v1:\(device.registryID):\(ProcessInfo.processInfo.operatingSystemVersionString)"
+        cacheIdentity = "kabe-msl2.4-v1:\(device.registryID):\(ProcessInfo.processInfo.operatingSystemVersionString)"
     }
 
     public func compile(_ program: TranspiledShaderProgram) throws -> CompiledShaderProgram {
-        let vk = hash([identity, program.vertexMSL]), fk = hash([identity, program.fragmentMSL])
+        let vk = hash([cacheIdentity, program.vertexMSL]), fk = hash([cacheIdentity, program.fragmentMSL])
         let vl = try library(program.vertexMSL, key: vk), fl = try library(program.fragmentMSL, key: fk)
         guard let v = vl.makeFunction(name: program.vertexFunctionName), let f = fl.makeFunction(name: program.fragmentFunctionName) else {
             throw shaderError("Metal entry point not found")
@@ -67,26 +67,12 @@ public actor ShaderCompiler {
             color.sourceRGBBlendFactor = .sourceAlpha; color.destinationRGBBlendFactor = .oneMinusSourceAlpha
             color.sourceAlphaBlendFactor = .one; color.destinationAlphaBlendFactor = .oneMinusSourceAlpha
         }
-        guard let dir = cacheDirectory else { return try device.makeRenderPipelineState(descriptor: desc) }
+        guard cacheDirectory != nil else { return try device.makeRenderPipelineState(descriptor: desc) }
         let key = hash([program.cacheKey, "\(colorPixelFormat.rawValue)", "\(sampleCount)", "\(alphaBlending)"])
-        let url = dir.appendingPathComponent("\(key).archive")
-        let existing = MTLBinaryArchiveDescriptor()
-        existing.url = url
-        if FileManager.default.fileExists(atPath: url.path), let archive = try? device.makeBinaryArchive(descriptor: existing) {
-            desc.binaryArchives = [archive]
-            if let state = try? device.makeRenderPipelineState(descriptor: desc, options: .failOnBinaryArchiveMiss, reflection: nil) {
-                statistics.archiveHits += 1
-                return state
-            }
-            desc.binaryArchives = []
-        }
-        // A full disk or an outdated driver archive is not a shader compilation failure.
-        if let archive = try? device.makeBinaryArchive(descriptor: MTLBinaryArchiveDescriptor()),
-           (try? archive.addRenderPipelineFunctions(descriptor: desc)) != nil {
-            desc.binaryArchives = [archive]
-            if (try? publish(url, write: { try archive.serialize(to: $0) })) != nil { statistics.archiveWrites += 1 }
-        }
-        return try device.makeRenderPipelineState(descriptor: desc)
+        let result = try Self.archivedPipeline(device: device, descriptor: desc, cacheKey: key, cacheDirectory: cacheDirectory)
+        if result.hit { statistics.archiveHits += 1 }
+        if result.wrote { statistics.archiveWrites += 1 }
+        return result.state
     }
 
     private func library(_ source: String, key: String) throws -> any MTLLibrary {
@@ -102,7 +88,7 @@ public actor ShaderCompiler {
             catch { throw shaderError(error.localizedDescription) }
             statistics.sourceCompilations += 1
             if persistLibraries, let url, let toolchain = Self.toolchain {
-                let saved: Void? = try? publish(url) { temporary in
+                let saved: Void? = try? Self.publish(url) { temporary in
                     let input = temporary.appendingPathExtension("metal")
                     try source.write(to: input, atomically: false, encoding: .utf8)
                     defer { try? FileManager.default.removeItem(at: input) }
@@ -119,7 +105,7 @@ public actor ShaderCompiler {
         return lib
     }
 
-    private func publish(_ url: URL, write: (URL) throws -> Void) throws {
+    private nonisolated static func publish(_ url: URL, write: (URL) throws -> Void) throws {
         let dir = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let tmp = dir.appendingPathComponent("\(UUID().uuidString).\(url.pathExtension)")
@@ -128,7 +114,9 @@ public actor ShaderCompiler {
         guard rename(tmp.path, url.path) == 0 else { throw POSIXError(.EIO) }
     }
 
-    private func hash(_ parts: [String]) -> String {
+    private func hash(_ parts: [String]) -> String { Self.cacheHash(parts) }
+
+    public nonisolated static func cacheHash(_ parts: [String]) -> String {
         var hash = SHA256()
         for piece in parts {
             let bytes = Data(piece.utf8)
@@ -136,5 +124,34 @@ public actor ShaderCompiler {
             hash.update(data: bytes)
         }
         return hash.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private nonisolated static func archivedPipeline(
+        device: any MTLDevice, descriptor: MTLRenderPipelineDescriptor, cacheKey: String, cacheDirectory: URL?
+    ) throws -> (state: any MTLRenderPipelineState, hit: Bool, wrote: Bool) {
+        guard let dir = cacheDirectory else { return (try device.makeRenderPipelineState(descriptor: descriptor), false, false) }
+        let url = dir.appendingPathComponent("\(cacheKey).archive")
+        let existing = MTLBinaryArchiveDescriptor()
+        existing.url = url
+        if FileManager.default.fileExists(atPath: url.path), let archive = try? device.makeBinaryArchive(descriptor: existing) {
+            descriptor.binaryArchives = [archive]
+            if let state = try? device.makeRenderPipelineState(descriptor: descriptor, options: .failOnBinaryArchiveMiss, reflection: nil) {
+                return (state, true, false)
+            }
+            descriptor.binaryArchives = []
+        }
+        var wrote = false
+        if let archive = try? device.makeBinaryArchive(descriptor: MTLBinaryArchiveDescriptor()),
+           (try? archive.addRenderPipelineFunctions(descriptor: descriptor)) != nil {
+            descriptor.binaryArchives = [archive]
+            if (try? publish(url, write: { try archive.serialize(to: $0) })) != nil { wrote = true }
+        }
+        return (try device.makeRenderPipelineState(descriptor: descriptor), false, wrote)
+    }
+
+    public nonisolated static func makeArchivedRenderPipeline(
+        device: any MTLDevice, descriptor: MTLRenderPipelineDescriptor, cacheKey: String, cacheDirectory: URL?
+    ) throws -> any MTLRenderPipelineState {
+        try archivedPipeline(device: device, descriptor: descriptor, cacheKey: cacheKey, cacheDirectory: cacheDirectory).state
     }
 }
