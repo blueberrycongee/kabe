@@ -33,6 +33,9 @@ import simd
     private var topologyRevision: UInt64 = 0
     private var leftDown = false
     private var pointerDirty = false
+    private var hoveredLayerID: Int?
+    private var pressedLayerID: Int?
+    var layerFallbackSizes: [Int: SIMD2<Float>] = [:]
 
     public init(
         vfs: any VirtualFileSystem, scenePath: String? = nil, device: any MTLDevice,
@@ -53,9 +56,12 @@ import simd
         }
         for layer in bridge.layers {
             var material = layer.bag["material"]?.text, fallback = "genericimage2", meshPasses: [ScenePass]? = nil
+            var imageDescriptor: SceneFields = [:], imageTexture: String?
             if [.image, .fullscreen, .model].contains(layer.kind) {
                 let image = try assets.imageSource(layer)
                 material = image.material
+                imageDescriptor = image.descriptor
+                imageTexture = image.texture
                 if let model = image.model {
                     layer.installTracks(
                         model.animations.enumerated().map { index, clip in
@@ -73,8 +79,22 @@ import simd
                     let definition = try assets.json(path, layer: layer)
                     material = material ?? definition["material"]?.text
                 }
+            } else if layer.kind == .text {
+                layerFallbackSizes[layer.id] = [512, 128]
             }
-            for pass in try meshPasses ?? assets.passes(material: material, defaultShader: fallback, layer: layer) {
+            let preparedPasses = try meshPasses ?? assets.passes(material: material, defaultShader: fallback, layer: layer)
+            if [.image, .fullscreen, .model].contains(layer.kind) {
+                if let w = imageDescriptor["width"].flatMap(Float.decodeSceneValue),
+                   let h = imageDescriptor["height"].flatMap(Float.decodeSceneValue) {
+                    layerFallbackSizes[layer.id] = [w, h]
+                } else if let texName = imageTexture ?? preparedPasses.first?.textures.first?.text,
+                          let tex = try? assets.texture(texName) {
+                    layerFallbackSizes[layer.id] = tex.logicalSize
+                } else if layer.kind == .image, let tex = try? assets.texture("util/white") {
+                    layerFallbackSizes[layer.id] = tex.logicalSize
+                }
+            }
+            for pass in preparedPasses {
                 try await gpu.prepare(pass)
             }
             for effect in layer.effects {
@@ -159,9 +179,34 @@ import simd
         bridge.engine?.setScreenResolution(SIMD2(viewport), canvasSize: SIMD2(camera.canvas))
         if pointerDirty {
             let event = ScriptCursorEvent(worldPosition: input.cursorWorldPosition, screenPosition: input.cursorScreenPosition)
+            let hitID = hitTestLayer(atNormalizedPointer: frame.pointer, interactiveOnly: true)?.id
+            if hitID != hoveredLayerID {
+                if let oldHover = hoveredLayerID {
+                    bridge.engine?.dispatchCursorLeave(event, layerID: oldHover)
+                }
+                if let newHover = hitID {
+                    bridge.engine?.dispatchCursorEnter(event, layerID: newHover)
+                }
+                hoveredLayerID = hitID
+            }
             bridge.engine?.dispatchCursorMove(event)
             if leftDown != wasDown {
-                if leftDown { bridge.engine?.dispatchCursorDown(event) } else { bridge.engine?.dispatchCursorUp(event) }
+                if leftDown {
+                    pressedLayerID = hitID
+                    if let hitID {
+                        bridge.engine?.dispatchCursorDown(event, layerID: hitID)
+                    }
+                    bridge.engine?.dispatchSceneCursorDown(event)
+                } else {
+                    if let pressedID = pressedLayerID {
+                        bridge.engine?.dispatchCursorUp(event, layerID: pressedID)
+                    }
+                    bridge.engine?.dispatchSceneCursorUp(event)
+                    if let pressedID = pressedLayerID, hitID == pressedID {
+                        bridge.engine?.dispatchCursorClick(event, layerID: pressedID)
+                    }
+                    pressedLayerID = nil
+                }
             }
             pointerDirty = false
         }
@@ -218,6 +263,110 @@ import simd
         }
         graph.give(dest); graph.finish()
         frame.last = frame.pointer
+    }
+
+    private func isLayerTreeVisible(_ l: SceneLayer) -> Bool {
+        guard l.visible else { return false }
+        var ancestor = l.parent.withLock { $0 }
+        while let p = ancestor, p.visible { ancestor = p.parent.withLock { $0 } }
+        return ancestor == nil
+    }
+
+    private func computeWorldTransforms() -> [Int: simd_float4x4] {
+        var transforms: [Int: simd_float4x4] = [:]
+        func world(_ l: SceneLayer) -> simd_float4x4 {
+            if let m = transforms[l.id] { return m }
+            let p = l.parent.withLock { $0 }, local = camera.localTransform(l)
+            let m = p.map { world($0) * local } ?? local
+            transforms[l.id] = m
+            return m
+        }
+        for l in bridge.layers { _ = world(l) }
+        return transforms
+    }
+
+    private func layerBounds(_ l: SceneLayer) -> (offset: SIMD2<Float>, halfSize: SIMD2<Float>)? {
+        let f = l.bag.fields
+        let fallback: SIMD2<Float>
+        if let cached = layerFallbackSizes[l.id] {
+            fallback = cached
+        } else {
+            switch l.kind {
+            case .text: fallback = [512, 128]
+            case .fullscreen: fallback = camera.canvas
+            default: fallback = .zero
+            }
+        }
+        let size = f.get("size", fallback)
+        let halfSize = abs(size) * 0.5
+        guard halfSize.x.isFinite, halfSize.y.isFinite, halfSize.x > 0, halfSize.y > 0 else { return nil }
+        var offset = SIMD2<Float>.zero
+        let align = f.get("alignment", "center").lowercased()
+        if align.contains("left") { offset.x = size.x / 2 }
+        if align.contains("right") { offset.x = -size.x / 2 }
+        if align.contains("top") { offset.y = -size.y / 2 }
+        if align.contains("bottom") { offset.y = size.y / 2 }
+        return (offset, halfSize)
+    }
+
+    /// Top-down hit-test over visible layers using inverse world transforms and layer local bounding boxes.
+    func hitTestLayer(atNormalizedPointer pointer: SIMD2<Float>, interactiveOnly: Bool = true) -> SceneLayer? {
+        let clamped = simd_clamp(pointer, .zero, .one)
+        let transforms = computeWorldTransforms()
+        let viewProjection = camera.projection * camera.view
+        guard abs(viewProjection.determinant) > 1e-8 else { return nil }
+        let viewProjectionInverse = viewProjection.inverse
+        let ndcXY = clamped * 2 - 1
+        let nearH = viewProjectionInverse * SIMD4(ndcXY.x, ndcXY.y, 0, 1)
+        let farH = viewProjectionInverse * SIMD4(ndcXY.x, ndcXY.y, 1, 1)
+        guard abs(nearH.w) > 1e-8, abs(farH.w) > 1e-8 else { return nil }
+        let rayStart = SIMD3(nearH.x, nearH.y, nearH.z) / nearH.w
+        let rayEnd = SIMD3(farH.x, farH.y, farH.z) / farH.w
+        let worldPoint = camera.worldPointer(clamped)
+
+        func containsPointer(_ l: SceneLayer) -> Bool {
+            guard let bounds = layerBounds(l), let worldMatrix = transforms[l.id],
+                  abs(worldMatrix.determinant) > 1e-8
+            else { return false }
+            let worldInv = worldMatrix.inverse
+            let localStart4 = worldInv * SIMD4(rayStart, 1)
+            let localEnd4 = worldInv * SIMD4(rayEnd, 1)
+            let localPoint: SIMD3<Float>
+            if abs(localStart4.w) > 1e-8, abs(localEnd4.w) > 1e-8 {
+                let lStart = SIMD3(localStart4.x, localStart4.y, localStart4.z) / localStart4.w
+                let lEnd = SIMD3(localEnd4.x, localEnd4.y, localEnd4.z) / localEnd4.w
+                let ld = lEnd - lStart
+                if abs(ld.z) >= 1e-8 {
+                    localPoint = lStart - ld * (lStart.z / ld.z)
+                } else {
+                    let wp = worldInv * SIMD4(worldPoint, 1)
+                    guard abs(wp.w) > 1e-8 else { return false }
+                    localPoint = SIMD3(wp.x, wp.y, wp.z) / wp.w
+                }
+            } else {
+                let wp = worldInv * SIMD4(worldPoint, 1)
+                guard abs(wp.w) > 1e-8 else { return false }
+                localPoint = SIMD3(wp.x, wp.y, wp.z) / wp.w
+            }
+            let rel = SIMD2(localPoint.x, localPoint.y) - bounds.offset
+            return abs(rel.x) <= bounds.halfSize.x && abs(rel.y) <= bounds.halfSize.y
+        }
+
+        func search(_ layers: [SceneLayer]) -> SceneLayer? {
+            for l in layers.reversed() {
+                guard isLayerTreeVisible(l) else { continue }
+                if l.kind == .sound || l.kind == .light || l.kind == .group { continue }
+                if l.kind == .composition {
+                    if let childHit = search(children[l.id] ?? []) { return childHit }
+                }
+                if interactiveOnly && bridge.engine?.hasCursorHandlers(forLayerID: l.id) != true {
+                    continue
+                }
+                if containsPointer(l) { return l }
+            }
+            return nil
+        }
+        return search(roots)
     }
 
     private func sound(_ layer: SceneLayer) throws {

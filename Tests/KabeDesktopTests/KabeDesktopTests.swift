@@ -88,6 +88,88 @@ final class GlobalInputTrackerTests: XCTestCase {
         tracker.processEvent(globalPoint: CGPoint(x: -50, y: 50), kind: .mouseMoved)
         XCTAssertEqual(events.count, 3, "points outside all displays must be ignored")
     }
+
+    func testClickThroughEmptyDesktopVsForegroundAppWindow() {
+        let display = TestFixtures.display(id: 1, x: 0, width: 200, height: 100)
+        let provider = MutableWindowSnapshotProvider()
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        provider.windows = [
+            // Non-.regular system window over empty desktop area must NOT block clicks.
+            TestFixtures.window(
+                owner: "ControlCenter",
+                bundleID: "com.apple.controlcenter",
+                bounds: CGRect(x: 0, y: 0, width: 100, height: 100),
+                isRegularApplication: false,
+                ownerPID: 101
+            ),
+            // Kabe's own window must NOT block clicks.
+            TestFixtures.window(
+                owner: "Kabe",
+                bundleID: "dev.blueberrycongee.kabe",
+                bounds: CGRect(x: 0, y: 0, width: 200, height: 100),
+                isRegularApplication: true,
+                ownerPID: selfPID
+            ),
+            // Foreground regular app (e.g. Safari) occupies right half x: [100, 200].
+            TestFixtures.window(
+                owner: "Safari",
+                bundleID: "com.apple.Safari",
+                bounds: CGRect(x: 100, y: 0, width: 100, height: 100),
+                isRegularApplication: true,
+                ownerPID: 4242
+            )
+        ]
+
+        let tracker = GlobalInputTracker(displays: [display], windowSnapshotProvider: provider)
+        var events: [NormalizedPointerEvent] = []
+        tracker.onPointerEvent = { events.append($0) }
+
+        // 1. Mouse move inside foreground app window STILL updates coordinates for parallax/particles.
+        tracker.processEvent(globalPoint: CGPoint(x: 150, y: 50), kind: .mouseMoved)
+        XCTAssertEqual(events.count, 1)
+        XCTAssertEqual(events.last?.kind, .mouseMoved)
+        XCTAssertEqual(events.last?.normalizedX ?? -1, 0.75, accuracy: 0.0001)
+        XCTAssertFalse(events.last?.leftDown ?? true)
+
+        // 2. Click / right-click / scroll inside foreground app window are downgraded (not misfired).
+        tracker.processEvent(globalPoint: CGPoint(x: 150, y: 50), kind: .leftMouseDown)
+        XCTAssertEqual(events.last?.kind, .mouseMoved)
+        XCTAssertFalse(events.last?.leftDown ?? true)
+
+        tracker.processEvent(globalPoint: CGPoint(x: 150, y: 50), kind: .rightMouseDown)
+        XCTAssertEqual(events.last?.kind, .mouseMoved)
+        XCTAssertFalse(events.last?.leftDown ?? true)
+
+        tracker.processEvent(globalPoint: CGPoint(x: 150, y: 50), kind: .scrollWheel, scrollDeltaX: 4, scrollDeltaY: -10)
+        XCTAssertEqual(events.last?.kind, .mouseMoved)
+        XCTAssertEqual(events.last?.scrollDeltaX, 0)
+        XCTAssertEqual(events.last?.scrollDeltaY, 0)
+
+        // 3. Click / scroll on empty desktop (left half x: 50) passes through despite system UI & Kabe overlap.
+        tracker.processEvent(globalPoint: CGPoint(x: 50, y: 50), kind: .leftMouseDown)
+        XCTAssertEqual(events.last?.kind, .leftMouseDown)
+        XCTAssertTrue(events.last?.leftDown ?? false)
+        XCTAssertEqual(events.last?.normalizedX ?? -1, 0.25, accuracy: 0.0001)
+
+        // 4. Drag into foreground window and release there MUST deliver leftMouseUp so button state never sticks.
+        tracker.processEvent(globalPoint: CGPoint(x: 140, y: 60), kind: .mouseDragged)
+        XCTAssertEqual(events.last?.kind, .mouseDragged)
+        XCTAssertTrue(events.last?.leftDown ?? false)
+
+        tracker.processEvent(globalPoint: CGPoint(x: 160, y: 70), kind: .leftMouseUp)
+        XCTAssertEqual(events.last?.kind, .leftMouseUp)
+        XCTAssertFalse(events.last?.leftDown ?? true)
+
+        // 5. After release, a new click inside Safari is blocked again, while scroll on desktop works.
+        tracker.processEvent(globalPoint: CGPoint(x: 160, y: 70), kind: .leftMouseDown)
+        XCTAssertEqual(events.last?.kind, .mouseMoved)
+        XCTAssertFalse(events.last?.leftDown ?? true)
+
+        tracker.processEvent(globalPoint: CGPoint(x: 40, y: 30), kind: .scrollWheel, scrollDeltaX: 2, scrollDeltaY: -6)
+        XCTAssertEqual(events.last?.kind, .scrollWheel)
+        XCTAssertEqual(events.last?.scrollDeltaX, 2)
+        XCTAssertEqual(events.last?.scrollDeltaY, -6)
+    }
 }
 
 
@@ -157,9 +239,19 @@ enum TestFixtures {
         bundleID: String? = nil,
         bounds: CGRect,
         layer: Int = 0,
-        alpha: Double = 1
+        alpha: Double = 1,
+        isRegularApplication: Bool = true,
+        ownerPID: pid_t = 999
     ) -> WindowSnapshot {
-        WindowSnapshot(ownerName: owner, bundleIdentifier: bundleID, bounds: bounds, layer: layer, alpha: alpha)
+        WindowSnapshot(
+            ownerName: owner,
+            bundleIdentifier: bundleID,
+            ownerPID: ownerPID,
+            bounds: bounds,
+            layer: layer,
+            alpha: alpha,
+            isRegularApplication: isRegularApplication
+        )
     }
 }
 

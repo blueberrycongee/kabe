@@ -165,6 +165,204 @@ final class SceneLayer: ScriptLayerProxy {
 /// Only the renderer owns the host/VM. All VM calls (including synchronous callbacks)
 /// run on its frame executor; no proxy or ScriptInstance escapes to an application.
 final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
+    private struct PropertyKeyframeAnimation {
+        enum PlaybackMode: String { case single, loop, mirror }
+        enum Tangent {
+            case vector(x: Double, y: Double)
+            case slope(Double)
+        }
+        struct Keyframe {
+            let frame: Double
+            let value: Double
+            let front: Tangent?
+            let back: Tangent?
+        }
+
+        let channels: [[Keyframe]]
+        let fps: Double
+        let length: Double
+        let mode: PlaybackMode
+        let isBool: Bool
+        var time: Double = 0
+        var baseNumbers: [Double]
+        weak var layer: SceneLayer?
+        let write: (ShaderValue) -> Void
+
+        static func parse(
+            envelope: SceneFields, baseValue: ShaderValue, layer: SceneLayer?,
+            write: @escaping (ShaderValue) -> Void
+        ) -> PropertyKeyframeAnimation? {
+            guard case .object(let animMap) = envelope["animation"] else { return nil }
+            let channelKeys = ["c0", "c1", "c2", "c3"]
+            var parsedChannels: [[Keyframe]] = []
+            parsedChannels.reserveCapacity(channelKeys.count)
+            for key in channelKeys {
+                let rawKeys = animMap[key]?.list ?? []
+                var keyframes: [Keyframe] = []
+                keyframes.reserveCapacity(rawKeys.count)
+                for entry in rawKeys {
+                    guard case .object(let fields) = entry,
+                          let frame = fields["frame"]?.numbers.first,
+                          let value = fields["value"]?.numbers.first
+                    else { continue }
+                    keyframes.append(
+                        Keyframe(
+                            frame: frame,
+                            value: value,
+                            front: parseTangent(fields["front"]),
+                            back: parseTangent(fields["back"])))
+                }
+                keyframes.sort { $0.frame < $1.frame }
+                parsedChannels.append(keyframes)
+            }
+            guard parsedChannels.contains(where: { !$0.isEmpty }) else { return nil }
+
+            let options = animMap["options"]?.fields ?? [:]
+            let rawFPS = options.get("fps", 60.0)
+            let fps = (rawFPS.isFinite && rawFPS > 0) ? rawFPS : 60.0
+            let maxFrame = parsedChannels.lazy.flatMap { $0 }.map(\.frame).max() ?? 0
+            let rawLength = options.get("length", maxFrame)
+            let length = (rawLength.isFinite && rawLength > 0) ? rawLength : max(0, maxFrame)
+            let mode = PlaybackMode(rawValue: options.get("mode", "loop").lowercased()) ?? .loop
+            let isBool: Bool
+            if let valueField = envelope["value"], case .bool = valueField {
+                isBool = true
+            } else {
+                isBool = false
+            }
+
+            return PropertyKeyframeAnimation(
+                channels: parsedChannels,
+                fps: fps,
+                length: length,
+                mode: mode,
+                isBool: isBool,
+                time: 0,
+                baseNumbers: baseValue.numbers,
+                layer: layer,
+                write: write)
+        }
+
+        private static func parseTangent(_ value: ShaderValue?) -> Tangent? {
+            guard let value else { return nil }
+            if case .object(let dict) = value {
+                let x = dict["x"]?.numbers.first ?? 0
+                let y = dict["y"]?.numbers.first ?? 0
+                return x.isFinite && y.isFinite ? .vector(x: x, y: y) : nil
+            }
+            let nums = value.numbers
+            if nums.count >= 2 { return .vector(x: nums[0], y: nums[1]) }
+            if nums.count == 1 { return .slope(nums[0]) }
+            return nil
+        }
+
+        func frame(at elapsed: Double) -> Double {
+            let rawFrame = max(0, elapsed) * fps
+            guard length > 0 else { return 0 }
+            switch mode {
+            case .single:
+                return min(length, rawFrame)
+            case .loop:
+                var phase = rawFrame.truncatingRemainder(dividingBy: length)
+                if phase < 0 { phase += length }
+                return phase
+            case .mirror:
+                let period = length * 2
+                var phase = rawFrame.truncatingRemainder(dividingBy: period)
+                if phase < 0 { phase += period }
+                return phase <= length ? phase : (period - phase)
+            }
+        }
+
+        private func evaluateChannel(_ keys: [Keyframe], at f: Double) -> Double? {
+            guard let first = keys.first else { return nil }
+            if keys.count == 1 || f <= first.frame { return first.value }
+            if let last = keys.last, f >= last.frame { return last.value }
+            for i in 0..<(keys.count - 1) {
+                let k0 = keys[i], k1 = keys[i + 1]
+                if f <= k1.frame {
+                    let df = k1.frame - k0.frame
+                    guard df > 1e-12 else { return k1.value }
+                    return interpolateSegment(k0: k0, k1: k1, df: df, at: f)
+                }
+            }
+            return keys.last?.value
+        }
+
+        private func interpolateSegment(k0: Keyframe, k1: Keyframe, df: Double, at f: Double) -> Double {
+            if k0.front == nil && k1.back == nil {
+                let t = (f - k0.frame) / df
+                return k0.value + (k1.value - k0.value) * t
+            }
+            let hasSlope: Bool
+            if case .slope = k0.front { hasSlope = true }
+            else if case .slope = k1.back { hasSlope = true }
+            else { hasSlope = false }
+
+            let p0 = (x: k0.frame, y: k0.value)
+            let p3 = (x: k1.frame, y: k1.value)
+            let p1: (x: Double, y: Double)
+            switch k0.front {
+            case .vector(let fx, let fy):
+                p1 = (k0.frame + min(df, max(0, fx)), k0.value + fy)
+            case .slope(let m):
+                p1 = (k0.frame + df / 3.0, k0.value + m * (df / 3.0))
+            case nil:
+                p1 = hasSlope ? (k0.frame + df / 3.0, k0.value) : p0
+            }
+            let p2: (x: Double, y: Double)
+            switch k1.back {
+            case .vector(let bx, let by):
+                p2 = (k1.frame + max(-df, min(0, bx)), k1.value + by)
+            case .slope(let m):
+                p2 = (k1.frame - df / 3.0, k1.value - m * (df / 3.0))
+            case nil:
+                p2 = hasSlope ? (k1.frame - df / 3.0, k1.value) : p3
+            }
+
+            @inline(__always)
+            func cubic(_ v0: Double, _ v1: Double, _ v2: Double, _ v3: Double, _ u: Double) -> Double {
+                let mu = 1 - u
+                let mu2 = mu * mu
+                let u2 = u * u
+                return mu2 * mu * v0 + 3 * mu2 * u * v1 + 3 * mu * u2 * v2 + u2 * u * v3
+            }
+
+            var lo = 0.0, hi = 1.0
+            for _ in 0..<32 {
+                let mid = (lo + hi) * 0.5
+                if cubic(p0.x, p1.x, p2.x, p3.x, mid) < f { lo = mid } else { hi = mid }
+            }
+            let u = (lo + hi) * 0.5
+            return cubic(p0.y, p1.y, p2.y, p3.y, u)
+        }
+
+        func evaluatedValue() -> ShaderValue {
+            let f = frame(at: time)
+            let highestAnimated = channels.lastIndex { !$0.isEmpty } ?? 0
+            let count = max(baseNumbers.count, highestAnimated + 1)
+            var components = (0..<count).map { idx in
+                idx < baseNumbers.count ? baseNumbers[idx] : 0.0
+            }
+            for (idx, keys) in channels.enumerated() where idx < count && !keys.isEmpty {
+                if let val = evaluateChannel(keys, at: f) {
+                    components[idx] = val
+                }
+            }
+            if count <= 1 {
+                let v = components.first ?? 0
+                return isBool ? .bool(v >= 0.5) : .number(v)
+            }
+            return .array(components.map(ShaderValue.number))
+        }
+
+        func apply() { write(evaluatedValue()) }
+        mutating func advanceAndApply(_ dt: Double) {
+            if dt.isFinite, dt > 0 { time += dt }
+            apply()
+        }
+    }
+
     let layers: [SceneLayer]
     let general: SceneBag
     let camera: SceneBag
@@ -172,6 +370,7 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
     var users: [String: UserPropertyValue]
     private(set) var engine: SceneScriptEngine?
     private var updates: [(ScriptInstance, () -> ScriptValue, (ScriptValue) -> Void)] = []
+    private var propertyAnimations: [PropertyKeyframeAnimation] = []
     private var setters: [String: [(ScriptValue) -> Void]] = [:]
 
     init(_ document: SceneDocument, users: [String: UserPropertyValue]) throws {
@@ -221,7 +420,22 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
                 let bound = try SceneBoundValue<ShaderValue>(raw: raw)
                 write(bound.value)
                 let set: (ScriptValue) -> Void = { if $0 != .null { write(ShaderValue($0)) } }
-                if let u = bound.user {
+                if let env = raw.envelope,
+                   let anim = PropertyKeyframeAnimation.parse(
+                       envelope: env, baseValue: bound.value, layer: layer, write: write) {
+                    let index = propertyAnimations.count
+                    propertyAnimations.append(anim)
+                    if let u = bound.user {
+                        let animSetter: (ScriptValue) -> Void = { [weak self] val in
+                            guard val != .null, let self, self.propertyAnimations.indices.contains(index) else { return }
+                            self.propertyAnimations[index].baseNumbers = ShaderValue(val).numbers
+                            self.propertyAnimations[index].apply()
+                        }
+                        setters[u, default: []].append(animSetter)
+                        if let initial = users[u] { animSetter(ScriptValue(initial)) }
+                    }
+                    propertyAnimations[index].apply()
+                } else if let u = bound.user {
                     setters[u, default: []].append(set)
                     if let initial = users[u] { set(ScriptValue(initial)) }
                 }
@@ -268,6 +482,10 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
         }
     }
     func tick(_ dt: Double) {
+        for i in propertyAnimations.indices {
+            guard propertyAnimations[i].layer?.isPlaying ?? true else { continue }
+            propertyAnimations[i].advanceAndApply(dt)
+        }
         engine?.tick(deltaTime: dt)
         for (instance, get, set) in updates { set(instance.evaluateUpdate(get())) }
     }

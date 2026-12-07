@@ -92,6 +92,15 @@ final class DesktopWallpaperCoordinatorTests: XCTestCase {
         tracker.processEvent(globalPoint: CGPoint(x: 50, y: 25), kind: .leftMouseDown)
         XCTAssertEqual(renderer.pointerEvents.last?.normalized, CGPoint(x: 0.5, y: 0.25))
         XCTAssertEqual(renderer.pointerEvents.last?.leftDown, true)
+        tracker.processEvent(globalPoint: CGPoint(x: 50, y: 25), kind: .leftMouseUp)
+        XCTAssertEqual(renderer.pointerEvents.last?.leftDown, false)
+
+        // When a regular app window covers part of the display, clicks inside it do not press the wallpaper,
+        // while coordinate movement is still forwarded.
+        windowsProvider.windows = [TestFixtures.window(owner: "Xcode", bounds: CGRect(x: 60, y: 0, width: 40, height: 100))]
+        tracker.processEvent(globalPoint: CGPoint(x: 80, y: 50), kind: .leftMouseDown)
+        XCTAssertEqual(renderer.pointerEvents.last?.normalized, CGPoint(x: 0.8, y: 0.5))
+        XCTAssertEqual(renderer.pointerEvents.last?.leftDown, false)
 
         coordinator.updateUserProperties(["speed": .number(2)], for: display.id)
         XCTAssertEqual(renderer.propertyUpdates.last?["speed"], .number(2))

@@ -27,6 +27,7 @@ internal enum SceneScriptPreprocessor {
         "cursorMove",
         "cursorDown",
         "cursorUp",
+        "cursorClick",
         "cursorEnter",
         "cursorLeave",
         "mediaStatusChanged",
@@ -371,14 +372,30 @@ internal enum SceneScriptPreprocessor {
 /// An isolated SceneScript instance bound to a property, layer, effect, or scene.
 public final class ScriptInstance: @unchecked Sendable {
     public let id: String
+    public let layerID: Int?
 
     private weak var engine: SceneScriptEngine?
+    private weak var boundLayer: (any ScriptLayerProxy)?
+    private let fallbackLayerName: String?
     private let exportsValue: JSValue?
     private var lastCapturedError: String?
 
-    internal init(id: String, engine: SceneScriptEngine, exportsValue: JSValue?, initialError: String?) {
+    public var layerName: String? {
+        boundLayer?.name ?? fallbackLayerName
+    }
+
+    internal init(
+        id: String,
+        engine: SceneScriptEngine,
+        exportsValue: JSValue?,
+        initialError: String?,
+        layer: (any ScriptLayerProxy)? = nil
+    ) {
         self.id = id
         self.engine = engine
+        self.boundLayer = layer
+        self.layerID = layer?.id
+        self.fallbackLayerName = layer?.name
         self.exportsValue = exportsValue
         self.lastCapturedError = initialError
     }
@@ -401,6 +418,14 @@ public final class ScriptInstance: @unchecked Sendable {
 
     public var hasUpdate: Bool {
         hasExportedFunction("update")
+    }
+
+    public var hasCursorEventHandlers: Bool {
+        hasExportedFunction("cursorEnter")
+            || hasExportedFunction("cursorLeave")
+            || hasExportedFunction("cursorDown")
+            || hasExportedFunction("cursorUp")
+            || hasExportedFunction("cursorClick")
     }
 
     public var scriptProperties: [String: ScriptValue] {
@@ -461,6 +486,10 @@ public final class ScriptInstance: @unchecked Sendable {
 
     public func cursorUp(_ event: ScriptCursorEvent) {
         dispatchCursorEvent(functionName: "cursorUp", event: event)
+    }
+
+    public func cursorClick(_ event: ScriptCursorEvent) {
+        dispatchCursorEvent(functionName: "cursorClick", event: event)
     }
 
     public func cursorEnter(_ event: ScriptCursorEvent) {
