@@ -112,7 +112,14 @@ final class SceneResources {
     private struct PassCacheEntry { let revision: UInt64; let passes: [ScenePass] }
     private var passCache: [PassCacheKey: PassCacheEntry] = [:]
     private struct LayerPassCacheKey: Hashable { let material: String; let defaultShader: String; let layer: Int }
-    private struct LayerPassCacheEntry { let input: SceneFields; let base: [ScenePass]; let result: [ScenePass] }
+    private struct LayerPassCacheEntry {
+        let input: SceneFields
+        let base: [ScenePass]
+        let result: [ScenePass]
+        let layerRevision: UInt64
+        let materialBag: SceneBag?
+        let materialRevision: UInt64
+    }
     private var layerPassCache: [LayerPassCacheKey: LayerPassCacheEntry] = [:]
     private struct ImageSourceCacheEntry {
         let layerRevision: UInt64
@@ -437,18 +444,35 @@ extension SceneResources {
         return (bag, result)
     }
     func layerPasses(material: String?, defaultShader: String, layer: SceneLayer) throws -> [ScenePass] {
-        let base = try passes(material: material, defaultShader: defaultShader, layer: layer)
+        let resolved = try passesWithMaterial(material: material, defaultShader: defaultShader, layer: layer)
+        let base = resolved.passes
+        let key = LayerPassCacheKey(material: material ?? "", defaultShader: defaultShader, layer: layer.id)
+        if let cached = layerPassCache[key],
+           cached.layerRevision == layer.bag.revision,
+           cached.materialRevision == (cached.materialBag?.revision ?? 0) {
+            return cached.result
+        }
         let f = layer.bag.fields
         var input: SceneFields = [:]
         for key in ["shader", "blending", "target", "bind", "combos", "constantshadervalues", "textures", "passes"] {
             input[key] = f[key]
         }
-        let key = LayerPassCacheKey(material: material ?? "", defaultShader: defaultShader, layer: layer.id)
-        if let cached = layerPassCache[key], cached.input == input, cached.base == base { return cached.result }
+        if let cached = layerPassCache[key], cached.input == input, cached.base == base {
+            layerPassCache[key] = LayerPassCacheEntry(
+                input: input, base: base, result: cached.result,
+                layerRevision: layer.bag.revision,
+                materialBag: resolved.materialBag,
+                materialRevision: resolved.materialBag?.revision ?? 0)
+            return cached.result
+        }
         var result = base
         for (i, override) in f.entries("passes").enumerated() where result.indices.contains(i) { result[i].override(override) }
         if !result.isEmpty { result[0].override(f) }
-        layerPassCache[key] = LayerPassCacheEntry(input: input, base: base, result: result)
+        layerPassCache[key] = LayerPassCacheEntry(
+            input: input, base: base, result: result,
+            layerRevision: layer.bag.revision,
+            materialBag: resolved.materialBag,
+            materialRevision: resolved.materialBag?.revision ?? 0)
         return result
     }
     func effects(_ effect: SceneEffect, layer: SceneLayer) throws -> [ScenePass] {

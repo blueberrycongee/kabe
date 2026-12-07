@@ -1,5 +1,6 @@
 import Foundation
 import KabeAssets
+import KabeCore
 import KabeShader
 import Metal
 import simd
@@ -146,4 +147,205 @@ import Testing
         #expect(older.count == 1 && ObjectIdentifier(older[0]) == ObjectIdentifier(second))
         #expect(evictionPool.acquire(width: 16, height: 16).isEmpty)
     }
+
+    @Test func resourceCachesAvoidRepeatedVFSExistsQueries() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let fixture = try makeSceneResourceFixture(device: device)
+        for _ in 0..<4 {
+            let image = try fixture.resources.imageSource(fixture.layer)
+            let model = try #require(image.model)
+            let directModel = try fixture.resources.model("models/puppet.mdl", skeleton: nil, tracks: [])
+            #expect(directModel.meshes.count == 1)
+            for mesh in model.meshes {
+                let passes = try fixture.resources.meshPasses(mesh, material: image.material, layer: fixture.layer)
+                #expect(!passes.isEmpty)
+            }
+            let layerPasses = try fixture.resources.layerPasses(material: image.material, defaultShader: "genericimage2", layer: fixture.layer)
+            #expect(!layerPasses.isEmpty)
+            let effectPasses = try fixture.resources.effects(fixture.effect, layer: fixture.layer)
+            #expect(!effectPasses.isEmpty)
+        }
+        #expect(fixture.vfs.existsCount == 0)
+    }
+
+    @Test func resourceCachesInvalidateWhenLayerDescriptorEffectDefinitionOrMaterialRevisionsChange() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let fixture = try makeSceneResourceFixture(device: device)
+        let resources = fixture.resources, layer = fixture.layer, effect = fixture.effect
+
+        let initial = try resources.imageSource(layer)
+        #expect(initial.model != nil)
+        layer.bag["image"] = .string("models/plain.json")
+        let plain = try resources.imageSource(layer)
+        #expect(plain.model == nil)
+        #expect(plain.texture == "util/white")
+
+        layer.bag["image"] = .string("models/puppet.json")
+        let restored = try resources.imageSource(layer)
+        #expect(restored.model != nil)
+        let descriptorBag = try resources.json("models/puppet.json", layer: layer)
+        descriptorBag["width"] = .number(123)
+        let descriptorUpdated = try resources.imageSource(layer)
+        #expect(descriptorUpdated.descriptor["width"] == .number(123))
+
+        let model = try #require(descriptorUpdated.model)
+        let mesh = try #require(model.meshes.first)
+        layer.bag["constantshadervalues"] = .object(["cacheprobe": .number(0.25)])
+        let meshPasses = try resources.meshPasses(mesh, material: descriptorUpdated.material, layer: layer)
+        #expect(meshPasses.contains { $0.constants["cacheprobe"] == .number(0.25) })
+        let layerPasses = try resources.layerPasses(material: descriptorUpdated.material, defaultShader: "genericimage2", layer: layer)
+        #expect(layerPasses.contains { $0.constants["cacheprobe"] == .number(0.25) })
+        let puppetMaterialBag = try resources.json("materials/puppet.json", layer: layer)
+        puppetMaterialBag["passes"] = .array([
+            .object([
+                "shader": .string("genericimage2"),
+                "constantshadervalues": .object(["layerprobe": .number(0.5)])
+            ])
+        ])
+        let materialInvalidatedLayerPasses = try resources.layerPasses(material: descriptorUpdated.material, defaultShader: "genericimage2", layer: layer)
+        #expect(materialInvalidatedLayerPasses.contains { $0.constants["layerprobe"] == .number(0.5) })
+
+        effect.bag["effectprobe"] = .number(0.5)
+        let effectUpdated = try resources.effects(effect, layer: layer)
+        #expect(effectUpdated.contains { $0.constants["effectprobe"] == .number(0.5) })
+
+        let definitionBag = try resources.json("effects/test/effect.json", layer: layer, effect: effect)
+        definitionBag["passes"] = .array([
+            .object([
+                "material": .string("materials/effect.json"),
+                "constantshadervalues": .object(["definitionprobe": .number(0.125)])
+            ])
+        ])
+        let definitionUpdated = try resources.effects(effect, layer: layer)
+        #expect(definitionUpdated.contains { $0.constants["definitionprobe"] == .number(0.125) })
+
+        let materialBag = try resources.json("materials/effect.json", layer: layer, effect: effect)
+        materialBag["passes"] = .array([
+            .object([
+                "shader": .string("passthrough"),
+                "constantshadervalues": .object(["materialprobe": .number(0.75)])
+            ])
+        ])
+        let materialUpdated = try resources.effects(effect, layer: layer)
+        #expect(materialUpdated.contains { $0.constants["materialprobe"] == .number(0.75) })
+    }
+
+    @Test func numericStringConstantsUseCacheAndPreserveDynamicValues() {
+        let token = UUID().uuidString
+        let probe = "\(token) 1 0.5, -0.25\t2"
+        let expected = ShaderValue.string(probe).numbers
+        let first = ShaderValue.string(probe).cachedSceneNumbers
+        let countAfterFirst = SceneNumericStringCache.shared.count
+        let second = ShaderValue.string(probe).cachedSceneNumbers
+        #expect(first == expected)
+        #expect(second == expected)
+        #expect(SceneNumericStringCache.shared.count == countAfterFirst)
+
+        let updatedProbe = probe + " 3"
+        #expect(ShaderValue.string(updatedProbe).cachedSceneNumbers == expected + [3])
+        let enveloped = ShaderValue.object(["value": .string(probe)])
+        #expect(enveloped.cachedSceneNumbers == expected)
+    }
+}
+
+private final class CountingVFS: VirtualFileSystem, @unchecked Sendable {
+    private let base: CompositeVFS
+    private let lock = NSLock()
+    private var existsCallCount = 0
+
+    init(files: [String: Data]) {
+        base = CompositeVFS(mounts: [MemoryVFSMount(files: files)])
+    }
+
+    var existsCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return existsCallCount
+    }
+
+    func resetExistsCount() {
+        lock.lock()
+        existsCallCount = 0
+        lock.unlock()
+    }
+
+    func exists(_ path: String) -> Bool {
+        lock.lock()
+        existsCallCount += 1
+        lock.unlock()
+        return base.exists(path)
+    }
+
+    func readData(_ path: String) throws -> Data { try base.readData(path) }
+    func readString(_ path: String) throws -> String { try base.readString(path) }
+    func listFiles(prefix: String) -> [String] { base.listFiles(prefix: prefix) }
+}
+
+private struct SceneResourceFixture {
+    let resources: SceneResources
+    let layer: SceneLayer
+    let effect: SceneEffect
+    let vfs: CountingVFS
+}
+
+private func jsonData(_ object: [String: Any]) throws -> Data {
+    try JSONSerialization.data(withJSONObject: object)
+}
+
+private func makeSceneResourceFixture(device: any MTLDevice) throws -> SceneResourceFixture {
+    let vertices = [
+        MdlVertex(position: [0, 0, 0], boneWeights: [1, 0, 0, 0]),
+        MdlVertex(position: [1, 0, 0], boneWeights: [1, 0, 0, 0]),
+        MdlVertex(position: [0, 1, 0], boneWeights: [1, 0, 0, 0])
+    ]
+    let mesh = MdlMesh(
+        materialPaths: ["materials/puppet.json"], vertexFormat: 0x180000B,
+        vertices: vertices, indices: [0, 1, 2])
+    let skeleton = try MdlSkeleton(bones: [.init(name: "root")])
+    let clip = try MdlAnimation(
+        id: 1, name: "idle", mode: .loop, fps: 1, frameCount: 1, tracks: [[.init()]])
+    let files: [String: Data] = try [
+        "models/puppet.mdl": MdlWriter.write(.init(meshes: [mesh])),
+        "models/puppet.mdls": MdlWriter.writeSkeleton(skeleton),
+        "models/puppet.mdla": MdlWriter.writeAnimations([clip]),
+        "models/puppet.json": jsonData([
+            "material": "materials/puppet.json", "model": "models/puppet.mdl", "width": 16, "height": 16
+        ]),
+        "models/plain.json": jsonData(["texture": "util/white", "width": 8, "height": 8]),
+        "materials/puppet.json": jsonData([
+            "passes": [["shader": "genericimage2", "textures": ["util/white"]]]
+        ]),
+        "materials/effect.json": jsonData([
+            "passes": [["shader": "passthrough"]]
+        ]),
+        "effects/test/effect.json": jsonData([
+            "passes": [["material": "materials/effect.json"]]
+        ]),
+        "scene.json": jsonData([
+            "general": [:],
+            "camera": [:],
+            "objects": [[
+                "id": 1,
+                "image": "models/puppet.json",
+                "origin": "0 0 0",
+                "effects": [["file": "effects/test/effect.json"]]
+            ]]
+        ])
+    ]
+    let vfs = CountingVFS(files: files)
+    let document = try SceneDocument(vfs: vfs)
+    let bridge = try SceneScriptBridge(document, users: [:])
+    let resources = SceneResources(device: device, vfs: vfs, bridge: bridge)
+    guard let layer = bridge.layers.first, let effect = layer.effects.first else {
+        throw KabeError.invalidFormat("Incomplete SceneResources cache fixture")
+    }
+    let image = try resources.imageSource(layer)
+    if let model = image.model {
+        for mesh in model.meshes {
+            _ = try resources.meshPasses(mesh, material: image.material, layer: layer)
+        }
+    }
+    _ = try resources.effects(effect, layer: layer)
+    vfs.resetExistsCount()
+    return SceneResourceFixture(resources: resources, layer: layer, effect: effect, vfs: vfs)
 }

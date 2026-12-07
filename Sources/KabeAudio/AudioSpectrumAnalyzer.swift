@@ -388,8 +388,6 @@ public final class AudioSpectrumAnalyzer: @unchecked Sendable {
         output: inout [Float]
     ) {
         let halfCount = fftSize / 2
-        vDSP_vclr(real, 1, vDSP_Length(halfCount))
-        vDSP_vclr(imaginary, 1, vDSP_Length(halfCount))
         input.withUnsafeMutableBufferPointer { inputBuffer in
             guard let inputBase = inputBuffer.baseAddress else { return }
             inputBase.withMemoryRebound(to: DSPComplex.self, capacity: halfCount) { complexInput in

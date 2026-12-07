@@ -137,6 +137,22 @@ final class AudioSpectrumAnalyzerTests: XCTestCase {
         XCTAssertEqual(snapshot.peak, 0)
     }
 
+    func testRingBufferWrapPreservesSpectralOrderingAcrossLongStreams() {
+        let analyzer = makeImmediateAnalyzer()
+        let sampleCount = fftSize * 2 + 517
+        let left = sineWave(frequency: 440, count: sampleCount)
+        let right = sineWave(frequency: 2_000, count: sampleCount)
+        let chunkSize = 517
+        for start in stride(from: 0, to: sampleCount, by: chunkSize) {
+            let end = min(start + chunkSize, sampleCount)
+            _ = analyzer.processStereoPCM(left: Array(left[start..<end]), right: Array(right[start..<end]))
+        }
+
+        let snapshot = analyzer.snapshot()
+        assertPeak(snapshot.left64, isNear: expectedLogarithmicBin(frequency: 440, outputCount: 64), tolerance: 1)
+        assertPeak(snapshot.right64, isNear: expectedLogarithmicBin(frequency: 2_000, outputCount: 64), tolerance: 1)
+    }
+
     func testSnapshotAccessIsThreadSafe() {
         let analyzer = makeImmediateAnalyzer()
         let samples = sineWave(frequency: 440, count: 512)
@@ -217,6 +233,37 @@ final class AudioMonitoringServiceTests: XCTestCase {
         policy.muteWhenOtherAudioPlays = false
         XCTAssertFalse(service.shouldMuteWallpaperAudio(policy: policy))
         XCTAssertEqual(service.captureState, .inactive)
+    }
+}
+
+final class SystemAudioCaptureTests: XCTestCase {
+    func testPeakMagnitudeUsesMaximumAbsoluteSample() {
+        XCTAssertEqual(SystemAudioCapture.peakMagnitude([0.1, -0.25, 0.125]), 0.25)
+        XCTAssertEqual(SystemAudioCapture.peakMagnitude([]), 0)
+    }
+
+    func testSilenceGateDeliversGracePeriodThenSkipsSilenceUntilAudioReturns() {
+        let capture = SystemAudioCapture()
+        let recorder = PCMRecorder()
+        capture.setPCMHandler { audio in recorder.append(audio) }
+
+        let start = CACurrentMediaTime()
+        let loud = CapturedStereoAudio(left: [0.25], right: [0], sampleRate: 48_000, timestamp: start)
+        let silent = CapturedStereoAudio(left: [0], right: [0], sampleRate: 48_000, timestamp: start)
+
+        XCTAssertTrue(capture.processDecodedStereoAudio(loud, mediaTime: start))
+        XCTAssertTrue(capture.processDecodedStereoAudio(silent, mediaTime: start + 0.2))
+        XCTAssertTrue(capture.processDecodedStereoAudio(silent, mediaTime: start + 0.59))
+        XCTAssertFalse(capture.processDecodedStereoAudio(silent, mediaTime: start + 0.61))
+        XCTAssertFalse(capture.processDecodedStereoAudio(silent, mediaTime: start + 1.0))
+        XCTAssertEqual(recorder.count, 3)
+        XCTAssertEqual(capture.consecutiveSilentFrameCount, 4)
+
+        XCTAssertTrue(capture.processDecodedStereoAudio(loud, mediaTime: start + 1.1))
+        XCTAssertEqual(recorder.count, 4)
+        XCTAssertEqual(capture.consecutiveSilentFrameCount, 0)
+        XCTAssertTrue(capture.processDecodedStereoAudio(silent, mediaTime: start + 1.2))
+        XCTAssertEqual(recorder.count, 5)
     }
 }
 
@@ -323,6 +370,23 @@ final class SceneSoundEngineTests: XCTestCase {
             data.appendLittleEndian(sample)
         }
         return data
+    }
+}
+
+private final class PCMRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var eventCount = 0
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return eventCount
+    }
+
+    func append(_ audio: CapturedStereoAudio) {
+        lock.lock()
+        eventCount += 1
+        lock.unlock()
     }
 }
 
