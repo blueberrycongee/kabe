@@ -46,10 +46,9 @@ extension SceneRenderer {
             return false
         default: break
         }
-        var passes = try assets.passes(
+        let passes = try assets.layerPasses(
             material: material, defaultShader: l.kind == .fullscreen ? "passthrough" : "genericimage2", layer: l)
-        for (i, override) in f.entries("passes").enumerated() where passes.indices.contains(i) { passes[i].override(override) }
-        var pass = passes.removeFirst(); pass.override(f)
+        var pass = passes[0]
         if image == nil, let tex = pass.textures.first?.text { image = try sample(tex, layer: l) }
         if image == nil { image = try l.kind == .fullscreen ? SceneTexture(background) : assets.texture("util/white") }
         guard let image else { throw KabeError.invalidFormat("Missing layer texture") }
@@ -70,7 +69,7 @@ extension SceneRenderer {
         let bakeUV =
             image.uv != matrix_identity_float3x3
             && projectedUV.isDisjoint(with: ["g_Texture0Rotation", "g_Texture0Translation"])
-        let uvBuffer = bakeUV ? try buffer(sceneQuad(uv: image.uv), device) : nil
+        let uvVertices = bakeUV ? sceneQuad(uv: image.uv) : nil
         // Image effects address layer UVs, not the viewport. Moving the camera must
         // not move a mask or change the wavelength of an authored effect.
         let local = l.kind != .fullscreen && (!passes.isEmpty || l.effects.contains { $0.visible })
@@ -87,9 +86,9 @@ extension SceneRenderer {
             surface = try graph.take(width: max(1, Int(ceil(dim.x))), height: max(1, Int(ceil(dim.y))))
         }
         try graph.draw(
-            pass, to: surface, inputs: [0: image], vertices: uvBuffer, transform: local || l.kind == .fullscreen ? nil : m)
+            pass, to: surface, inputs: [0: image], vertexValues: uvVertices, transform: local || l.kind == .fullscreen ? nil : m)
         blend = pass.blend
-        for p in passes {
+        for p in passes.dropFirst() {
             let next = try graph.take(width: surface.width, height: surface.height)
             try graph.draw(p, to: next, inputs: [0: SceneTexture(surface)])
             graph.give(surface); surface = next
@@ -132,10 +131,9 @@ extension SceneRenderer {
         } else if l.kind == .text {
             image = try SceneTexture(texts[l.id, default: SceneTextRenderer()].texture(for: l, device: device, vfs: assets.vfs))
         }
-        var passes = try assets.passes(material: material, defaultShader: "genericimage2", layer: l)
+        let passes = try assets.layerPasses(material: material, defaultShader: "genericimage2", layer: l)
         guard passes.count == 1 else { return false }
-        for (i, override) in f.entries("passes").enumerated() where passes.indices.contains(i) { passes[i].override(override) }
-        var pass = passes.removeFirst(); pass.override(f)
+        var pass = passes[0]
         let effectiveBlend = explicitBlend.isEmpty ? pass.blend.lowercased() : explicitBlend
         let blendPreset: SceneGPU.BlendPreset
         switch effectiveBlend {
@@ -162,9 +160,9 @@ extension SceneRenderer {
         let bakeUV =
             image.uv != matrix_identity_float3x3
             && projectedUV.isDisjoint(with: ["g_Texture0Rotation", "g_Texture0Translation"])
-        let uvBuffer = bakeUV ? try buffer(sceneQuad(uv: image.uv), device) : nil
+        let uvVertices = bakeUV ? sceneQuad(uv: image.uv) : nil
         try graph.draw(
-            pass, to: dest, inputs: [0: image], vertices: uvBuffer, transform: m,
+            pass, to: dest, inputs: [0: image], vertexValues: uvVertices, transform: m,
             load: true, blendPreset: blendPreset)
         return true
     }
@@ -211,7 +209,7 @@ extension SceneRenderer {
         for batch in batches {
             let image = sequence.sprite == nil ? sequence.sample(elapsed) : sequence.images[batch.image]
             try graph.draw(
-                pass, to: dest, inputs: [0: image], vertices: buffer(batch.vertices, device), count: batch.vertices.count,
+                pass, to: dest, inputs: [0: image], vertexValues: batch.vertices, count: batch.vertices.count,
                 transform: world, load: true, blendPreset: blendPreset)
         }
         // Render any child sub-particle systems (e.g. emberglow.json on ember.json).
@@ -306,7 +304,7 @@ extension SceneRenderer {
                 for batch in childBatches {
                     let image = childSeq.sprite == nil ? childSeq.sample(elapsed) : childSeq.images[batch.image]
                     try graph.draw(
-                        childPass, to: target, inputs: [0: image], vertices: buffer(batch.vertices, device), count: batch.vertices.count,
+                        childPass, to: target, inputs: [0: image], vertexValues: batch.vertices, count: batch.vertices.count,
                         transform: childWorld, load: hasDrawn, alpha: !direct, blendPreset: direct ? childBlend : nil)
                     hasDrawn = true
                 }
@@ -351,7 +349,7 @@ extension SceneRenderer {
             for (i, batch) in batches.enumerated() {
                 let image = sequence.sprite == nil ? sequence.sample(elapsed) : sequence.images[batch.image]
                 try graph.draw(
-                    pass, to: source, inputs: [0: image], vertices: buffer(batch.vertices, device), count: batch.vertices.count,
+                    pass, to: source, inputs: [0: image], vertexValues: batch.vertices, count: batch.vertices.count,
                     transform: world, load: i != 0, alpha: true)
             }
         }

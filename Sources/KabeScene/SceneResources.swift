@@ -20,13 +20,17 @@ struct SceneTexture {
     var sampler: (any MTLSamplerState)?
     var videoFrame: VideoFrame?
     var logicalSize: SIMD2<Float>
+    var resolutionLogicalSize: SIMD2<Float>?
     var uv = matrix_identity_float3x3
     var spriteUV = matrix_identity_float3x3
     init(_ texture: any MTLTexture) {
         self.texture = texture
         logicalSize = [Float(texture.width), Float(texture.height)]
     }
-    var resolution: SIMD4<Float> { [Float(texture.width), Float(texture.height), logicalSize.x, logicalSize.y] }
+    var resolution: SIMD4<Float> {
+        let logical = resolutionLogicalSize ?? logicalSize
+        return [Float(texture.width), Float(texture.height), logical.x, logical.y]
+    }
 }
 
 struct AnimatedTexture {
@@ -102,6 +106,12 @@ final class SceneResources {
     private var textures: [String: AnimatedTexture] = [:], models: [MeshKey: SceneModel] = [:]
     private struct JSONKey: Hashable { let layer: Int; let effect: ObjectIdentifier?; let path: String }
     private var documents: [JSONKey: SceneBag] = [:]
+    private struct PassCacheKey: Hashable { let material: String; let defaultShader: String; let layer: Int; let effect: ObjectIdentifier? }
+    private struct PassCacheEntry { let revision: UInt64; let passes: [ScenePass] }
+    private var passCache: [PassCacheKey: PassCacheEntry] = [:]
+    private struct LayerPassCacheKey: Hashable { let material: String; let defaultShader: String; let layer: Int }
+    private struct LayerPassCacheEntry { let input: SceneFields; let base: [ScenePass]; let result: [ScenePass] }
+    private var layerPassCache: [LayerPassCacheKey: LayerPassCacheEntry] = [:]
     private var vfsExistsCache: [String: Bool] = [:]
     private var resolvedPathCache: [String: String] = [:]
 
@@ -199,13 +209,25 @@ final class SceneResources {
                 result = try AnimatedTexture(images: [texture("util/black")], sprite: nil, video: player)
             } else {
                 let sampler = device.makeSamplerState(descriptor: TexMetalUploader.samplerDescriptor(for: tex.flags))
+                let lowerPath = path.lowercased()
+                let uploadCap: Int? =
+                    tex.animation == nil && [.rgba8888, .rg88, .r8].contains(tex.format)
+                    ? (lowerPath.contains("masks/") ? 1024 : 2048) : nil
                 let images = try tex.images.indices.map { i -> SceneTexture in
-                    var image = try SceneTexture(TexMetalUploader.upload(tex, imageIndex: i, device: device))
+                    var image = try SceneTexture(TexMetalUploader.upload(tex, imageIndex: i, device: device, maxDimension: uploadCap))
                     image.logicalSize = [Float(tex.imageWidth), Float(tex.imageHeight)]
+                    let sourceWidth = Float(max(1, tex.images[i].first?.width ?? image.texture.width))
+                    let sourceHeight = Float(max(1, tex.images[i].first?.height ?? image.texture.height))
                     let uploadedWidth = Float(max(1, image.texture.width))
                     let uploadedHeight = Float(max(1, image.texture.height))
-                    image.uv.columns.0.x = min(1, image.logicalSize.x / uploadedWidth)
-                    image.uv.columns.1.y = min(1, image.logicalSize.y / uploadedHeight)
+                    let resolutionLogical = SIMD2<Float>(
+                        image.logicalSize.x * uploadedWidth / sourceWidth,
+                        image.logicalSize.y * uploadedHeight / sourceHeight)
+                    if image.texture.width != Int(sourceWidth) || image.texture.height != Int(sourceHeight) {
+                        image.resolutionLogicalSize = resolutionLogical
+                    }
+                    image.uv.columns.0.x = min(1, resolutionLogical.x / uploadedWidth)
+                    image.uv.columns.1.y = min(1, resolutionLogical.y / uploadedHeight)
                     image.sampler = sampler
                     return image
                 }
@@ -217,6 +239,7 @@ final class SceneResources {
             result = AnimatedTexture(images: [SceneTexture(t)], sprite: nil, video: nil)
         }
         textures[name] = result
+        if data.count > 1024 * 1024 { malloc_zone_pressure_relief(malloc_default_zone(), 0) }
         return result
     }
 
@@ -276,7 +299,7 @@ func buffer<T>(_ values: [T], _ device: any MTLDevice) throws -> any MTLBuffer {
     }
 }
 
-struct ScenePass {
+struct ScenePass: Equatable {
     var shader: String
     var combos: [String: Int] = [:]
     var constants: SceneFields = [:]
@@ -319,11 +342,31 @@ extension SceneResources {
     func passes(material: String?, defaultShader: String, layer: SceneLayer, effect: SceneEffect? = nil) throws -> [ScenePass] {
         guard let material, !material.isEmpty else { return [.init(shader: defaultShader)] }
         let path = resolveFirstCached([material, "materials/\(material).json"], key: "mat:\(material)") ?? material
-        let definitions = try json(path, layer: layer, effect: effect).fields.entries("passes")
+        let bag = try json(path, layer: layer, effect: effect)
+        let key = PassCacheKey(material: material, defaultShader: defaultShader, layer: layer.id, effect: effect.map(ObjectIdentifier.init))
+        if let cached = passCache[key], cached.revision == bag.revision { return cached.passes }
+        let definitions = bag.fields.entries("passes")
         guard !definitions.isEmpty else { throw KabeError.invalidFormat("No passes in \(path)") }
-        return definitions.map {
+        let result = definitions.map {
             var pass = ScenePass(shader: defaultShader); pass.override($0); return pass
         }
+        passCache[key] = PassCacheEntry(revision: bag.revision, passes: result)
+        return result
+    }
+    func layerPasses(material: String?, defaultShader: String, layer: SceneLayer) throws -> [ScenePass] {
+        let base = try passes(material: material, defaultShader: defaultShader, layer: layer)
+        let f = layer.bag.fields
+        var input: SceneFields = [:]
+        for key in ["shader", "blending", "target", "bind", "combos", "constantshadervalues", "textures", "passes"] {
+            input[key] = f[key]
+        }
+        let key = LayerPassCacheKey(material: material ?? "", defaultShader: defaultShader, layer: layer.id)
+        if let cached = layerPassCache[key], cached.input == input, cached.base == base { return cached.result }
+        var result = base
+        for (i, override) in f.entries("passes").enumerated() where result.indices.contains(i) { result[i].override(override) }
+        if !result.isEmpty { result[0].override(f) }
+        layerPassCache[key] = LayerPassCacheEntry(input: input, base: base, result: result)
+        return result
     }
     func effects(_ effect: SceneEffect, layer: SceneLayer) throws -> [ScenePass] {
         let file = effect.bag.get("file", ""), path = vfsExistsCached(file) ? file : "effects/\(file)/effect.json"

@@ -22,6 +22,29 @@ final class SceneTargetPool: Sendable {
     func clear() { storage.withLock { $0.removeAll() } }
 }
 
+final class SceneTransientBufferPool: Sendable {
+    struct Completed: @unchecked Sendable { let buffers: [any MTLBuffer] }
+    private struct Stored: @unchecked Sendable { let buffer: any MTLBuffer }
+    private let storage = Mutex<[Stored]>([])
+    func acquire(capacity: Int) -> (any MTLBuffer)? {
+        storage.withLock { pool in
+            var best: Int?
+            for i in pool.indices where pool[i].buffer.length >= capacity {
+                if best == nil || pool[i].buffer.length < pool[best!].buffer.length { best = i }
+            }
+            return best.map { pool.remove(at: $0).buffer }
+        }
+    }
+    func recycle(_ completed: Completed) {
+        storage.withLock { pool in
+            for buffer in completed.buffers where pool.count < 8 && !pool.contains(where: { $0.buffer === buffer }) {
+                pool.append(Stored(buffer: buffer))
+            }
+        }
+    }
+    func clear() { storage.withLock { $0.removeAll() } }
+}
+
 final class SceneRenderGraph {
     let commands: any MTLCommandBuffer
     let gpu: SceneGPU
@@ -35,20 +58,38 @@ final class SceneRenderGraph {
     private var videoFrames: [ObjectIdentifier: VideoFrame] = [:]
     private var frameScratch = [UInt8](repeating: 0, count: ShaderABI.globalBufferSize)
     private var materialScratch = [UInt8](repeating: 0, count: 4096)
+    private let bufferPool: SceneTransientBufferPool
+    private var arenaBuffers: [any MTLBuffer] = []
+    private var arenaBuffer: (any MTLBuffer)?
+    private var arenaOffset = 0
+    private var activeEncoder: (any MTLRenderCommandEncoder)?
+    private var activeTargetID: ObjectIdentifier?
+    private var activeDepthID: ObjectIdentifier?
     init(
         commands: any MTLCommandBuffer, gpu: SceneGPU, assets: SceneResources, pool: SceneTargetPool,
-        width: Int, height: Int, colorFormat: MTLPixelFormat = .rgba16Float, globals: SceneFrameUniforms
+        width: Int, height: Int, colorFormat: MTLPixelFormat = .rgba16Float, globals: SceneFrameUniforms,
+        bufferPool: SceneTransientBufferPool = SceneTransientBufferPool()
     ) {
         self.commands = commands; self.gpu = gpu; self.assets = assets; self.pool = pool
         self.width = width; self.height = height; self.colorFormat = colorFormat; self.globals = globals
+        self.bufferPool = bufferPool
         free = pool.acquire(width: width, height: height)
     }
+    private func endActiveEncoder() {
+        activeEncoder?.endEncoding()
+        activeEncoder = nil; activeTargetID = nil; activeDepthID = nil
+    }
     func finish() {
+        endActiveEncoder()
         let completed = SceneTargetPool.Completed(
             width: width, height: height, textures: free.filter { used.contains(ObjectIdentifier($0)) })
-        commands.addCompletedHandler { [pool, completed, videoFrames] _ in
+        let completedBuffers = SceneTransientBufferPool.Completed(buffers: arenaBuffers)
+        commands.addCompletedHandler { [pool, bufferPool, completed, completedBuffers, videoFrames] _ in
             // CVPixelBuffer pool memory must not be reused while Metal is still sampling it.
-            withExtendedLifetime(videoFrames) { pool.recycle(completed) }
+            withExtendedLifetime(videoFrames) {
+                pool.recycle(completed)
+                bufferPool.recycle(completedBuffers)
+            }
         }
     }
     func give(_ texture: any MTLTexture) { used.insert(ObjectIdentifier(texture)); free.append(texture) }
@@ -74,16 +115,78 @@ final class SceneRenderGraph {
         return d
     }
     func clear(_ t: any MTLTexture, _ color: MTLClearColor = MTLClearColorMake(0, 0, 0, 0)) throws {
+        endActiveEncoder()
         guard let e = commands.makeRenderCommandEncoder(descriptor: descriptor(t, color, load: false)) else {
             throw KabeError.metalUnavailable
         }
         e.endEncoding()
     }
+
+    private func renderEncoder(target: any MTLTexture, load: Bool, depth: (any MTLTexture)?) throws -> any MTLRenderCommandEncoder {
+        let targetID = ObjectIdentifier(target), depthID = depth.map { ObjectIdentifier($0) }
+        if load, let active = activeEncoder, activeTargetID == targetID, activeDepthID == depthID { return active }
+        endActiveEncoder()
+        let d = descriptor(target, MTLClearColorMake(0, 0, 0, 0), load: load)
+        if let depth {
+            d.depthAttachment.texture = depth; d.depthAttachment.loadAction = load ? .load : .clear
+            d.depthAttachment.storeAction = .store; d.depthAttachment.clearDepth = 1
+        }
+        guard let e = commands.makeRenderCommandEncoder(descriptor: d) else { throw KabeError.metalUnavailable }
+        activeEncoder = e; activeTargetID = targetID; activeDepthID = depthID
+        return e
+    }
+
+    private func writeToArena(_ bytes: UnsafeRawBufferPointer) throws -> (buffer: any MTLBuffer, offset: Int) {
+        guard let source = bytes.baseAddress, !bytes.isEmpty else {
+            throw KabeError.resourceLimitExceeded("Transient vertex buffer write")
+        }
+        let alignment = 64
+        var offset = (arenaOffset + alignment - 1) & ~(alignment - 1)
+        if arenaBuffer == nil || offset + bytes.count > arenaBuffer!.length {
+            let capacity = max(65536, (bytes.count + 4095) & ~4095)
+            guard let next = bufferPool.acquire(capacity: capacity)
+                ?? gpu.device.makeBuffer(length: capacity, options: .storageModeShared)
+            else {
+                throw KabeError.resourceLimitExceeded("Transient vertex buffer arena")
+            }
+            next.label = "Kabe Transient Vertex Arena"
+            arenaBuffer = next; arenaBuffers.append(next); arenaOffset = 0; offset = 0
+        }
+        guard let buffer = arenaBuffer else { throw KabeError.metalUnavailable }
+        buffer.contents().advanced(by: offset).copyMemory(from: source, byteCount: bytes.count)
+        arenaOffset = offset + bytes.count
+        return (buffer, offset)
+    }
+
     func draw(
         _ pass: ScenePass, to target: any MTLTexture, inputs: [Int: SceneTexture] = [:],
-        vertices: (any MTLBuffer)? = nil, indices: (any MTLBuffer)? = nil, count: Int = 6,
+        vertices: (any MTLBuffer)? = nil, vertexValues: [KabeShaderVertex]? = nil,
+        indices: (any MTLBuffer)? = nil, count: Int = 6,
         transform: simd_float4x4? = nil, palette: (any MTLBuffer)? = nil, load: Bool = false,
         alpha: Bool = false, blendPreset: SceneGPU.BlendPreset? = nil, depth: (any MTLTexture)? = nil
+    ) throws {
+        if let vertexValues {
+            guard !vertexValues.isEmpty else { return }
+            try vertexValues.withUnsafeBytes { bytes in
+                try drawEncoded(
+                    pass, to: target, inputs: inputs, vertexBuffer: nil, vertexBytes: bytes, indices: indices,
+                    count: count, transform: transform, palette: palette, load: load, alpha: alpha,
+                    blendPreset: blendPreset, depth: depth)
+            }
+        } else {
+            try drawEncoded(
+                pass, to: target, inputs: inputs, vertexBuffer: vertices ?? gpu.clip, vertexBytes: nil,
+                indices: indices, count: count, transform: transform, palette: palette, load: load,
+                alpha: alpha, blendPreset: blendPreset, depth: depth)
+        }
+    }
+
+    private func drawEncoded(
+        _ pass: ScenePass, to target: any MTLTexture, inputs: [Int: SceneTexture],
+        vertexBuffer: (any MTLBuffer)?, vertexBytes: UnsafeRawBufferPointer?,
+        indices: (any MTLBuffer)?, count: Int,
+        transform: simd_float4x4?, palette: (any MTLBuffer)?, load: Bool,
+        alpha: Bool, blendPreset: SceneGPU.BlendPreset?, depth: (any MTLTexture)?
     ) throws {
         let pipeline = try gpu.pipeline(pass, format: target.pixelFormat, alpha: alpha, depth: depth != nil, blendPreset: blendPreset)
         var bindings = inputs
@@ -106,25 +209,28 @@ final class SceneRenderGraph {
         } else {
             frame.model = matrix_identity_float4x4; frame.view = frame.model; frame.projection = frame.model
         }
-        let d = descriptor(target, MTLClearColorMake(0, 0, 0, 0), load: load)
-        if let depth {
-            d.depthAttachment.texture = depth; d.depthAttachment.loadAction = load ? .load : .clear
-            d.depthAttachment.storeAction = .store; d.depthAttachment.clearDepth = 1
-        }
-        guard let e = commands.makeRenderCommandEncoder(descriptor: d) else { throw KabeError.metalUnavailable }
-        defer { e.endEncoding() }
+        let e = try renderEncoder(target: target, load: load, depth: depth)
         e.label = pass.shader; e.setRenderPipelineState(pipeline.state)
         if depth != nil { e.setDepthStencilState(gpu.depthState) }
-        e.setVertexBuffer(vertices ?? gpu.clip, offset: 0, index: 0)
+        if let vertexBytes {
+            if vertexBytes.count <= 4096 {
+                guard let base = vertexBytes.baseAddress else { throw KabeError.resourceLimitExceeded("Vertex bytes") }
+                e.setVertexBytes(base, length: vertexBytes.count, index: 0)
+            } else {
+                let upload = try writeToArena(vertexBytes)
+                e.setVertexBuffer(upload.buffer, offset: upload.offset, index: 0)
+            }
+        } else if let vertexBuffer {
+            e.setVertexBuffer(vertexBuffer, offset: 0, index: 0)
+        }
         func bindBuffer(_ bytes: UnsafeRawPointer, _ length: Int, _ index: Int) throws {
             if length <= 4096 {
                 e.setVertexBytes(bytes, length: length, index: index)
                 e.setFragmentBytes(bytes, length: length, index: index)
             } else {
-                guard let b = gpu.device.makeBuffer(bytes: bytes, length: length, options: .storageModeShared) else {
-                    throw KabeError.resourceLimitExceeded("Material buffer")
-                }
-                e.setVertexBuffer(b, offset: 0, index: index); e.setFragmentBuffer(b, offset: 0, index: index)
+                let upload = try writeToArena(UnsafeRawBufferPointer(start: bytes, count: length))
+                e.setVertexBuffer(upload.buffer, offset: upload.offset, index: index)
+                e.setFragmentBuffer(upload.buffer, offset: upload.offset, index: index)
             }
         }
         let frameSize = ShaderABI.globalBufferSize
@@ -167,8 +273,8 @@ final class SceneRenderGraph {
             var targetSequenceInput: (any MTLTexture)?
             var retired: [ObjectIdentifier: any MTLTexture] = [:]
             func retire(_ texture: any MTLTexture) { retired[ObjectIdentifier(texture)] = texture }
-            func sweepRetired() {
-                for (id, texture) in Array(retired) where texture !== current {
+            func sweepRetired(protecting protected: Set<ObjectIdentifier> = []) {
+                for (id, texture) in Array(retired) where texture !== current && !protected.contains(id) {
                     give(texture)
                     retired.removeValue(forKey: id)
                 }
@@ -179,12 +285,9 @@ final class SceneRenderGraph {
                 let previous = targetSequenceInput ?? current
                 var inputs = [0: SceneTexture(current)]
                 var slots = pass.bindings
-                for stage in ["vert", "frag"] {
-                    guard let sourceText = try? assets.vfs.readString("shaders/\(pass.shader).\(stage)") else { continue }
-                    for (slot, name) in ShaderPreprocessor.scanTextureMetadata(source: sourceText).defaults
-                    where slots[slot] == nil && name.hasPrefix("_rt_") {
-                        slots[slot] = name
-                    }
+                for (slot, name) in gpu.textureDefaults(for: pass.shader)
+                where slots[slot] == nil && name.hasPrefix("_rt_") {
+                    slots[slot] = name
                 }
                 for (i, value) in pass.textures.enumerated() where slots[i] == nil {
                     if let name = value.text, name.hasPrefix("_rt_") || named[name] != nil { slots[i] = name }
@@ -220,6 +323,10 @@ final class SceneRenderGraph {
                 retire(current)
                 current = next
                 if !writesTarget { targetSequenceInput = nil }
+                var protected = Set(named.values.map { ObjectIdentifier($0) })
+                protected.insert(ObjectIdentifier(initial))
+                if let targetSequenceInput { protected.insert(ObjectIdentifier(targetSequenceInput)) }
+                sweepRetired(protecting: protected)
             }
             named.values.forEach(retire)
             if partial, current !== initial {

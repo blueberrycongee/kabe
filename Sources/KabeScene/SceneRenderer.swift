@@ -19,6 +19,7 @@ import simd
     let assets: SceneResources
     let gpu: SceneGPU
     private let pool = SceneTargetPool()
+    private let bufferPool = SceneTransientBufferPool()
     var camera = SceneCamera()
     var frame = SceneFrameUniforms()
     var elapsed: Double = 0
@@ -164,6 +165,7 @@ import simd
         childParticles.removeAll()
         texts.removeAll()
         pool.clear()
+        bufferPool.clear()
     }
 
     public func particleCount(layerID: Int) -> Int { particles[layerID]?.count ?? 0 }
@@ -239,7 +241,7 @@ import simd
         let useHDR = state.bloom || bridge.general.get("hdr", false)
         let graph = SceneRenderGraph(
             commands: commandBuffer, gpu: gpu, assets: assets, pool: pool, width: w, height: h,
-            colorFormat: useHDR ? .rgba16Float : .rgba8Unorm, globals: frame)
+            colorFormat: useHDR ? .rgba16Float : .rgba8Unorm, globals: frame, bufferPool: bufferPool)
         var dest = try graph.take()
         try graph.clear(dest, MTLClearColorMake(c.x, c.y, c.z, state.clearEnabled ? 1 : 0))
         var transforms: [Int: simd_float4x4] = [:]
