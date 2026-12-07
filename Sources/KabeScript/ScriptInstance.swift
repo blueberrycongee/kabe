@@ -558,14 +558,21 @@ public final class ScriptInstance: @unchecked Sendable {
 
     // MARK: - Private helpers (must be called under engine lock)
 
+    private var functionCache: [String: JSValue?] = [:]
+
     private func resolveFunction(_ name: String, in engine: SceneScriptEngine) -> JSValue? {
+        if let cached = functionCache[name] {
+            return cached
+        }
         guard let exportsValue,
               let fn = exportsValue.forProperty(name),
               !fn.isUndefined,
               !fn.isNull,
               engine.isJSFunction(fn) else {
+            functionCache[name] = .some(nil)
             return nil
         }
+        functionCache[name] = fn
         return fn
     }
 

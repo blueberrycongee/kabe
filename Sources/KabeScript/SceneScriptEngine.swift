@@ -537,10 +537,12 @@ public final class SceneScriptEngine: @unchecked Sendable {
     }
 
     internal func isJSFunction(_ value: JSValue) -> Bool {
-        guard let fnCheck = context.evaluateScript("(function(v) { return typeof v === 'function'; })") else {
+        guard !value.isUndefined, !value.isNull, let ctxRef = context.jsGlobalContextRef,
+              let valRef = value.jsValueRef,
+              let objRef = JSValueToObject(ctxRef, valRef, nil) else {
             return false
         }
-        return fnCheck.call(withArguments: [value])?.toBool() ?? false
+        return JSObjectIsFunction(ctxRef, objRef)
     }
 
     internal func consumeException(scriptID: String?, contextLabel: String) -> String? {

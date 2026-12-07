@@ -1374,7 +1374,7 @@ internal enum ScriptValueBridge {
             return .array(items)
         }
         if jsValue.isObject {
-            let keysValue = context.evaluateScript("Object.keys")?.call(withArguments: [jsValue])
+            let keysValue = context.objectForKeyedSubscript("Object")?.forProperty("keys")?.call(withArguments: [jsValue])
             let keyCount = Int(keysValue?.forProperty("length")?.toInt32() ?? 0)
             var dict: [String: ScriptValue] = [:]
             for i in 0..<max(0, keyCount) {
