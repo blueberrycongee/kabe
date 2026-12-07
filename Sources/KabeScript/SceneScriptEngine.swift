@@ -979,6 +979,18 @@ public final class SceneScriptEngine: @unchecked Sendable {
         let sceneGetLayerCount: @convention(block) () -> Int = { [weak self] in
             self?.host?.layerCount ?? 0
         }
+        let sceneCreateLayer: @convention(block) (String) -> Int = { [weak self] path in
+            guard let self else { return 0 }
+            return self.registerLayerHandle(self.host?.createLayer(path: path))
+        }
+        let sceneSortLayer: @convention(block) (Int, Int) -> Void = { [weak self] handle, index in
+            guard let self, let layer = self.layerHandles[handle] else { return }
+            self.host?.sortLayer(layer, index: index)
+        }
+        let sceneDestroyLayer: @convention(block) (Int) -> Void = { [weak self] handle in
+            guard let self, let layer = self.layerHandles[handle] else { return }
+            self.host?.destroyLayer(layer)
+        }
         let sceneGetCameraTransforms: @convention(block) () -> JSValue = { [weak self] in
             guard let self else { return JSValue(undefinedIn: JSContext.current())! }
             let s = self.currentSceneState()
@@ -1012,6 +1024,9 @@ public final class SceneScriptEngine: @unchecked Sendable {
         bridge.setObject(unsafeBitCast(sceneGetLayerByName, to: AnyObject.self), forKeyedSubscript: "sceneGetLayerByName" as NSString)
         bridge.setObject(unsafeBitCast(sceneGetLayerByIndex, to: AnyObject.self), forKeyedSubscript: "sceneGetLayerByIndex" as NSString)
         bridge.setObject(unsafeBitCast(sceneGetLayerCount, to: AnyObject.self), forKeyedSubscript: "sceneGetLayerCount" as NSString)
+        bridge.setObject(unsafeBitCast(sceneCreateLayer, to: AnyObject.self), forKeyedSubscript: "sceneCreateLayer" as NSString)
+        bridge.setObject(unsafeBitCast(sceneSortLayer, to: AnyObject.self), forKeyedSubscript: "sceneSortLayer" as NSString)
+        bridge.setObject(unsafeBitCast(sceneDestroyLayer, to: AnyObject.self), forKeyedSubscript: "sceneDestroyLayer" as NSString)
         bridge.setObject(unsafeBitCast(sceneGetCameraTransforms, to: AnyObject.self), forKeyedSubscript: "sceneGetCameraTransforms" as NSString)
         bridge.setObject(unsafeBitCast(sceneSetCameraTransforms, to: AnyObject.self), forKeyedSubscript: "sceneSetCameraTransforms" as NSString)
     }

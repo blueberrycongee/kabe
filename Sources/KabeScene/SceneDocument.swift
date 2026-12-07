@@ -14,6 +14,9 @@ public protocol SceneValueDecodable: Sendable {
 public struct SceneBoundValue<T: SceneValueDecodable>: Decodable, Sendable {
     public let value: T
     public let user: String?
+    /// Optional equality condition of an object user binding (`{"name": ..., "condition": ...}`).
+    /// Wallpaper Engine uses this to project combo/string user properties onto boolean values.
+    public let userCondition: ShaderValue?
     public let script: String?
     public let scriptProperties: SceneFields
 
@@ -27,7 +30,21 @@ public struct SceneBoundValue<T: SceneValueDecodable>: Decodable, Sendable {
             throw KabeError.invalidFormat("Expected scene property of type \(T.self)")
         }
         self.value = value
-        user = envelope?["user"]?.text
+        if let userValue = envelope?["user"] {
+            if let direct = userValue.text {
+                user = direct
+                userCondition = nil
+            } else if case .object(let binding) = userValue.base {
+                user = binding["name"]?.text
+                userCondition = binding["condition"]
+            } else {
+                user = nil
+                userCondition = nil
+            }
+        } else {
+            user = nil
+            userCondition = nil
+        }
         script = envelope?["script"]?.text
         scriptProperties = envelope?["scriptproperties"]?.fields ?? [:]
     }

@@ -515,6 +515,14 @@ public protocol SceneScriptHost: AnyObject, Sendable {
     func allLayerNames() -> [String]
 
     func userPropertiesSnapshot() -> [String: UserPropertyValue]
+
+    /// Creates a dynamic image layer from a Wallpaper Engine image/model JSON. Optional;
+    /// hosts that cannot mutate topology may return nil.
+    func createLayer(path: String) -> (any ScriptLayerProxy)?
+    /// Moves an existing layer to a scene draw-order index. Optional no-op for static hosts.
+    func sortLayer(_ layer: any ScriptLayerProxy, index: Int)
+    /// Removes a dynamically created layer. Optional no-op for static hosts.
+    func destroyLayer(_ layer: any ScriptLayerProxy)
 }
 
 public extension SceneScriptHost {
@@ -524,4 +532,7 @@ public extension SceneScriptHost {
     func layer(at index: Int) -> (any ScriptLayerProxy)? { nil }
     func allLayerNames() -> [String] { [] }
     func userPropertiesSnapshot() -> [String: UserPropertyValue] { [:] }
+    func createLayer(path: String) -> (any ScriptLayerProxy)? { nil }
+    func sortLayer(_ layer: any ScriptLayerProxy, index: Int) {}
+    func destroyLayer(_ layer: any ScriptLayerProxy) {}
 }

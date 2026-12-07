@@ -35,7 +35,7 @@ extension SceneRenderer {
             material = definition.material; descriptor = definition.descriptor
             if let model = definition.model {
                 try drawModel(
-                    model, layer: l, material: material, world: world,
+                    model, layer: l, material: material, world: world, cropOffset: descriptor.get("cropoffset", SIMD2<Float>.zero),
                     source: source, blend: &blend, graph: graph)
                 return false
             }
@@ -64,6 +64,7 @@ extension SceneRenderer {
         if align.contains("right") { offset.x = -size.x / 2 }
         if align.contains("top") { offset.y = -size.y / 2 }
         if align.contains("bottom") { offset.y = size.y / 2 }
+        offset += descriptor.get("cropoffset", SIMD2<Float>.zero)
         let m = world * translation(SIMD3(offset, 0)) * scaling(SIMD3(size / 2, 1))
         let projectedUV = try gpu.pipeline(pass, format: graph.colorFormat, alpha: false, depth: false).reflection.globalUniforms
         let bakeUV =
@@ -155,6 +156,7 @@ extension SceneRenderer {
         if align.contains("right") { offset.x = -size.x / 2 }
         if align.contains("top") { offset.y = -size.y / 2 }
         if align.contains("bottom") { offset.y = size.y / 2 }
+        offset += descriptor.get("cropoffset", SIMD2<Float>.zero)
         let m = world * translation(SIMD3(offset, 0)) * scaling(SIMD3(size / 2, 1))
         let projectedUV = try gpu.pipeline(pass, format: dest.pixelFormat, alpha: false, depth: false, blendPreset: blendPreset).reflection.globalUniforms
         let bakeUV =
@@ -296,14 +298,15 @@ extension SceneRenderer {
 
     private func drawModel(
         _ model: SceneModel, layer l: SceneLayer, material: String?, world: simd_float4x4,
-        source: any MTLTexture, blend: inout String, graph: SceneRenderGraph
+        cropOffset: SIMD2<Float>, source: any MTLTexture, blend: inout String, graph: SceneRenderGraph
     ) throws {
         var palette: (any MTLBuffer)?
         if let skeleton = model.skeleton {
-            var matrices = MdlPoseEvaluator.palette(skeleton: skeleton)
+            var matrices: [simd_float4x4]
             if l.animations.isEmpty {
                 matrices = MdlPoseEvaluator.palette(skeleton: skeleton, animation: model.animations.first, at: elapsed)
             } else {
+                var poseLayers: [MdlPoseLayer] = []
                 for a in l.animations where a.bag.get("visible", true) {
                     let id = a.bag.get("animation", a.bag.get("id", -1))
                     guard
@@ -311,12 +314,21 @@ extension SceneRenderer {
                     else { continue }
                     a.bag["framecount"] = .number(Double(clip.frameCount))
                     if a.isPlaying && l.isPlaying { a.frame += Double(frame.dt * clip.fps) * a.rate }
-                    let pose = MdlPoseEvaluator.palette(skeleton: skeleton, animation: clip, at: a.frame / Double(clip.fps))
-                    let w = Float(min(1, max(0, a.blend)))
-                    for i in matrices.indices { matrices[i] = matrices[i] * (1 - w) + pose[i] * w }
+                    var weight = a.blend
+                    let seconds = a.frame / Double(clip.fps)
+                    let fade = a.bag.get("blendtime", 0.5)
+                    if a.bag.get("blendin", false), fade > 0 { weight *= min(1, max(0, seconds / fade)) }
+                    if a.bag.get("blendout", false), fade > 0, clip.mode != .loop {
+                        weight *= min(1, max(0, (Double(clip.frameCount) / Double(clip.fps) - seconds) / fade))
+                    }
+                    poseLayers.append(
+                        MdlPoseLayer(
+                            animation: clip, time: seconds, blend: weight,
+                            visible: true, additive: a.bag.get("additive", false)))
                 }
+                matrices = MdlPoseEvaluator.palette(skeleton: skeleton, layers: poseLayers)
             }
-            matrices += Array(repeating: matrix_identity_float4x4, count: 128 - matrices.count)
+            matrices += Array(repeating: matrix_identity_float4x4, count: max(0, 128 - matrices.count))
             palette = try buffer(matrices, device)
         }
         let depth = try graph.take(depth: true)
@@ -335,7 +347,7 @@ extension SceneRenderer {
                 }
                 try graph.draw(
                     pass, to: source, vertices: mesh.vertices, indices: mesh.indices, count: mesh.count,
-                    transform: world, palette: palette, load: load, depth: depth)
+                    transform: world * translation(SIMD3(cropOffset, 0)), palette: palette, load: load, depth: depth)
                 blend = pass.blend; load = true
             }
         }

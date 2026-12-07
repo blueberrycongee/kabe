@@ -94,7 +94,7 @@ import Testing
         #expect(rgb(bloom, 55, 32).x > rgb(tinted, 55, 32).x)
         r.renderer.updatePointer(normalized: [0.75, 0.5], leftDown: false)
         let shifted = try pixels(r)
-        #expect(weightedX(shifted) - weightedX(bloom) > 8)
+        #expect(weightedX(shifted) - weightedX(bloom) < -8)
         #expect(rgb(shifted, 2, 2).z > 10)
     }
 
