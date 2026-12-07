@@ -20,13 +20,19 @@ public struct BuiltinAssetsProvider: VFSMount, Sendable {
         }
         put("shaders/common.h", """
         #pragma once
+        #define M_PI 3.14159265359
+        #define M_PI_HALF 1.57079632679
+        #define M_PI_2 6.28318530718
+        #define SQRT_2 1.41421356237
+        #define SQRT_3 1.73205080756
         vec2 rotate2D(vec2 p, float angle) {
             float c = cos(angle), s = sin(angle);
             return vec2(c*p.x-s*p.y,s*p.x+c*p.y);
         }
         vec2 rotateVec2(vec2 p, float angle) { return rotate2D(p, angle); }
+        vec2 rotateVec2(vec4 p, float angle) { return rotate2D(p.xy, angle); }
         float GetLuminance(vec3 color) { return dot(color, vec3(0.2126, 0.7152, 0.0722)); }
-        float greyscale(vec3 color) { return dot(color, vec3(0.299, 0.587, 0.114)); }
+        float greyscale(vec3 color) { return dot(color, vec3(0.11, 0.59, 0.3)); }
         vec3 rgb2hsv(vec3 c) {
             vec4 K = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
             vec4 p = lerp(vec4(c.bg, K.wz), vec4(c.gb, K.xy), step(c.b, c.g));
@@ -58,9 +64,10 @@ public struct BuiltinAssetsProvider: VFSMount, Sendable {
         put("shaders/common_vertex.h", """
         #pragma once
         #include "common.h"
-        vec4 ProjectVertex(mat4 mvp, vec3 pos) { return mul(mvp,vec4(pos,1.0)); }
+        vec4 ProjectVertex(mat4 mvp, vec3 pos) { return mul(vec4(pos,1.0),mvp); }
         vec2 ApplyUVTransform(vec2 uv, vec4 rotation, vec2 translation) {
-            return vec2(dot(uv,rotation.xy), dot(uv,rotation.zw)) + translation;
+            return vec2(uv.x * rotation.x + uv.y * rotation.z,
+                        uv.x * rotation.y + uv.y * rotation.w) + translation;
         }
         """)
         put("shaders/common.hlsli", """
@@ -119,6 +126,77 @@ public struct BuiltinAssetsProvider: VFSMount, Sendable {
         put("shaders/common_blending.h", """
         #pragma once
         #include "common.h"
+        vec4 Desaturate(vec3 color, float amount) {
+            vec3 grey = vec3(dot(color, vec3(0.30, 0.59, 0.11)));
+            return vec4(lerp(color, grey, amount), 1.0);
+        }
+        vec3 RGBToHSL(vec3 color) {
+            float hi = max(max(color.r, color.g), color.b);
+            float lo = min(min(color.r, color.g), color.b);
+            float chroma = hi - lo;
+            float light = (hi + lo) * 0.5;
+            float hue = 0.0;
+            float sat = 0.0;
+            if (chroma > 0.0) {
+                sat = chroma / max(1.0 - abs(2.0 * light - 1.0), 0.0001);
+                if (hi == color.r) hue = (color.g - color.b) / chroma;
+                else if (hi == color.g) hue = (color.b - color.r) / chroma + 2.0;
+                else hue = (color.r - color.g) / chroma + 4.0;
+                hue = frac(hue / 6.0);
+            }
+            return vec3(hue, sat, light);
+        }
+        float HueToRGB(float f1, float f2, float hue) {
+            float h = hue;
+            if (h < 0.0) h += 1.0;
+            else if (h > 1.0) h -= 1.0;
+            if (h < 1.0 / 6.0) return f1 + (f2 - f1) * 6.0 * h;
+            if (h < 1.0 / 2.0) return f2;
+            if (h < 2.0 / 3.0) return f1 + (f2 - f1) * (2.0 / 3.0 - h) * 6.0;
+            return f1;
+        }
+        vec3 HSLToRGB(vec3 hsl) {
+            float light = hsl.z;
+            float sat = hsl.y;
+            float f2 = light < 0.5 ? light * (1.0 + sat) : (light + sat) - (sat * light);
+            float f1 = 2.0 * light - f2;
+            return vec3(HueToRGB(f1, f2, hsl.x + (1.0 / 3.0)), HueToRGB(f1, f2, hsl.x), HueToRGB(f1, f2, hsl.x - (1.0 / 3.0)));
+        }
+        float BlendSoftLightChannel(float base, float blend) {
+            if (blend < 0.5) return 2.0 * base * blend + base * base * (1.0 - 2.0 * blend);
+            return sqrt(max(base, 0.0)) * (2.0 * blend - 1.0) + 2.0 * base * (1.0 - blend);
+        }
+        float BlendOverlayChannel(float base, float blend) {
+            if (base < 0.5) return 2.0 * base * blend;
+            return 1.0 - 2.0 * (1.0 - base) * (1.0 - blend);
+        }
+        float BlendColorDodgeChannel(float base, float blend) {
+            if (blend >= 1.0) return 1.0;
+            return min(base / max(1.0 - blend, 0.0001), 1.0);
+        }
+        float BlendColorBurnChannel(float base, float blend) {
+            if (blend <= 0.0) return 0.0;
+            return max(1.0 - (1.0 - base) / max(blend, 0.0001), 0.0);
+        }
+        float BlendReflectChannel(float base, float blend) {
+            if (blend >= 1.0) return 1.0;
+            return min(base * base / max(1.0 - blend, 0.0001), 1.0);
+        }
+        float BlendVividLightChannel(float base, float blend) {
+            if (blend < 0.5) return BlendColorBurnChannel(base, 2.0 * blend);
+            return BlendColorDodgeChannel(base, 2.0 * (blend - 0.5));
+        }
+        float BlendLinearLightChannel(float base, float blend) {
+            if (blend < 0.5) return max(base + 2.0 * blend - 1.0, 0.0);
+            return min(base + 2.0 * (blend - 0.5), 1.0);
+        }
+        float BlendPinLightChannel(float base, float blend) {
+            if (blend < 0.5) return min(base, 2.0 * blend);
+            return max(base, 2.0 * (blend - 0.5));
+        }
+        float BlendHardMixChannel(float base, float blend) {
+            return BlendVividLightChannel(base, blend) < 0.5 ? 0.0 : 1.0;
+        }
         vec3 BlendDarken(vec3 a, vec3 b) { return min(a, b); }
         vec3 BlendMultiply(vec3 a, vec3 b) { return a * b; }
         vec3 BlendLighten(vec3 a, vec3 b) { return max(a, b); }
@@ -126,37 +204,99 @@ public struct BuiltinAssetsProvider: VFSMount, Sendable {
         vec3 BlendNormal(vec3 a, vec3 b) { return b; }
         vec3 BlendAdd(vec3 a, vec3 b) { return min(a + b, vec3(1.0)); }
         vec3 BlendLinearDodge(vec3 a, vec3 b) { return min(a + b, vec3(1.0)); }
-        vec3 BlendColorBurn(vec3 a, vec3 b) { return clamp(1.0 - (1.0 - a) / max(b, vec3(0.0001)), 0.0, 1.0); }
+        vec3 BlendColorBurn(vec3 a, vec3 b) {
+            return vec3(BlendColorBurnChannel(a.r, b.r), BlendColorBurnChannel(a.g, b.g), BlendColorBurnChannel(a.b, b.b));
+        }
         vec3 BlendLinearBurn(vec3 a, vec3 b) { return max(a + b - 1.0, vec3(0.0)); }
-        vec3 BlendColorDodge(vec3 a, vec3 b) { return clamp(a / max(1.0 - b, vec3(0.0001)), 0.0, 1.0); }
-        vec3 BlendHardLight(vec3 a, vec3 b) { return lerp(2.0 * a * b, 1.0 - 2.0 * (1.0 - a) * (1.0 - b), step(vec3(0.5), b)); }
+        vec3 BlendColorDodge(vec3 a, vec3 b) {
+            return vec3(BlendColorDodgeChannel(a.r, b.r), BlendColorDodgeChannel(a.g, b.g), BlendColorDodgeChannel(a.b, b.b));
+        }
+        vec3 BlendOverlay(vec3 a, vec3 b) {
+            return vec3(BlendOverlayChannel(a.r, b.r), BlendOverlayChannel(a.g, b.g), BlendOverlayChannel(a.b, b.b));
+        }
+        vec3 BlendHardLight(vec3 a, vec3 b) { return BlendOverlay(b, a); }
+        vec3 BlendSoftLight(vec3 a, vec3 b) {
+            return vec3(BlendSoftLightChannel(a.r, b.r), BlendSoftLightChannel(a.g, b.g), BlendSoftLightChannel(a.b, b.b));
+        }
         vec3 BlendAverage(vec3 a, vec3 b) { return (a + b) * 0.5; }
         vec3 BlendNegation(vec3 a, vec3 b) { return vec3(1.0) - abs(vec3(1.0) - a - b); }
         vec3 BlendPhoenix(vec3 a, vec3 b) { return min(a, b) - max(a, b) + vec3(1.0); }
-        #define BlendOpacity(base, blend, F, O) (lerp((base), F((base), (blend)), (O)))
-        vec3 BlendOverlay(vec3 a, vec3 b) { return lerp(2.0 * a * b, 1.0 - 2.0 * (1.0 - a) * (1.0 - b), step(vec3(0.5), a)); }
-        vec3 BlendSoftLight(vec3 a, vec3 b) { return lerp(2.0 * a * b + a * a * (1.0 - 2.0 * b), sqrt(max(a, vec3(0.0))) * (2.0 * b - 1.0) + 2.0 * a * (1.0 - b), step(vec3(0.5), b)); }
         vec3 BlendDifference(vec3 a, vec3 b) { return abs(a - b); }
         vec3 BlendExclusion(vec3 a, vec3 b) { return a + b - 2.0 * a * b; }
         vec3 BlendSubtract(vec3 a, vec3 b) { return max(a - b, vec3(0.0)); }
+        vec3 BlendReflect(vec3 a, vec3 b) {
+            return vec3(BlendReflectChannel(a.r, b.r), BlendReflectChannel(a.g, b.g), BlendReflectChannel(a.b, b.b));
+        }
+        vec3 BlendGlow(vec3 a, vec3 b) { return BlendReflect(b, a); }
+        vec3 BlendVividLight(vec3 a, vec3 b) {
+            return vec3(BlendVividLightChannel(a.r, b.r), BlendVividLightChannel(a.g, b.g), BlendVividLightChannel(a.b, b.b));
+        }
+        vec3 BlendLinearLight(vec3 a, vec3 b) {
+            return vec3(BlendLinearLightChannel(a.r, b.r), BlendLinearLightChannel(a.g, b.g), BlendLinearLightChannel(a.b, b.b));
+        }
+        vec3 BlendPinLight(vec3 a, vec3 b) {
+            return vec3(BlendPinLightChannel(a.r, b.r), BlendPinLightChannel(a.g, b.g), BlendPinLightChannel(a.b, b.b));
+        }
+        vec3 BlendHardMix(vec3 a, vec3 b) {
+            return vec3(BlendHardMixChannel(a.r, b.r), BlendHardMixChannel(a.g, b.g), BlendHardMixChannel(a.b, b.b));
+        }
+        vec3 BlendHue(vec3 a, vec3 b) {
+            vec3 ah = RGBToHSL(a), bh = RGBToHSL(b);
+            return HSLToRGB(vec3(bh.x, ah.y, ah.z));
+        }
+        vec3 BlendSaturation(vec3 a, vec3 b) {
+            vec3 ah = RGBToHSL(a), bh = RGBToHSL(b);
+            return HSLToRGB(vec3(ah.x, bh.y, ah.z));
+        }
+        vec3 BlendColor(vec3 a, vec3 b) {
+            vec3 ah = RGBToHSL(a), bh = RGBToHSL(b);
+            return HSLToRGB(vec3(bh.x, bh.y, ah.z));
+        }
+        vec3 BlendLuminosity(vec3 a, vec3 b) {
+            vec3 ah = RGBToHSL(a), bh = RGBToHSL(b);
+            return HSLToRGB(vec3(ah.x, ah.y, bh.z));
+        }
+        vec3 BlendTint(vec3 a, vec3 b) { return vec3(max(a.r, max(a.g, a.b))) * b; }
+        #define BlendOpacity(base, blend, F, O) (lerp((base), F((base), (blend)), (O)))
         vec3 ApplyBlending(int mode, vec3 a, vec3 b, float amount) {
             vec3 value = b;
             if (mode == 1) value = BlendDarken(a, b);
             else if (mode == 2) value = BlendMultiply(a, b);
-            else if (mode == 3) value = clamp(1.0 - (1.0 - a) / max(b, vec3(0.0001)), 0.0, 1.0);
-            else if (mode == 4) value = max(a + b - 1.0, vec3(0.0));
+            else if (mode == 3) value = BlendColorBurn(a, b);
+            else if (mode == 4) value = BlendLinearBurn(a, b);
+            else if (mode == 5) return BlendDarken(a, b);
             else if (mode == 6) value = BlendLighten(a, b);
             else if (mode == 7) value = BlendScreen(a, b);
-            else if (mode == 8) value = clamp(a / max(1.0 - b, vec3(0.0001)), 0.0, 1.0);
-            else if (mode == 9) value = a + b;
+            else if (mode == 8) value = BlendColorDodge(a, b);
+            else if (mode == 9) value = BlendAdd(a, b);
+            else if (mode == 10) return BlendLighten(a, b);
             else if (mode == 11) value = BlendOverlay(a, b);
             else if (mode == 12) value = BlendSoftLight(a, b);
-            else if (mode == 13) value = BlendOverlay(b, a);
-            else if (mode == 19) value = BlendDifference(a, b);
-            else if (mode == 20) value = BlendExclusion(a, b);
-            else if (mode == 21) value = BlendSubtract(a, b);
+            else if (mode == 13) value = BlendHardLight(a, b);
+            else if (mode == 14) value = BlendVividLight(a, b);
+            else if (mode == 15) value = BlendLinearLight(a, b);
+            else if (mode == 16) value = BlendPinLight(a, b);
+            else if (mode == 17) value = BlendHardMix(a, b);
+            else if (mode == 18) value = BlendDifference(a, b);
+            else if (mode == 19) value = BlendExclusion(a, b);
+            else if (mode == 20) value = BlendLinearBurn(a, b);
+            else if (mode == 21) value = BlendReflect(a, b);
+            else if (mode == 22) value = BlendGlow(a, b);
+            else if (mode == 23) value = BlendPhoenix(a, b);
+            else if (mode == 24) value = BlendAverage(a, b);
+            else if (mode == 25) value = BlendNegation(a, b);
+            else if (mode == 26) value = BlendHue(a, b);
+            else if (mode == 27) value = BlendSaturation(a, b);
+            else if (mode == 28) value = BlendColor(a, b);
+            else if (mode == 29) value = BlendLuminosity(a, b);
+            else if (mode == 30) value = BlendTint(a, b);
+            else if (mode == 31) return a + b * amount;
             return lerp(a, value, amount);
         }
+        vec3 ApplyBlending(float mode, vec3 a, vec3 b, float amount) {
+            return ApplyBlending(int(mode + 0.5), a, b, amount);
+        }
+        #define BlendLinearDodge(base, blend) min((base) + (blend), vec3(1.0))
         """)
         put("shaders/common_particles.h", """
         #pragma once
@@ -269,9 +409,9 @@ public struct BuiltinAssetsProvider: VFSMount, Sendable {
     #if SKINNING
         mat4 skin=g_Bones[a_BoneIndices.x]*a_BoneWeights.x+g_Bones[a_BoneIndices.y]*a_BoneWeights.y+
                   g_Bones[a_BoneIndices.z]*a_BoneWeights.z+g_Bones[a_BoneIndices.w]*a_BoneWeights.w;
-        p=mul(skin,p); n=mul(mat3(skin),n);
+        p=mul(p,skin); n=mul(n,mat3(skin));
     #endif
-        gl_Position=mul(g_ModelViewProjectionMatrix,p); v_Normal=mul(mat3(g_ModelMatrix),n); v_TexCoord=a_TexCoord;
+        gl_Position=mul(p,g_ModelViewProjectionMatrix); v_Normal=mul(n,mat3(g_ModelMatrix)); v_TexCoord=a_TexCoord;
     }
     """
 

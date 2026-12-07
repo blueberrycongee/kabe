@@ -52,7 +52,7 @@ extension KabeSceneTests {
             "passes": [
                 [
                     "shader": "probe", "textures": slots, "combos": ["ENABLED": ["value": 1, "user": "enable"]],
-                    "constantshadervalues": ["taps": [[0, 0], [0, 0.25]], "basis": "0 0 0.125 0"]
+                    "constantshadervalues": ["taps": [[0, 0], [0, 0.25]], "basis": "0 0.125 0 0"]
                 ]
             ]
         ]

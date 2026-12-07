@@ -100,7 +100,8 @@ enum Dialect {
     static let names: [String: String] = {
         var map = ["frac": "fract", "lerp": "mix", "ddx": "dfdx", "ddy": "dfdy", "dFdx": "dfdx", "dFdy": "dfdy",
                    "inversesqrt": "rsqrt", "mod": "kabeMod", "sampler2D": "KabeSampler2D", "discard": "discard_fragment()",
-                   "M_PI": "3.14159265358979323846f", "M_PI_2": "1.57079632679489661923f"]
+                   "M_PI": "3.14159265359f", "M_PI_HALF": "1.57079632679f", "M_PI_2": "6.28318530718f",
+                   "SQRT_2": "1.41421356237f", "SQRT_3": "1.73205080756f"]
         for type in UniformType.allCases { map[type.rawValue] = type.msl }
         for n in 2...4 { map["CAST\(n)"] = "float\(n)"; map["CAST\(n)X\(n)"] = "float\(n)x\(n)" }
         return map
@@ -225,10 +226,16 @@ enum Dialect {
         inline float4 kabeSamplePackedLod(KabeSampler2D t, float4 p) { return t.tex.sample(t.smp, p.xy, level(p.w)); }
         inline float4 kabeSamplePackedBias(KabeSampler2D t, float4 p) { return t.tex.sample(t.smp, p.xy, bias(p.w)); }
         template<typename T, typename U> inline T kabeMod(T x, U y) { return x - y * floor(x / y); }
-        template<typename A, typename B> inline auto kabeMul(A a, B b) -> decltype(a * b) { return a * b; }
+        template<typename A, typename B> inline auto kabeMul(A a, B b) -> decltype(b * a) { return b * a; }
         inline float4 kabeMul(float4 v, float4x4 m) { return m * v; }
         inline float3 kabeMul(float3 v, float3x3 m) { return m * v; }
         inline float2 kabeMul(float2 v, float2x2 m) { return m * v; }
+        inline float4 kabeMul(float4x4 m, float4 v) { return v * m; }
+        inline float3 kabeMul(float3x3 m, float3 v) { return v * m; }
+        inline float2 kabeMul(float2x2 m, float2 v) { return v * m; }
+        inline float4x4 kabeMul(float4x4 a, float4x4 b) { return b * a; }
+        inline float3x3 kabeMul(float3x3 a, float3x3 b) { return b * a; }
+        inline float2x2 kabeMul(float2x2 a, float2x2 b) { return b * a; }
         inline float2x2 inverse(float2x2 m) {
             float det = m[0][0] * m[1][1] - m[1][0] * m[0][1];
             float inv = abs(det) > 1e-8f ? 1.0f / det : 0.0f;

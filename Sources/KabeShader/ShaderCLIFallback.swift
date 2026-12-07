@@ -25,10 +25,11 @@ public struct ShaderCLIFallback: Sendable {
         var source = ["#version 450"]
         var map = ["main": "we_main", "mul": "kabeMul", "frac": "fract", "lerp": "mix", "atan2": "atan",
                    "ddx": "dFdx", "ddy": "dFdy", "texSample2D": "texture", "texture2D": "texture", "texSample2DBias": "texture",
-                   "texSample2DLod": "kabeLod", "saturate": "kabeSaturate", "M_PI": "3.14159265359", "M_PI_2": "1.57079632679"]
+                   "texSample2DLod": "kabeLod", "saturate": "kabeSaturate", "M_PI": "3.14159265359",
+                   "M_PI_HALF": "1.57079632679", "M_PI_2": "6.28318530718", "SQRT_2": "1.41421356237", "SQRT_3": "1.73205080756"]
         for type in UniformType.allCases { map[type.msl] = type.rawValue }
         for n in 2...4 { map["CAST\(n)"] = "vec\(n)"; map["CAST\(n)X\(n)"] = "mat\(n)" }
-        source += ["#define kabeMul(a,b) ((a)*(b))", "#define kabeSaturate(x) clamp((x),0.,1.)",
+        source += ["#define kabeMul(a,b) ((b)*(a))", "#define kabeSaturate(x) clamp((x),0.,1.)",
                    "vec4 kabeLod(sampler2D s, vec4 uv) {return textureLod(s, uv.xy, uv.w);}",
                    "vec4 kabeLod(sampler2D s, vec2 uv, float lod) {return textureLod(s, uv, lod);}"]
         if !vert {

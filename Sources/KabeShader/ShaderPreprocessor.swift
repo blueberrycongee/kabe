@@ -50,7 +50,10 @@ public struct ShaderPreprocessor: Sendable {
     }
 
     public func preprocess(source: String, path: String = "shaders/input", combos: [String: Int] = [:]) throws -> PreprocessedShader {
-        var state = Preprocessing(vfs: vfs, overrides: combos, macros: combos.mapValues { Macro([String($0)]) })
+        var macros = combos.mapValues { Macro([String($0)]) }
+        macros["HLSL"] = Macro(["1"])
+        macros["HLSL_SM40"] = Macro(["1"])
+        var state = Preprocessing(vfs: vfs, overrides: combos, macros: macros)
         try state.process(source, VFSPath.normalize(path), stack: [])
         return PreprocessedShader(source: state.output.joined(separator: "\n"), combos: state.combos,
                                   materials: state.materials, requirements: state.requirements)

@@ -164,9 +164,28 @@ final class SceneRenderGraph {
         for effect in layer.effects where effect.visible && effect.alpha > 0 {
             let initial = current, partial = effect.alpha < 1
             var named: [String: any MTLTexture] = [:]
+            var targetSequenceInput: (any MTLTexture)?
+            var retired: [ObjectIdentifier: any MTLTexture] = [:]
+            func retire(_ texture: any MTLTexture) { retired[ObjectIdentifier(texture)] = texture }
+            func sweepRetired() {
+                for (id, texture) in Array(retired) where texture !== current {
+                    give(texture)
+                    retired.removeValue(forKey: id)
+                }
+            }
             for var pass in try assets.effects(effect, layer: layer) {
+                let writesTarget = pass.target?.isEmpty == false
+                if writesTarget, targetSequenceInput == nil { targetSequenceInput = current }
+                let previous = targetSequenceInput ?? current
                 var inputs = [0: SceneTexture(current)]
                 var slots = pass.bindings
+                for stage in ["vert", "frag"] {
+                    guard let sourceText = try? assets.vfs.readString("shaders/\(pass.shader).\(stage)") else { continue }
+                    for (slot, name) in ShaderPreprocessor.scanTextureMetadata(source: sourceText).defaults
+                    where slots[slot] == nil && name.hasPrefix("_rt_") {
+                        slots[slot] = name
+                    }
+                }
                 for (i, value) in pass.textures.enumerated() where slots[i] == nil {
                     if let name = value.text, name.hasPrefix("_rt_") || named[name] != nil { slots[i] = name }
                 }
@@ -176,7 +195,7 @@ final class SceneRenderGraph {
                     if let t = named[name] {
                         texture = t
                     } else if lower == "previous" {
-                        texture = current
+                        texture = previous
                     } else if lower == "original" || lower == "_rt_default" {
                         texture = initial
                     } else if lower.hasPrefix("_rt_imagelayercomposite") {
@@ -196,22 +215,21 @@ final class SceneRenderGraph {
                     height: max(1, Int(Float(source.height) / pass.targetScale)))
                 try draw(pass, to: next, inputs: inputs)
                 if let name = pass.target, !name.isEmpty {
-                    if let old = named.updateValue(next, forKey: name) { give(old) }
-                } else {
-                    if current !== initial { give(current) }
-                    current = next
+                    if let old = named.updateValue(next, forKey: name) { retire(old) }
                 }
+                retire(current)
+                current = next
+                if !writesTarget { targetSequenceInput = nil }
             }
-            named.values.forEach(give)
+            named.values.forEach(retire)
             if partial, current !== initial {
                 let next = try take(width: source.width, height: source.height)
                 try draw(
                     .init(shader: "#mix", constants: ["strength": .number(effect.alpha)]), to: next,
                     inputs: [0: SceneTexture(initial), 1: SceneTexture(current)])
-                give(initial); give(current); current = next
-            } else if current !== initial {
-                give(initial)
+                retire(initial); retire(current); current = next
             }
+            sweepRetired()
         }
         return current
     }

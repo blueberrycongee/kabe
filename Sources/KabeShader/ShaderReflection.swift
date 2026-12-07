@@ -91,15 +91,23 @@ public enum ShaderABI: Sendable {
                                        arrayCount: count, defaultValue: nil, metadata: [:]))
             offset += size
         }
-        for n in ["ModelMatrix", "ViewMatrix", "ProjectionMatrix", "ModelViewProjectionMatrix",
-                  "ModelViewProjectionMatrixInverse", "EffectTextureProjectionMatrix", "EffectTextureProjectionMatrixInverse"] {
+        for n in ["ModelMatrix", "ModelMatrixInverse", "ViewMatrix", "ProjectionMatrix", "ViewProjectionMatrix",
+                  "ModelViewProjectionMatrix", "ModelViewProjectionMatrixInverse",
+                  "EffectModelMatrix", "EffectModelViewProjectionMatrix", "EffectModelViewProjectionMatrixInverse",
+                  "EffectTextureProjectionMatrix", "EffectTextureProjectionMatrixInverse", "LayerModelMatrix"] {
             add("g_" + n, .mat4)
         }
-        for n in ["Time", "Daytime", "FrameTime"] { add("g_" + n, .float) }
-        add("g_Screen", .vec3); add("g_PointerPosition", .vec2); add("g_PointerPositionLast", .vec2)
-        for i in 0..<8 { add("g_Texture\(i)Resolution", .vec4) }
-        for i in 0..<4 { add("g_Texture\(i)Rotation", .vec4) }
-        for i in 0..<4 { add("g_Texture\(i)Translation", .vec2) }
+        add("g_NormalModelMatrix", .mat3)
+        for n in ["Time", "Daytime", "Frametime", "FrameTime"] { add("g_" + n, .float) }
+        add("g_Screen", .vec3); add("g_TexelSize", .vec2); add("g_TexelSizeHalf", .vec2)
+        add("g_PointerPosition", .vec2); add("g_PointerPositionLast", .vec2); add("g_ParallaxPosition", .vec2)
+        for i in 0..<10 {
+            add("g_Texture\(i)Resolution", .vec4)
+            add("g_Texture\(i)Rotation", .vec4)
+            add("g_Texture\(i)Translation", .vec2)
+            add("g_Texture\(i)Texel", .vec4)
+            add("g_Texture\(i)MipMapInfo", .float)
+        }
         for n in [16, 32, 64] {
             for side in ["Left", "Right"] { add("g_AudioSpectrum\(n)\(side)", .float, n) }
         }

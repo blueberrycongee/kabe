@@ -22,7 +22,7 @@ struct ShaderABITests {
         let program = try await compiler.compile(source)
         let state = try await compiler.makeRenderPipeline(for: program, colorPixelFormat: .rgba32Float)
         let pixel = try draw(device, state, program.reflection)
-        #expect(pixel == SIMD4<Float>(0.375, 0.25, 0.75, 1.0))
+        #expect(pixel == SIMD4<Float>(0.375, 0.25, 0.0, 1.0))
     }
 
     private func draw(_ device: any MTLDevice, _ pipeline: any MTLRenderPipelineState,

@@ -21,6 +21,7 @@ struct SceneTexture {
     var videoFrame: VideoFrame?
     var logicalSize: SIMD2<Float>
     var uv = matrix_identity_float3x3
+    var spriteUV = matrix_identity_float3x3
     init(_ texture: any MTLTexture) {
         self.texture = texture
         logicalSize = [Float(texture.width), Float(texture.height)]
@@ -68,6 +69,7 @@ struct AnimatedTexture {
             result.logicalSize = [Float(sprite.gifWidth), Float(sprite.gifHeight)]
         }
         result.uv = f.uvTransform
+        result.spriteUV = f.uvTransform
         return result
     }
 }

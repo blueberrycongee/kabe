@@ -11,8 +11,10 @@ struct SceneFrameUniforms {
     var model = matrix_identity_float4x4, view = matrix_identity_float4x4, projection = matrix_identity_float4x4
 
     private enum FieldKind {
-        case model, view, projection, mvp, mvpInverse, time, dt, daytime, screen, pointer, last
-        case texResolution(Int), texRotation(Int), texTranslation(Int)
+        case model, modelInverse, normalModel, view, projection, viewProjection, mvp, mvpInverse
+        case effectModel, effectMvp, effectMvpInverse, layerModel
+        case time, dt, daytime, screen, texelSize, texelSizeHalf, pointer, last, parallax
+        case texResolution(Int), texRotation(Int), texTranslation(Int), texel(Int), mipMapInfo(Int)
         case audio(count: Int, left: Bool, size: Int)
     }
 
@@ -25,21 +27,33 @@ struct SceneFrameUniforms {
         let kind: FieldKind?
         switch f.name {
         case "g_ModelMatrix": kind = .model
+        case "g_ModelMatrixInverse": kind = .modelInverse
+        case "g_NormalModelMatrix": kind = .normalModel
         case "g_ViewMatrix": kind = .view
         case "g_ProjectionMatrix": kind = .projection
+        case "g_ViewProjectionMatrix": kind = .viewProjection
         case "g_ModelViewProjectionMatrix", "g_EffectTextureProjectionMatrix": kind = .mvp
         case "g_ModelViewProjectionMatrixInverse", "g_EffectTextureProjectionMatrixInverse": kind = .mvpInverse
+        case "g_EffectModelMatrix": kind = .effectModel
+        case "g_EffectModelViewProjectionMatrix": kind = .effectMvp
+        case "g_EffectModelViewProjectionMatrixInverse": kind = .effectMvpInverse
+        case "g_LayerModelMatrix": kind = .layerModel
         case "g_Time": kind = .time
-        case "g_FrameTime": kind = .dt
+        case "g_Frametime", "g_FrameTime": kind = .dt
         case "g_Daytime": kind = .daytime
         case "g_Screen": kind = .screen
+        case "g_TexelSize": kind = .texelSize
+        case "g_TexelSizeHalf": kind = .texelSizeHalf
         case "g_PointerPosition": kind = .pointer
         case "g_PointerPositionLast": kind = .last
+        case "g_ParallaxPosition": kind = .parallax
         default:
             if f.name.hasPrefix("g_Texture"), let i = f.name.dropFirst(9).first?.wholeNumberValue {
                 if f.name.hasSuffix("Resolution") { kind = .texResolution(i) }
                 else if f.name.hasSuffix("Rotation") { kind = .texRotation(i) }
-                else { kind = .texTranslation(i) }
+                else if f.name.hasSuffix("Translation") { kind = .texTranslation(i) }
+                else if f.name.hasSuffix("Texel") { kind = .texel(i) }
+                else { kind = .mipMapInfo(i) }
             } else if let count = f.arrayCount {
                 kind = .audio(count: count, left: f.name.hasSuffix("Left"), size: f.size)
             } else {
@@ -51,32 +65,55 @@ struct SceneFrameUniforms {
 
     func write(into dst: UnsafeMutableRawBufferPointer, textures: [Int: SceneTexture]) {
         guard let base = dst.baseAddress else { return }
-        let mvp = projection * view * model
+        let viewProjection = projection * view
+        let mvp = viewProjection * model
         let mvpInv = mvp.inverse
+        let modelInv = model.inverse
+        let upper = simd_float3x3(
+            SIMD3(model.columns.0.x, model.columns.0.y, model.columns.0.z),
+            SIMD3(model.columns.1.x, model.columns.1.y, model.columns.1.z),
+            SIMD3(model.columns.2.x, model.columns.2.y, model.columns.2.z))
+        let normalModel = upper.inverse.transpose
         @inline(__always) func put<T>(_ value: T, at offset: Int) {
             withUnsafeBytes(of: value) { base.advanced(by: offset).copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
         }
         for slot in Self.compiledFields {
             switch slot.kind {
             case .model: put(model, at: slot.offset)
+            case .modelInverse: put(modelInv, at: slot.offset)
+            case .normalModel: put(normalModel, at: slot.offset)
             case .view: put(view, at: slot.offset)
             case .projection: put(projection, at: slot.offset)
+            case .viewProjection: put(viewProjection, at: slot.offset)
             case .mvp: put(mvp, at: slot.offset)
             case .mvpInverse: put(mvpInv, at: slot.offset)
+            case .effectModel: put(model, at: slot.offset)
+            case .effectMvp: put(mvp, at: slot.offset)
+            case .effectMvpInverse: put(mvpInv, at: slot.offset)
+            case .layerModel: put(model, at: slot.offset)
             case .time: put(time, at: slot.offset)
             case .dt: put(dt, at: slot.offset)
             case .daytime: put(daytime, at: slot.offset)
-            case .screen: put(SIMD3(screen, 1 / screen.x), at: slot.offset)
+            case .screen: put(SIMD3(screen, screen.x / max(screen.y, 0.00001)), at: slot.offset)
+            case .texelSize: put(SIMD2(1 / screen.x, 1 / screen.y), at: slot.offset)
+            case .texelSizeHalf: put(SIMD2(0.5 / screen.x, 0.5 / screen.y), at: slot.offset)
             case .pointer: put(pointer, at: slot.offset)
             case .last: put(last, at: slot.offset)
+            case .parallax: put(SIMD2<Float>(repeating: 0.5), at: slot.offset)
             case .texResolution(let i):
                 put(textures[i]?.resolution ?? .one, at: slot.offset)
             case .texRotation(let i):
-                let uv = textures[i]?.uv ?? matrix_identity_float3x3
-                put(SIMD4(uv[0].x, uv[1].x, uv[0].y, uv[1].y), at: slot.offset)
+                let uv = textures[i]?.spriteUV ?? matrix_identity_float3x3
+                put(SIMD4(uv[0].x, uv[0].y, uv[1].x, uv[1].y), at: slot.offset)
             case .texTranslation(let i):
                 let uv = textures[i]?.uv ?? matrix_identity_float3x3
                 put(SIMD2(uv[2].x, uv[2].y), at: slot.offset)
+            case .texel(let i):
+                let texture = textures[i]?.texture
+                let w = Float(texture?.width ?? 1), h = Float(texture?.height ?? 1)
+                put(SIMD4(1 / w, 1 / h, w, h), at: slot.offset)
+            case .mipMapInfo(let i):
+                put(Float(textures[i]?.texture.mipmapLevelCount ?? 1), at: slot.offset)
             case .audio(let count, let left, let size):
                 let samples: [Float]
                 switch count {
