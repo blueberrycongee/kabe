@@ -14,6 +14,13 @@ internal enum SceneScriptStdlib {
         return Number.isFinite(n) ? n : fallback;
     }
 
+    function _toNumPreservingNaN(v, fallback) {
+        if (v === undefined || v === null) return fallback;
+        var n = Number(v);
+        if (Number.isNaN(n)) return NaN;
+        return Number.isFinite(n) ? n : fallback;
+    }
+
     function _parseVectorString(str) {
         var parts = String(str).trim().split(/[\s,]+/);
         var nums = [];
@@ -46,17 +53,17 @@ internal enum SceneScriptStdlib {
         if (typeof x === 'string') {
             var p = _parseVectorString(x);
             this.x = p.length > 0 ? p[0] : 0;
-            this.y = p.length > 1 ? p[1] : this.x;
+            this.y = p.length > 1 ? p[1] : NaN;
         } else if (x !== null && typeof x === 'object') {
-            this.x = _toNum(x.x !== undefined ? x.x : x.r, 0);
-            this.y = _toNum(x.y !== undefined ? x.y : x.g, 0);
+            this.x = _toNumPreservingNaN(x.x !== undefined ? x.x : x.r, 0);
+            this.y = _toNumPreservingNaN(x.y !== undefined ? x.y : x.g, 0);
         } else if (arguments.length === 1) {
-            var s = _toNum(x, 0);
+            var s = _toNumPreservingNaN(x, 0);
             this.x = s;
             this.y = s;
         } else {
-            this.x = _toNum(x, 0);
-            this.y = _toNum(y, 0);
+            this.x = _toNumPreservingNaN(x, 0);
+            this.y = _toNumPreservingNaN(y, 0);
         }
     }
 
@@ -105,13 +112,28 @@ internal enum SceneScriptStdlib {
     };
     Vec2.prototype.normalize = function() {
         var len = this.length();
-        return len > 0 ? new Vec2(this.x / len, this.y / len) : new Vec2(0, 0);
+        return len > 0 ? new Vec2(this.x / len, this.y / len) : new Vec2(NaN, NaN);
     };
     Vec2.prototype.reflect = function(normal) {
         var nx = _toNum(normal.x, 0);
         var ny = _toNum(normal.y, 0);
         var d = 2 * (this.x * nx + this.y * ny);
         return new Vec2(this.x - d * nx, this.y - d * ny);
+    };
+    Vec2.prototype.clamp = function(min, max) {
+        var minX = typeof min === 'number' ? min : _toNum(min.x, 0);
+        var minY = typeof min === 'number' ? min : _toNum(min.y, 0);
+        var maxX = typeof max === 'number' ? max : _toNum(max.x, 1);
+        var maxY = typeof max === 'number' ? max : _toNum(max.y, 1);
+        return new Vec2(
+            Math.min(Math.max(this.x, minX), maxX),
+            Math.min(Math.max(this.y, minY), maxY)
+        );
+    };
+    Vec2.prototype.step = function(edge) {
+        var ex = typeof edge === 'number' ? edge : _toNum(edge.x, 0);
+        var ey = typeof edge === 'number' ? edge : _toNum(edge.y, 0);
+        return new Vec2(this.x < ex ? 0 : 1, this.y < ey ? 0 : 1);
     };
     Vec2.prototype.smoothStep = function(min, max) {
         var minX = typeof min === 'number' ? min : _toNum(min.x, 0);
@@ -146,12 +168,9 @@ internal enum SceneScriptStdlib {
         return new Vec2(this.x, this.y);
     };
     Vec2.prototype.equals = function(other, epsilon) {
-        if (!other || typeof other !== 'object') return false;
-        if (epsilon !== undefined && epsilon > 0) {
-            return Math.abs(this.x - _toNum(other.x, NaN)) <= epsilon &&
-                   Math.abs(this.y - _toNum(other.y, NaN)) <= epsilon;
-        }
-        return this.x === other.x && this.y === other.y;
+        if (!(other instanceof Vec2)) return false;
+        var eps = epsilon !== undefined ? epsilon : 0.00001;
+        return Math.abs(this.x - other.x) < eps && Math.abs(this.y - other.y) < eps;
     };
     Vec2.prototype.toString = function() {
         return this.x + ' ' + this.y;
@@ -167,22 +186,22 @@ internal enum SceneScriptStdlib {
         if (typeof x === 'string') {
             var p = _parseVectorString(x);
             this.x = p.length > 0 ? p[0] : 0;
-            this.y = p.length > 1 ? p[1] : this.x;
-            this.z = p.length > 2 ? p[2] : (p.length === 1 ? this.x : 0);
+            this.y = p.length > 1 ? p[1] : NaN;
+            this.z = p.length > 2 ? p[2] : NaN;
         } else if (x !== null && typeof x === 'object') {
-            this.x = _toNum(x.x !== undefined ? x.x : x.r, 0);
-            this.y = _toNum(x.y !== undefined ? x.y : x.g, 0);
+            this.x = _toNumPreservingNaN(x.x !== undefined ? x.x : x.r, 0);
+            this.y = _toNumPreservingNaN(x.y !== undefined ? x.y : x.g, 0);
             var fallbackZ = x.z !== undefined ? x.z : x.b;
-            this.z = fallbackZ !== undefined ? _toNum(fallbackZ, 0) : _toNum(y, 0);
+            this.z = fallbackZ !== undefined ? _toNumPreservingNaN(fallbackZ, 0) : _toNumPreservingNaN(y, 0);
         } else if (arguments.length === 1) {
-            var s = _toNum(x, 0);
+            var s = _toNumPreservingNaN(x, 0);
             this.x = s;
             this.y = s;
             this.z = s;
         } else {
-            this.x = _toNum(x, 0);
-            this.y = _toNum(y, 0);
-            this.z = _toNum(z, 0);
+            this.x = _toNumPreservingNaN(x, 0);
+            this.y = _toNumPreservingNaN(y, 0);
+            this.z = _toNumPreservingNaN(z, 0);
         }
     }
 
@@ -209,19 +228,23 @@ internal enum SceneScriptStdlib {
 
     Vec3.prototype.add = function(v) {
         if (typeof v === 'number') return new Vec3(this.x + v, this.y + v, this.z + v);
-        return new Vec3(this.x + _toNum(v.x, 0), this.y + _toNum(v.y, 0), this.z + _toNum(v.z, 0));
+        var hasZ = v && v.z !== undefined;
+        return new Vec3(this.x + _toNum(v.x, 0), this.y + _toNum(v.y, 0), hasZ ? this.z + _toNum(v.z, 0) : this.z);
     };
     Vec3.prototype.subtract = function(v) {
         if (typeof v === 'number') return new Vec3(this.x - v, this.y - v, this.z - v);
-        return new Vec3(this.x - _toNum(v.x, 0), this.y - _toNum(v.y, 0), this.z - _toNum(v.z, 0));
+        var hasZ = v && v.z !== undefined;
+        return new Vec3(this.x - _toNum(v.x, 0), this.y - _toNum(v.y, 0), hasZ ? this.z - _toNum(v.z, 0) : this.z);
     };
     Vec3.prototype.multiply = function(v) {
         if (typeof v === 'number') return new Vec3(this.x * v, this.y * v, this.z * v);
-        return new Vec3(this.x * _toNum(v.x, 0), this.y * _toNum(v.y, 0), this.z * _toNum(v.z, 0));
+        var hasZ = v && v.z !== undefined;
+        return new Vec3(this.x * _toNum(v.x, 1), this.y * _toNum(v.y, 1), hasZ ? this.z * _toNum(v.z, 1) : this.z);
     };
     Vec3.prototype.divide = function(v) {
         if (typeof v === 'number') return new Vec3(this.x / v, this.y / v, this.z / v);
-        return new Vec3(this.x / _toNum(v.x, 1), this.y / _toNum(v.y, 1), this.z / _toNum(v.z, 1));
+        var hasZ = v && v.z !== undefined;
+        return new Vec3(this.x / _toNum(v.x, 1), this.y / _toNum(v.y, 1), hasZ ? this.z / _toNum(v.z, 1) : this.z);
     };
     Vec3.prototype.dot = function(v) {
         return this.x * _toNum(v.x, 0) + this.y * _toNum(v.y, 0) + this.z * _toNum(v.z, 0);
@@ -242,7 +265,7 @@ internal enum SceneScriptStdlib {
     };
     Vec3.prototype.normalize = function() {
         var len = this.length();
-        return len > 0 ? new Vec3(this.x / len, this.y / len, this.z / len) : new Vec3(0, 0, 0);
+        return len > 0 ? new Vec3(this.x / len, this.y / len, this.z / len) : new Vec3(NaN, NaN, NaN);
     };
     Vec3.prototype.reflect = function(normal) {
         var nx = _toNum(normal.x, 0);
@@ -250,6 +273,25 @@ internal enum SceneScriptStdlib {
         var nz = _toNum(normal.z, 0);
         var d = 2 * (this.x * nx + this.y * ny + this.z * nz);
         return new Vec3(this.x - d * nx, this.y - d * ny, this.z - d * nz);
+    };
+    Vec3.prototype.clamp = function(min, max) {
+        var minX = typeof min === 'number' ? min : _toNum(min.x, 0);
+        var minY = typeof min === 'number' ? min : _toNum(min.y, 0);
+        var minZ = typeof min === 'number' ? min : _toNum(min.z, 0);
+        var maxX = typeof max === 'number' ? max : _toNum(max.x, 1);
+        var maxY = typeof max === 'number' ? max : _toNum(max.y, 1);
+        var maxZ = typeof max === 'number' ? max : _toNum(max.z, 1);
+        return new Vec3(
+            Math.min(Math.max(this.x, minX), maxX),
+            Math.min(Math.max(this.y, minY), maxY),
+            Math.min(Math.max(this.z, minZ), maxZ)
+        );
+    };
+    Vec3.prototype.step = function(edge) {
+        var ex = typeof edge === 'number' ? edge : _toNum(edge.x, 0);
+        var ey = typeof edge === 'number' ? edge : _toNum(edge.y, 0);
+        var ez = typeof edge === 'number' ? edge : _toNum(edge.z, 0);
+        return new Vec3(this.x < ex ? 0 : 1, this.y < ey ? 0 : 1, this.z < ez ? 0 : 1);
     };
     Vec3.prototype.smoothStep = function(min, max) {
         var minX = typeof min === 'number' ? min : _toNum(min.x, 0);
@@ -289,13 +331,11 @@ internal enum SceneScriptStdlib {
         return new Vec3(this.x, this.y, this.z);
     };
     Vec3.prototype.equals = function(other, epsilon) {
-        if (!other || typeof other !== 'object') return false;
-        if (epsilon !== undefined && epsilon > 0) {
-            return Math.abs(this.x - _toNum(other.x, NaN)) <= epsilon &&
-                   Math.abs(this.y - _toNum(other.y, NaN)) <= epsilon &&
-                   Math.abs(this.z - _toNum(other.z, NaN)) <= epsilon;
-        }
-        return this.x === other.x && this.y === other.y && this.z === other.z;
+        if (!(other instanceof Vec3)) return false;
+        var eps = epsilon !== undefined ? epsilon : 0.00001;
+        return Math.abs(this.x - other.x) < eps &&
+               Math.abs(this.y - other.y) < eps &&
+               Math.abs(this.z - other.z) < eps;
     };
     Vec3.prototype.toString = function() {
         return this.x + ' ' + this.y + ' ' + this.z;
@@ -680,12 +720,8 @@ internal enum SceneScriptStdlib {
     var RAD_TO_DEG = 180.0 / Math.PI;
 
     var WEMath = {
-        deg2rad: function(deg) {
-            return _toNum(deg, 0) * DEG_TO_RAD;
-        },
-        rad2deg: function(rad) {
-            return _toNum(rad, 0) * RAD_TO_DEG;
-        },
+        deg2rad: DEG_TO_RAD,
+        rad2deg: RAD_TO_DEG,
         smoothStep: function(min, max, value) {
             if (value instanceof Vec2) return value.smoothStep(min, max);
             if (value instanceof Vec3) return value.smoothStep(min, max);
@@ -702,7 +738,7 @@ internal enum SceneScriptStdlib {
         },
         clamp: function(value, min, max) {
             if (value instanceof Vec2 || value instanceof Vec3 || value instanceof Vec4) {
-                return value.max(min).min(max);
+                return typeof value.clamp === 'function' ? value.clamp(min, max) : value.max(min).min(max);
             }
             var v = _toNum(value, 0);
             var lo = _toNum(min, 0);
@@ -812,7 +848,7 @@ internal enum SceneScriptStdlib {
     // =========================================================================
     var WEVector = {
         angleVector2: function(angle) {
-            var a = _toNum(angle, 0);
+            var a = _toNum(angle, 0) * DEG_TO_RAD;
             return new Vec2(Math.cos(a), Math.sin(a));
         },
         vectorAngle2: function(v1, v2) {
@@ -820,9 +856,9 @@ internal enum SceneScriptStdlib {
             var a1 = Math.atan2(_toNum(v1.y, 0), _toNum(v1.x, 0));
             if (v2 && typeof v2 === 'object') {
                 var a2 = Math.atan2(_toNum(v2.y, 0), _toNum(v2.x, 0));
-                return a2 - a1;
+                return (a2 - a1) * RAD_TO_DEG;
             }
-            return a1;
+            return a1 * RAD_TO_DEG;
         }
     };
 
@@ -1132,44 +1168,20 @@ internal enum SceneScriptStdlib {
 
     function _createAudioBuffer(resolution) {
         var res = _normalizeAudioResolution(resolution);
-        var left = new Array(res);
-        var right = new Array(res);
-        var average = new Array(res);
-        for (var i = 0; i < res; i++) {
-            left[i] = 0;
-            right[i] = 0;
-            average[i] = 0;
-        }
         var buf = {
             resolution: res,
-            left: left,
-            right: right,
-            average: average
+            left: new Float32Array(res),
+            right: new Float32Array(res),
+            average: new Float32Array(res)
         };
         _audioBuffers.push(buf);
         bridge.syncAudioBuffer(buf);
         return buf;
     }
 
-    function _updateAudioBuffers(left16, right16, left32, right32, left64, right64) {
+    function _updateAudioBuffers() {
         for (var b = 0; b < _audioBuffers.length; b++) {
-            var buf = _audioBuffers[b];
-            var srcL, srcR;
-            if (buf.resolution === 16) {
-                srcL = left16; srcR = right16;
-            } else if (buf.resolution === 32) {
-                srcL = left32; srcR = right32;
-            } else {
-                srcL = left64; srcR = right64;
-            }
-            var n = buf.resolution;
-            for (var i = 0; i < n; i++) {
-                var l = i < srcL.length ? srcL[i] : 0;
-                var r = i < srcR.length ? srcR[i] : 0;
-                buf.left[i] = l;
-                buf.right[i] = r;
-                buf.average[i] = (l + r) * 0.5;
-            }
+            bridge.syncAudioBuffer(_audioBuffers[b]);
         }
     }
 
@@ -1180,8 +1192,6 @@ internal enum SceneScriptStdlib {
         AUDIO_RESOLUTION_16: 16,
         AUDIO_RESOLUTION_32: 32,
         AUDIO_RESOLUTION_64: 64,
-        get frametime() { return bridge.engineGetFrametime(); },
-        get runtime() { return bridge.engineGetRuntime(); },
         get screenResolution() { return bridge.engineGetScreenResolution(); },
         get canvasSize() { return bridge.engineGetCanvasSize(); },
         get userProperties() { return bridge.engineGetUserProperties(); },
@@ -1214,6 +1224,29 @@ internal enum SceneScriptStdlib {
             bridge.clearTimer(timerId | 0);
         }
     };
+
+    Object.defineProperty(engine, '_frametime', {
+        value: 0,
+        writable: true,
+        enumerable: false,
+        configurable: false
+    });
+    Object.defineProperty(engine, '_runtime', {
+        value: 0,
+        writable: true,
+        enumerable: false,
+        configurable: false
+    });
+    Object.defineProperty(engine, 'frametime', {
+        get: function() { return this._frametime; },
+        enumerable: true,
+        configurable: false
+    });
+    Object.defineProperty(engine, 'runtime', {
+        get: function() { return this._runtime; },
+        enumerable: true,
+        configurable: false
+    });
 
     var input = {
         get cursorWorldPosition() { return bridge.inputGetWorldPosition(); },

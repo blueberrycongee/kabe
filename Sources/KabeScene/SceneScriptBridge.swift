@@ -10,6 +10,7 @@ final class SceneBag: Sendable {
     init(_ fields: SceneFields) { storage = Mutex(State(fields: fields)) }
     var fields: SceneFields { storage.withLock { $0.fields } }
     var revision: UInt64 { storage.withLock { $0.revision } }
+    func snapshot() -> (fields: SceneFields, revision: UInt64) { storage.withLock { ($0.fields, $0.revision) } }
     var topologyRevision: UInt64 { storage.withLock { $0.topologyRevision } }
     subscript(key: String) -> ShaderValue? {
         get { storage.withLock { $0.fields[key] } }
@@ -27,7 +28,13 @@ final class SceneBag: Sendable {
 }
 
 final class SceneEffect: ScriptEffectProxy {
+    private struct PassConstantsCache {
+        var revision: UInt64?
+        var values: SceneFields = [:]
+    }
+
     let bag: SceneBag
+    private let passConstantsCache = Mutex(PassConstantsCache())
     init(_ fields: SceneFields) { bag = SceneBag(fields) }
     var name: String {
         let file = bag.get("file", "") as NSString
@@ -44,8 +51,25 @@ final class SceneEffect: ScriptEffectProxy {
         set { bag["alpha"] = .number(newValue) }
     }
     func getProperty(_ key: String) -> ScriptValue {
-        let value = bag[key] ?? bag.fields.entries("passes").lazy.compactMap { $0["constantshadervalues"]?.fields[key] }.first
-        return value?.scriptVectorOrValue ?? .null
+        if let direct = bag[key] {
+            return direct.scriptVectorOrValue
+        }
+        let snapshot = bag.snapshot()
+        let cached = passConstantsCache.withLock { cache -> ShaderValue? in
+            if cache.revision != snapshot.revision {
+                var indexed = SceneFields()
+                for pass in snapshot.fields.entries("passes") {
+                    guard let constants = pass["constantshadervalues"]?.fields else { continue }
+                    for (constantKey, value) in constants where indexed[constantKey] == nil {
+                        indexed[constantKey] = value
+                    }
+                }
+                cache.values = indexed
+                cache.revision = snapshot.revision
+            }
+            return cache.values[key]
+        }
+        return cached?.scriptVectorOrValue ?? .null
     }
     func setProperty(_ key: String, value: ScriptValue) { bag[key] = ShaderValue(value) }
 }
@@ -79,7 +103,16 @@ final class SceneLayer: ScriptLayerProxy {
     let bag: SceneBag
     let effects: [SceneEffect]
     private let tracks: Mutex<[SceneAnimation]>
+    private let scriptAnimations = Mutex<[any ScriptAnimationProxy]>([])
     var animations: [SceneAnimation] { tracks.withLock { $0 } }
+    func registerScriptAnimation(_ animation: any ScriptAnimationProxy) {
+        scriptAnimations.withLock { animations in
+            let id = ObjectIdentifier(animation)
+            if !animations.contains(where: { ObjectIdentifier($0) == id }) {
+                animations.append(animation)
+            }
+        }
+    }
     func installTracks(_ fields: [SceneFields]) {
         tracks.withLock { if $0.isEmpty { $0 = fields.map(SceneAnimation.init) } }
     }
@@ -152,11 +185,26 @@ final class SceneLayer: ScriptLayerProxy {
     func getEffect(named name: String) -> (any ScriptEffectProxy)? { effects.first { $0.name == name } }
     func getEffect(at index: Int) -> (any ScriptEffectProxy)? { effects.indices.contains(index) ? effects[index] : nil }
     var effectCount: Int { effects.count }
-    func getAnimation(named name: String) -> (any ScriptAnimationProxy)? { animations.first { $0.name == name } }
-    func getAnimation(at index: Int) -> (any ScriptAnimationProxy)? {
-        animations.indices.contains(index) ? animations[index] : nil
+    func getAnimation(named name: String) -> (any ScriptAnimationProxy)? {
+        if let track = animations.first(where: { $0.name == name }) {
+            return track
+        }
+        return scriptAnimations.withLock { $0.first { $0.name == name } }
     }
-    var animationCount: Int { animations.count }
+    func getAnimation(at index: Int) -> (any ScriptAnimationProxy)? {
+        guard index >= 0 else { return nil }
+        let puppetAnimations = animations
+        if index < puppetAnimations.count {
+            return puppetAnimations[index]
+        }
+        return scriptAnimations.withLock { animations in
+            let scriptIndex = index - puppetAnimations.count
+            return animations.indices.contains(scriptIndex) ? animations[scriptIndex] : nil
+        }
+    }
+    var animationCount: Int {
+        animations.count + scriptAnimations.withLock { $0.count }
+    }
     func getTextureAnimation() -> (any ScriptAnimationProxy)? { textureAnimation }
     func getProperty(_ key: String) -> ScriptValue { bag[key]?.scriptValue ?? .null }
     func setProperty(_ key: String, value: ScriptValue) { bag[key] = ShaderValue(value) }
@@ -165,7 +213,7 @@ final class SceneLayer: ScriptLayerProxy {
 /// Only the renderer owns the host/VM. All VM calls (including synchronous callbacks)
 /// run on its frame executor; no proxy or ScriptInstance escapes to an application.
 final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
-    private struct PropertyKeyframeAnimation {
+    private final class PropertyKeyframeAnimation: @unchecked Sendable {
         enum PlaybackMode: String { case single, loop, mirror }
         enum Tangent {
             case vector(x: Double, y: Double)
@@ -184,11 +232,70 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
         let mode: PlaybackMode
         let isBool: Bool
         let isRelative: Bool
-        var isPlaying: Bool
-        var time: Double = 0
-        var baseNumbers: [Double]
+        let name: String
         weak var layer: SceneLayer?
         let write: (ShaderValue) -> Void
+
+        private let lock = NSLock()
+        private var playing: Bool
+        private var playbackTime: Double
+        private var playbackRate: Double
+        private var playbackBlend: Double
+        private var baseNumberStorage: [Double]
+
+        init(
+            channels: [[Keyframe]], fps: Double, length: Double, mode: PlaybackMode,
+            isBool: Bool, isRelative: Bool, name: String, isPlaying: Bool, time: Double,
+            rate: Double, blend: Double, baseNumbers: [Double], layer: SceneLayer?,
+            write: @escaping (ShaderValue) -> Void
+        ) {
+            self.channels = channels
+            self.fps = fps
+            self.length = length
+            self.mode = mode
+            self.isBool = isBool
+            self.isRelative = isRelative
+            self.name = name
+            self.playing = isPlaying
+            self.playbackTime = time
+            self.playbackRate = rate.isFinite ? rate : 1
+            self.playbackBlend = blend.isFinite ? blend : 1
+            self.baseNumberStorage = baseNumbers
+            self.layer = layer
+            self.write = write
+        }
+
+        private func withLock<T>(_ body: () -> T) -> T {
+            lock.lock()
+            defer { lock.unlock() }
+            return body()
+        }
+
+        var isPlaying: Bool { withLock { playing } }
+        var rate: Double {
+            get { withLock { playbackRate } }
+            set { withLock { if newValue.isFinite { playbackRate = newValue } } }
+        }
+        var blend: Double {
+            get { withLock { playbackBlend } }
+            set { withLock { if newValue.isFinite { playbackBlend = newValue } } }
+        }
+        var frameCount: Int { max(0, Int(length.rounded())) }
+        var frame: Double {
+            get { withLock { frame(at: playbackTime) } }
+            set {
+                let value: ShaderValue? = withLock {
+                    playbackTime = max(0, newValue) / fps
+                    guard playing else { return nil }
+                    return evaluatedValueLocked()
+                }
+                if let value { write(value) }
+            }
+        }
+        var baseNumbers: [Double] {
+            get { withLock { baseNumberStorage } }
+            set { withLock { baseNumberStorage = newValue } }
+        }
 
         static func parse(
             envelope: SceneFields, baseValue: ShaderValue, layer: SceneLayer?,
@@ -244,8 +351,11 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
                 mode: mode,
                 isBool: isBool,
                 isRelative: isRelative,
+                name: animationName,
                 isPlaying: isPlaying,
                 time: 0,
+                rate: options.get("rate", 1.0),
+                blend: options.get("blend", 1.0),
                 baseNumbers: baseValue.numbers,
                 layer: layer,
                 write: write)
@@ -264,7 +374,7 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
             return nil
         }
 
-        func frame(at elapsed: Double) -> Double {
+        private func frame(at elapsed: Double) -> Double {
             let rawFrame = max(0, elapsed) * fps
             guard length > 0 else { return 0 }
             switch mode {
@@ -345,12 +455,12 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
             return cubic(p0.y, p1.y, p2.y, p3.y, u)
         }
 
-        func evaluatedValue() -> ShaderValue {
-            let f = frame(at: time)
+        private func evaluatedValueLocked() -> ShaderValue {
+            let f = frame(at: playbackTime)
             let highestAnimated = channels.lastIndex { !$0.isEmpty } ?? 0
-            let count = max(baseNumbers.count, highestAnimated + 1)
+            let count = max(baseNumberStorage.count, highestAnimated + 1)
             var components = (0..<count).map { idx in
-                idx < baseNumbers.count ? baseNumbers[idx] : 0.0
+                idx < baseNumberStorage.count ? baseNumberStorage[idx] : 0.0
             }
             for (idx, keys) in channels.enumerated() where idx < count && !keys.isEmpty {
                 if let val = evaluateChannel(keys, at: f) {
@@ -364,16 +474,96 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
             return .array(components.map(ShaderValue.number))
         }
 
-        func apply() {
-            guard isPlaying else { return }
-            write(evaluatedValue())
+        private func baseOutputValueLocked() -> ShaderValue {
+            if baseNumberStorage.count <= 1 {
+                let v = baseNumberStorage.first ?? 0
+                return isBool ? .bool(v >= 0.5) : .number(v)
+            }
+            return .array(baseNumberStorage.map(ShaderValue.number))
         }
-        mutating func advanceAndApply(_ dt: Double) {
-            guard isPlaying else { return }
-            if dt.isFinite, dt > 0 { time += dt }
-            apply()
+
+        func apply() {
+            let value: ShaderValue? = withLock {
+                guard playing else { return nil }
+                return evaluatedValueLocked()
+            }
+            if let value { write(value) }
+        }
+
+        func advanceAndApply(_ dt: Double) {
+            let value: ShaderValue? = withLock {
+                guard playing else { return nil }
+                if dt.isFinite, dt > 0 { playbackTime += dt * playbackRate }
+                return evaluatedValueLocked()
+            }
+            if let value { write(value) }
+        }
+
+        func play() {
+            let value: ShaderValue = withLock {
+                playing = true
+                return evaluatedValueLocked()
+            }
+            write(value)
+        }
+
+        func pause() {
+            withLock { playing = false }
+        }
+
+        func stop() {
+            let baseValue: ShaderValue = withLock {
+                playing = false
+                playbackTime = 0
+                return baseOutputValueLocked()
+            }
+            write(baseValue)
         }
     }
+
+    private final class PropertyKeyframeAnimationProxy: ScriptAnimationProxy, @unchecked Sendable {
+        let name: String
+        private let lock = NSLock()
+        private var animations: [PropertyKeyframeAnimation]
+
+        init(name: String, animation: PropertyKeyframeAnimation) {
+            self.name = name
+            self.animations = [animation]
+        }
+
+        func add(_ animation: PropertyKeyframeAnimation) {
+            lock.lock()
+            if !animations.contains(where: { $0 === animation }) {
+                animations.append(animation)
+            }
+            lock.unlock()
+        }
+
+        private func snapshot() -> [PropertyKeyframeAnimation] {
+            lock.lock()
+            defer { lock.unlock() }
+            return animations
+        }
+
+        var frame: Double {
+            get { snapshot().first?.frame ?? 0 }
+            set { snapshot().forEach { $0.frame = newValue } }
+        }
+        var frameCount: Int { snapshot().map(\.frameCount).max() ?? 0 }
+        var rate: Double {
+            get { snapshot().first?.rate ?? 1 }
+            set { snapshot().forEach { $0.rate = newValue } }
+        }
+        var blend: Double {
+            get { snapshot().first?.blend ?? 1 }
+            set { snapshot().forEach { $0.blend = newValue } }
+        }
+        var isPlaying: Bool { snapshot().contains { $0.isPlaying } }
+        func play() { snapshot().forEach { $0.play() } }
+        func pause() { snapshot().forEach { $0.pause() } }
+        func stop() { snapshot().forEach { $0.stop() } }
+    }
+
 
     private(set) var layers: [SceneLayer]
     private var runtimeVFS: (any VirtualFileSystem)?
@@ -404,6 +594,7 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
     private(set) var engine: SceneScriptEngine?
     private var updates: [(ScriptInstance, () -> ScriptValue, (ScriptValue) -> Void)] = []
     private var propertyAnimations: [PropertyKeyframeAnimation] = []
+    private var propertyAnimationGroups: [ObjectIdentifier: [String: PropertyKeyframeAnimationProxy]] = [:]
     private var setters: [String: [(ScriptValue) -> Void]] = [:]
 
     init(_ document: SceneDocument, users: [String: UserPropertyValue]) throws {
@@ -434,6 +625,20 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
         }
     }
 
+    private func registerNamedPropertyAnimation(_ animation: PropertyKeyframeAnimation, layer: SceneLayer?) {
+        guard !animation.name.isEmpty, let layer else { return }
+        let layerID = ObjectIdentifier(layer)
+        var groups = propertyAnimationGroups[layerID] ?? [:]
+        if let group = groups[animation.name] {
+            group.add(animation)
+        } else {
+            let group = PropertyKeyframeAnimationProxy(name: animation.name, animation: animation)
+            groups[animation.name] = group
+            layer.registerScriptAnimation(group)
+        }
+        propertyAnimationGroups[layerID] = groups
+    }
+
     func bindScene(vfs: any VirtualFileSystem) throws {
         runtimeVFS = vfs
         try bind(general, vfs: vfs); try bind(camera, vfs: vfs)
@@ -454,11 +659,16 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
                 let bound = try SceneBoundValue<ShaderValue>(raw: raw)
                 write(bound.value)
                 let set: (ScriptValue) -> Void = { if $0 != .null { write(ShaderValue($0)) } }
+                let writeIfChanged: Write = { newValue in
+                    guard read() != newValue else { return }
+                    write(newValue)
+                }
                 if let env = raw.envelope,
                    let anim = PropertyKeyframeAnimation.parse(
-                       envelope: env, baseValue: bound.value, layer: layer, write: write) {
+                       envelope: env, baseValue: bound.value, layer: layer, write: writeIfChanged) {
                     let index = propertyAnimations.count
                     propertyAnimations.append(anim)
+                    registerNamedPropertyAnimation(anim, layer: layer)
                     if let u = bound.user {
                         let condition = bound.userCondition
                         let animSetter: (ScriptValue) -> Void = { [weak self] rawValue in
@@ -523,9 +733,10 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
         }
     }
     func tick(_ dt: Double) {
-        for i in propertyAnimations.indices {
-            guard propertyAnimations[i].layer?.isPlaying ?? true else { continue }
-            propertyAnimations[i].advanceAndApply(dt)
+        for animation in propertyAnimations {
+            guard animation.isPlaying else { continue }
+            guard animation.layer?.isPlaying ?? true else { continue }
+            animation.advanceAndApply(dt)
         }
         engine?.tick(deltaTime: dt)
         for (instance, get, set) in updates {
@@ -570,6 +781,7 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
     func teardown() {
         updates.removeAll()
         propertyAnimations.removeAll()
+        propertyAnimationGroups.removeAll()
         setters.removeAll()
         engine = nil
     }

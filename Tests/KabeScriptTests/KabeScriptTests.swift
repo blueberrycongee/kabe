@@ -340,7 +340,7 @@ final class KabeScriptTests: XCTestCase {
                 v4w: v4a.w,
                 v4DivW: v4Div.w,
                 v4CopyEq: v4Copy.equals(v4a),
-                zeroNormLen: new Vec3(0, 0, 0).normalize().length()
+                zeroNormIsNaN: Number.isNaN(new Vec3(0, 0, 0).normalize().x)
             };
         })()
         """)
@@ -371,7 +371,7 @@ final class KabeScriptTests: XCTestCase {
         XCTAssertEqual(dict["v4w"], .number(0.5))
         XCTAssertEqual(dict["v4DivW"], .number(0.25))
         XCTAssertEqual(dict["v4CopyEq"], .bool(true))
-        XCTAssertEqual(dict["zeroNormLen"], .number(0))
+        XCTAssertEqual(dict["zeroNormIsNaN"], .bool(true))
     }
 
     func testMat4WEMathWEColorAndWEVector() {
@@ -385,8 +385,8 @@ final class KabeScriptTests: XCTestCase {
             const p1 = ts.multiplyVec3(new Vec3(1, 2, 3));
             const p2 = r.multiplyVec3(new Vec3(1, 0, 0));
 
-            const rad = WEMath.deg2rad(180);
-            const deg = WEMath.rad2deg(Math.PI / 2);
+            const rad = 180 * WEMath.deg2rad;
+            const deg = (Math.PI / 2) * WEMath.rad2deg;
             const sm = WEMath.smoothStep(0, 10, 5);
             const mx = WEMath.mix(10, 20, 0.3);
             const cl = WEMath.clamp(15, 0, 10);
@@ -397,7 +397,7 @@ final class KabeScriptTests: XCTestCase {
             const normCol = WEColor.normalizeColor(new Vec3(255, 127.5, 0));
             const expCol = WEColor.expandColor(new Vec3(1, 0.5, 0));
 
-            const av = WEVector.angleVector2(Math.PI / 2);
+            const av = WEVector.angleVector2(90);
             const va = WEVector.vectorAngle2(new Vec2(0, 1));
 
             return {
@@ -454,7 +454,7 @@ final class KabeScriptTests: XCTestCase {
         let av = dict["av"]!.vec2Value!
         XCTAssertEqual(av.x, 0.0, accuracy: 1e-9)
         XCTAssertEqual(av.y, 1.0, accuracy: 1e-9)
-        XCTAssertEqual(dict["va"]?.numberValue ?? 0, .pi / 2, accuracy: 1e-9)
+        XCTAssertEqual(dict["va"]?.numberValue ?? 0, 90.0, accuracy: 1e-9)
     }
 
     func testPropertyBindingScriptAndScopeIsolation() {
@@ -1116,4 +1116,133 @@ final class KabeScriptTests: XCTestCase {
             .string("G:click"),
         ]))
     }
+
+    func testCachedLifecycleHandlesAndUpdateFastPathSkipStaticScripts() {
+        let engine = SceneScriptEngine()
+        let staticScript = engine.loadScript("""
+        'use strict';
+        export function init(value) { return value; }
+        """, id: "staticInitOnly")
+        let updatingScript = engine.loadScript("""
+        'use strict';
+        export function update(value) { return value + 1; }
+        """, id: "updating")
+
+        XCTAssertTrue(staticScript.isValid)
+        XCTAssertFalse(staticScript.hasUpdate)
+        XCTAssertNil(staticScript.updateFn)
+        XCTAssertNotNil(staticScript.initFn)
+        XCTAssertTrue(updatingScript.hasUpdate)
+        XCTAssertNotNil(updatingScript.updateFn)
+        XCTAssertEqual(engine.updateFastPathInstances.map(\.id), ["updating"])
+
+        XCTAssertEqual(staticScript.evaluateUpdate(.number(41)), .number(41))
+        XCTAssertNil(staticScript.evaluateUpdateIfReturned(.number(41)))
+        XCTAssertEqual(updatingScript.evaluateUpdate(.number(41)), .number(42))
+
+        engine.unloadScript(id: "updating")
+        XCTAssertTrue(engine.updateFastPathInstances.isEmpty)
+    }
+
+    func testAudioBuffersReuseTypedBackingStoresAcrossSnapshots() {
+        func snapshot(bassLeft: Float, bassRight: Float) -> AudioSpectrumSnapshot {
+            var silent = AudioSpectrumSnapshot.silent
+            silent.left16[0] = bassLeft
+            silent.right16[0] = bassRight
+            silent.left32[1] = bassLeft
+            silent.right32[1] = bassRight
+            silent.left64[2] = bassLeft
+            silent.right64[2] = bassRight
+            return silent
+        }
+
+        let engine = SceneScriptEngine()
+        let script = engine.loadScript("""
+        'use strict';
+        const audio16 = engine.registerAudioBuffers(engine.AUDIO_RESOLUTION_16);
+        const audio32 = engine.registerAudioBuffers(engine.AUDIO_RESOLUTION_32);
+        const audio64 = engine.registerAudioBuffers(engine.AUDIO_RESOLUTION_64);
+        const left16 = audio16.left;
+        const right32 = audio32.right;
+        const average64 = audio64.average;
+        export function update() {
+            return {
+                same16: left16 === audio16.left,
+                same32: right32 === audio32.right,
+                same64: average64 === audio64.average,
+                typed: audio16.left instanceof Float32Array && audio32.right instanceof Float32Array && audio64.average instanceof Float32Array,
+                lengths: [audio16.left.length, audio32.right.length, audio64.average.length],
+                l: audio16.left[0],
+                r: audio16.right[0],
+                a: audio16.average[0],
+                a32: audio32.average[1],
+                a64: audio64.average[2]
+            };
+        }
+        """, id: "audioReuse")
+        XCTAssertTrue(script.isValid)
+
+        engine.updateAudioSpectrum(snapshot(bassLeft: 0.8, bassRight: 0.4))
+        guard case .object(let first) = script.evaluateUpdate(.null) else {
+            return XCTFail("Expected object")
+        }
+        XCTAssertEqual(first["same16"], .bool(true))
+        XCTAssertEqual(first["same32"], .bool(true))
+        XCTAssertEqual(first["same64"], .bool(true))
+        XCTAssertEqual(first["typed"], .bool(true))
+        XCTAssertEqual(first["lengths"], .array([.number(16), .number(32), .number(64)]))
+        XCTAssertEqual(first["l"]?.numberValue ?? -1, 0.8, accuracy: 1e-6)
+        XCTAssertEqual(first["r"]?.numberValue ?? -1, 0.4, accuracy: 1e-6)
+        XCTAssertEqual(first["a"]?.numberValue ?? -1, 0.6, accuracy: 1e-6)
+        XCTAssertEqual(first["a32"]?.numberValue ?? -1, 0.6, accuracy: 1e-6)
+        XCTAssertEqual(first["a64"]?.numberValue ?? -1, 0.6, accuracy: 1e-6)
+
+        engine.updateAudioSpectrum(snapshot(bassLeft: 0.2, bassRight: 0.0))
+        guard case .object(let second) = script.evaluateUpdate(.null) else {
+            return XCTFail("Expected object")
+        }
+        XCTAssertEqual(second["same16"], .bool(true))
+        XCTAssertEqual(second["same32"], .bool(true))
+        XCTAssertEqual(second["same64"], .bool(true))
+        XCTAssertEqual(second["a"]?.numberValue ?? -1, 0.1, accuracy: 1e-6)
+    }
+
+    func testThisSceneEnumerateLayersAndTextureAnimationAccessors() {
+        let texture = MockAnimationProxy(name: "Texture")
+        let idle = MockAnimationProxy(name: "Idle")
+        let blur = MockEffectProxy(name: "Blur")
+        let first = MockLayerProxy(id: 1, name: "First")
+        let second = MockLayerProxy(
+            id: 2,
+            name: "Second",
+            effects: [blur],
+            animations: [idle],
+            textureAnimation: texture
+        )
+        let host = MockSceneHost(layers: [first, second])
+        let engine = SceneScriptEngine(host: host)
+        let script = engine.loadScript("""
+        'use strict';
+        export function update() {
+            const layers = thisScene.enumerateLayers();
+            return {
+                count: layers.length,
+                names: layers.map(function(layer) { return layer.name; }).join(','),
+                texture: thisLayer.getTextureAnimation().name,
+                animation: thisLayer.getAnimation('Idle').name,
+                effect: thisLayer.getEffect('Blur').name
+            };
+        }
+        """, id: "enumerate", layer: second)
+
+        guard case .object(let result) = script.evaluateUpdate(.null) else {
+            return XCTFail("Expected object")
+        }
+        XCTAssertEqual(result["count"], .number(2))
+        XCTAssertEqual(result["names"], .string("First,Second"))
+        XCTAssertEqual(result["texture"], .string("Texture"))
+        XCTAssertEqual(result["animation"], .string("Idle"))
+        XCTAssertEqual(result["effect"], .string("Blur"))
+    }
+
 }
