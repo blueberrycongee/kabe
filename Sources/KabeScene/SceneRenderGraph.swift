@@ -26,6 +26,7 @@ final class SceneRenderGraph {
     let gpu: SceneGPU
     let assets: SceneResources
     let width, height: Int
+    let colorFormat: MTLPixelFormat
     var globals: SceneFrameUniforms
     private let pool: SceneTargetPool
     private var free: SceneTargetPool.List
@@ -33,10 +34,10 @@ final class SceneRenderGraph {
     private var videoFrames: [ObjectIdentifier: VideoFrame] = [:]
     init(
         commands: any MTLCommandBuffer, gpu: SceneGPU, assets: SceneResources, pool: SceneTargetPool,
-        width: Int, height: Int, globals: SceneFrameUniforms
+        width: Int, height: Int, colorFormat: MTLPixelFormat = .rgba16Float, globals: SceneFrameUniforms
     ) {
         self.commands = commands; self.gpu = gpu; self.assets = assets; self.pool = pool
-        self.width = width; self.height = height; self.globals = globals
+        self.width = width; self.height = height; self.colorFormat = colorFormat; self.globals = globals
         free = pool.acquire(width: width, height: height)
     }
     func finish() {
@@ -53,7 +54,7 @@ final class SceneRenderGraph {
         return try take(width: w, height: h, depth: depth)
     }
     func take(width w: Int, height h: Int, depth: Bool = false) throws -> any MTLTexture {
-        let format: MTLPixelFormat = depth ? .depth32Float : .rgba16Float
+        let format: MTLPixelFormat = depth ? .depth32Float : colorFormat
         if let i = free.firstIndex(where: { $0.width == w && $0.height == h && $0.pixelFormat == format }) {
             return free.remove(at: i)
         }

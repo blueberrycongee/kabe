@@ -336,9 +336,16 @@ public final class SceneScriptEngine: @unchecked Sendable {
         }
     }
 
+    /// Fast check so render loops can skip hit-testing & cursor event allocation when no script listens to pointer input.
+    public var hasAnyCursorListeners: Bool {
+        withLock {
+            orderedInstances.contains { $0.hasCursorEventHandlers }
+        }
+    }
+
     public func dispatchCursorMove(_ event: ScriptCursorEvent) {
         withLock {
-            for instance in orderedInstances {
+            for instance in orderedInstances where instance.hasCursorEventHandlers {
                 instance.cursorMove(event)
             }
         }
@@ -346,7 +353,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchCursorMove(_ event: ScriptCursorEvent, layerID: Int) {
         withLock {
-            for instance in orderedInstances where instance.layerID == layerID {
+            for instance in orderedInstances where instance.layerID == layerID && instance.hasCursorEventHandlers {
                 instance.cursorMove(event)
             }
         }
@@ -362,7 +369,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchCursorDown(_ event: ScriptCursorEvent) {
         withLock {
-            for instance in orderedInstances {
+            for instance in orderedInstances where instance.hasCursorEventHandlers {
                 instance.cursorDown(event)
             }
         }
@@ -370,7 +377,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchCursorDown(_ event: ScriptCursorEvent, layerID: Int) {
         withLock {
-            for instance in orderedInstances where instance.layerID == layerID {
+            for instance in orderedInstances where instance.layerID == layerID && instance.hasCursorEventHandlers {
                 instance.cursorDown(event)
             }
         }
@@ -386,7 +393,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchSceneCursorDown(_ event: ScriptCursorEvent) {
         withLock {
-            for instance in orderedInstances where instance.layerID == nil {
+            for instance in orderedInstances where instance.layerID == nil && instance.hasCursorEventHandlers {
                 instance.cursorDown(event)
             }
         }
@@ -394,7 +401,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchCursorUp(_ event: ScriptCursorEvent) {
         withLock {
-            for instance in orderedInstances {
+            for instance in orderedInstances where instance.hasCursorEventHandlers {
                 instance.cursorUp(event)
             }
         }
@@ -402,7 +409,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchCursorUp(_ event: ScriptCursorEvent, layerID: Int) {
         withLock {
-            for instance in orderedInstances where instance.layerID == layerID {
+            for instance in orderedInstances where instance.layerID == layerID && instance.hasCursorEventHandlers {
                 instance.cursorUp(event)
             }
         }
@@ -418,7 +425,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchSceneCursorUp(_ event: ScriptCursorEvent) {
         withLock {
-            for instance in orderedInstances where instance.layerID == nil {
+            for instance in orderedInstances where instance.layerID == nil && instance.hasCursorEventHandlers {
                 instance.cursorUp(event)
             }
         }
@@ -426,7 +433,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchCursorClick(_ event: ScriptCursorEvent) {
         withLock {
-            for instance in orderedInstances {
+            for instance in orderedInstances where instance.hasCursorEventHandlers {
                 instance.cursorClick(event)
             }
         }
@@ -434,7 +441,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchCursorClick(_ event: ScriptCursorEvent, layerID: Int) {
         withLock {
-            for instance in orderedInstances where instance.layerID == layerID {
+            for instance in orderedInstances where instance.layerID == layerID && instance.hasCursorEventHandlers {
                 instance.cursorClick(event)
             }
         }
@@ -458,7 +465,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchCursorEnter(_ event: ScriptCursorEvent, layerID: Int) {
         withLock {
-            for instance in orderedInstances where instance.layerID == layerID {
+            for instance in orderedInstances where instance.layerID == layerID && instance.hasCursorEventHandlers {
                 instance.cursorEnter(event)
             }
         }
@@ -482,7 +489,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchCursorLeave(_ event: ScriptCursorEvent, layerID: Int) {
         withLock {
-            for instance in orderedInstances where instance.layerID == layerID {
+            for instance in orderedInstances where instance.layerID == layerID && instance.hasCursorEventHandlers {
                 instance.cursorLeave(event)
             }
         }

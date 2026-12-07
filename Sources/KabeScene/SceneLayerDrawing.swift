@@ -65,7 +65,7 @@ extension SceneRenderer {
         if align.contains("top") { offset.y = -size.y / 2 }
         if align.contains("bottom") { offset.y = size.y / 2 }
         let m = world * translation(SIMD3(offset, 0)) * scaling(SIMD3(size / 2, 1))
-        let projectedUV = try gpu.pipeline(pass, format: .rgba16Float, alpha: false, depth: false).reflection.globalUniforms
+        let projectedUV = try gpu.pipeline(pass, format: graph.colorFormat, alpha: false, depth: false).reflection.globalUniforms
         let bakeUV =
             image.uv != matrix_identity_float3x3
             && projectedUV.isDisjoint(with: ["g_Texture0Rotation", "g_Texture0Translation"])
@@ -75,8 +75,15 @@ extension SceneRenderer {
         let local = l.kind != .fullscreen && (!passes.isEmpty || l.effects.contains { $0.visible })
         var surface = source
         if local {
-            let dim = simd_clamp(abs(size) * resolutionScale, SIMD2(repeating: 1), SIMD2(repeating: 16384))
-            surface = try graph.take(width: Int(ceil(dim.x)), height: Int(ceil(dim.y)))
+            var dim = simd_clamp(abs(size) * resolutionScale, SIMD2(repeating: 1), SIMD2(repeating: 16384))
+            // Cap offscreen local effect FBOs proportionally to the active render viewport to avoid
+            // allocating 70MB+ 4K/5K scratch buffers for oversized layers on 1080p/2.5K screens.
+            let maxEdge = Float(max(graph.width, graph.height))
+            let longest = max(dim.x, dim.y)
+            if longest > maxEdge, maxEdge > 0 {
+                dim *= (maxEdge / longest)
+            }
+            surface = try graph.take(width: max(1, Int(ceil(dim.x))), height: max(1, Int(ceil(dim.y))))
         }
         try graph.draw(
             pass, to: surface, inputs: [0: image], vertices: uvBuffer, transform: local || l.kind == .fullscreen ? nil : m)

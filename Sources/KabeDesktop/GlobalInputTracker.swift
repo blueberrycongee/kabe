@@ -86,6 +86,13 @@ public final class GlobalInputTracker {
     private var leftButtonDown = false
     private var rightButtonDown = false
     private var otherButtonDown = false
+    private var lastDispatchedMoveTime: CFTimeInterval = 0
+    private var lastDispatchedMovePoint: CGPoint = .init(x: -10_000, y: -10_000)
+    private var cachedWindows: [WindowSnapshot] = []
+    private var cachedWindowsTime: CFTimeInterval = -1
+    private var workspaceObservers: [any NSObjectProtocol] = []
+    /// Cache TTL for real CGWindowList snapshots to eliminate multi-millisecond WindowServer IPC on clicks/drags.
+    public var windowSnapshotCacheTTL: TimeInterval = 0.25
 
     public init(
         displays: [DisplayDescriptor] = [],
@@ -190,8 +197,24 @@ public final class GlobalInputTracker {
         ) == nil
     }
 
+    public func invalidateWindowSnapshotCache() {
+        cachedWindowsTime = -1
+        cachedWindows.removeAll(keepingCapacity: true)
+    }
+
     public func isPointOnEmptyDesktop(_ globalPoint: CGPoint) -> Bool {
         guard let windowSnapshotProvider else { return true }
+        let useCache = (windowSnapshotProvider is CGWindowSnapshotProvider) && windowSnapshotCacheTTL > 0
+        if useCache {
+            let now = CACurrentMediaTime()
+            if cachedWindowsTime >= 0 && (now - cachedWindowsTime) < windowSnapshotCacheTTL {
+                return Self.isDesktopPoint(globalPoint, windows: cachedWindows)
+            }
+            let fresh = windowSnapshotProvider.snapshotWindows()
+            cachedWindows = fresh
+            cachedWindowsTime = now
+            return Self.isDesktopPoint(globalPoint, windows: fresh)
+        }
         return Self.isDesktopPoint(globalPoint, windows: windowSnapshotProvider.snapshotWindows())
     }
 
@@ -311,18 +334,49 @@ public final class GlobalInputTracker {
             .otherMouseUp,
             .scrollWheel,
         ]
-        if let monitor = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: { event in
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        let invalidateNames: [Notification.Name] = [
+            NSWorkspace.didActivateApplicationNotification,
+            NSWorkspace.didHideApplicationNotification,
+            NSWorkspace.didUnhideApplicationNotification,
+            NSWorkspace.activeSpaceDidChangeNotification,
+        ]
+        for name in invalidateNames {
+            let obs = wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.invalidateWindowSnapshotCache() }
+            }
+            workspaceObservers.append(obs)
+        }
+        if let monitor = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: { [weak self] event in
             let location = NSEvent.mouseLocation
             let kind = GlobalInputTracker.kind(for: event.type)
             let scrollX = event.type == .scrollWheel ? Double(event.scrollingDeltaX) : 0
             let scrollY = event.type == .scrollWheel ? Double(event.scrollingDeltaY) : 0
-            Task { @MainActor [weak self] in
-                self?.processEvent(
+            let dispatchDirect: @MainActor () -> Void = {
+                guard let self else { return }
+                // Coalesce high-polling-rate mouse moves (up to 1000Hz) to 120Hz with 0.5pt deadzone,
+                // while forwarding clicks and releases immediately with zero Task allocation overhead.
+                if kind == .mouseMoved || kind == .mouseDragged {
+                    let now = CACurrentMediaTime()
+                    let dx = abs(location.x - self.lastDispatchedMovePoint.x)
+                    let dy = abs(location.y - self.lastDispatchedMovePoint.y)
+                    if (dx < 0.5 && dy < 0.5) || (now - self.lastDispatchedMoveTime) < (1.0 / 120.0) {
+                        return
+                    }
+                    self.lastDispatchedMoveTime = now
+                    self.lastDispatchedMovePoint = location
+                }
+                self.processEvent(
                     globalPoint: location,
                     kind: kind,
                     scrollDeltaX: scrollX,
                     scrollDeltaY: scrollY
                 )
+            }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { dispatchDirect() }
+            } else {
+                Task { @MainActor in dispatchDirect() }
             }
         }) {
             monitorTokens.append(GlobalEventMonitorToken(monitor: monitor))
@@ -333,6 +387,10 @@ public final class GlobalInputTracker {
     private func removeMonitors() {
         for token in monitorTokens { token.remove() }
         monitorTokens.removeAll()
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for obs in workspaceObservers { wsCenter.removeObserver(obs) }
+        workspaceObservers.removeAll()
+        invalidateWindowSnapshotCache()
         isTracking = false
     }
 

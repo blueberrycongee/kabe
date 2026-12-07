@@ -178,6 +178,7 @@ import simd
         bridge.input = input
         bridge.engine?.setScreenResolution(SIMD2(viewport), canvasSize: SIMD2(camera.canvas))
         if pointerDirty {
+            if let engine = bridge.engine, engine.hasAnyCursorListeners {
             let event = ScriptCursorEvent(worldPosition: input.cursorWorldPosition, screenPosition: input.cursorScreenPosition)
             let hitID = hitTestLayer(atNormalizedPointer: frame.pointer, interactiveOnly: true)?.id
             if hitID != hoveredLayerID {
@@ -208,15 +209,18 @@ import simd
                     pressedLayerID = nil
                 }
             }
+            }
             pointerDirty = false
         }
         bridge.tick(deltaTime)
         if topologyRevision != bridge.layers.reduce(0, { $0 &+ $1.bag.topologyRevision }) { try organizeLayers() }
         if bridge.engine != nil { updateCamera(0) }
         frame.view = camera.view; frame.projection = camera.projection
-        let graph = SceneRenderGraph(
-            commands: commandBuffer, gpu: gpu, assets: assets, pool: pool, width: w, height: h, globals: frame)
         let state = bridge.sceneState(), c = state.clearColor
+        let useHDR = state.bloom || bridge.general.get("hdr", false)
+        let graph = SceneRenderGraph(
+            commands: commandBuffer, gpu: gpu, assets: assets, pool: pool, width: w, height: h,
+            colorFormat: useHDR ? .rgba16Float : .rgba8Unorm, globals: frame)
         var dest = try graph.take()
         try graph.clear(dest, MTLClearColorMake(c.x, c.y, c.z, state.clearEnabled ? 1 : 0))
         var transforms: [Int: simd_float4x4] = [:]
