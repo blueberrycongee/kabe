@@ -9,7 +9,7 @@ import OSLog
 /// engines display-local so one monitor can sleep or mute independently of the others.
 @MainActor
 final class DesktopSceneAudio {
-    private struct Layer {
+    private struct Layer: Sendable {
         let engine: SceneSoundEngine
         let visibility: [SceneBoundValue<Bool>]
         let volume: SceneBoundValue<Float>?
@@ -19,8 +19,29 @@ final class DesktopSceneAudio {
     private var properties: [String: UserPropertyValue]
     private var paused = true
 
+    private init(layers: [Layer], properties: [String: UserPropertyValue]) {
+        self.layers = layers
+        self.properties = properties
+    }
+
+    static func load(
+        document: SceneDocument,
+        vfs: any VirtualFileSystem,
+        properties: [String: UserPropertyValue]
+    ) async throws -> DesktopSceneAudio {
+        let layers = try await Task.detached(priority: .userInitiated) {
+            try Self.buildLayers(document: document, vfs: vfs)
+        }.value
+        return DesktopSceneAudio(layers: layers, properties: properties)
+    }
+
     init(document: SceneDocument, vfs: any VirtualFileSystem, properties: [String: UserPropertyValue]) throws {
         self.properties = properties
+        self.layers = try Self.buildLayers(document: document, vfs: vfs)
+    }
+
+    private nonisolated static func buildLayers(document: SceneDocument, vfs: any VirtualFileSystem) throws -> [Layer] {
+        var result: [Layer] = []
         let byID = Dictionary(uniqueKeysWithValues: document.objects.map { ($0.id, $0) })
         for layer in document.objects where layer.kind == .sound {
             let fields = layer.fields
@@ -55,8 +76,9 @@ final class DesktopSceneAudio {
                 if let flag = try node.fields.bound("visible", as: Bool.self) { visibility.append(flag) }
                 current = node.fields["parent"].flatMap(Int.decodeSceneValue).flatMap { byID[$0] }
             }
-            layers.append(try Layer(engine: engine, visibility: visibility, volume: fields.bound("volume", as: Float.self)))
+            result.append(try Layer(engine: engine, visibility: visibility, volume: fields.bound("volume", as: Float.self)))
         }
+        return result
     }
 
     func setPaused(_ value: Bool) { paused = value; synchronize() }

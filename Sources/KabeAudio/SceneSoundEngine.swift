@@ -245,16 +245,25 @@ public final class SceneSoundEngine: @unchecked Sendable {
 
     public func unloadTrack(id: String) {
         lock.lock()
-        if let track = tracks.removeValue(forKey: id) {
-            track.randomTimer?.cancel()
-            track.player.stop()
-            engine.detach(track.player)
+        let removed = tracks.removeValue(forKey: id)
+        if let removed {
+            removed.randomTimer?.cancel()
+            removed.randomTimer = nil
+            removed.schedulingGeneration &+= 1
         }
-        if tracks.isEmpty, engine.isRunning {
-            engine.stop()
+        let shouldStopEngine = tracks.isEmpty && engine.isRunning
+        if shouldStopEngine {
             updateStateLocked(.stopped)
         }
         lock.unlock()
+
+        if let removed {
+            removed.player.stop()
+            engine.detach(removed.player)
+        }
+        if shouldStopEngine {
+            engine.stop()
+        }
     }
 
     public func play() throws {
@@ -296,15 +305,11 @@ public final class SceneSoundEngine: @unchecked Sendable {
     }
 
     public func pause() {
-        lock.lock()
-        suspendPlaybackLocked(finalState: .paused)
-        lock.unlock()
+        suspendPlayback(finalState: .paused)
     }
 
     public func stop() {
-        lock.lock()
-        suspendPlaybackLocked(finalState: .stopped)
-        lock.unlock()
+        suspendPlayback(finalState: .stopped)
     }
 
     public func setVolume(_ volume: Float, forTrack id: String) {
@@ -333,11 +338,20 @@ public final class SceneSoundEngine: @unchecked Sendable {
         volume: Float
     ) throws {
         lock.lock()
-        if let existing = tracks.removeValue(forKey: id) {
+        let existing = tracks.removeValue(forKey: id)
+        if let existing {
             existing.randomTimer?.cancel()
+            existing.randomTimer = nil
+            existing.schedulingGeneration &+= 1
+        }
+        lock.unlock()
+
+        if let existing {
             existing.player.stop()
             engine.detach(existing.player)
         }
+
+        lock.lock()
         let track = Track(
             id: id,
             buffer: buffer,
@@ -406,13 +420,18 @@ public final class SceneSoundEngine: @unchecked Sendable {
 
     private func scheduleOneShotLocked(_ track: Track, generation: UInt64) {
         let id = track.id
+        let queue = playbackQueue
         if let buffer = track.buffer {
             track.player.scheduleBuffer(buffer, at: nil, options: [], completionCallbackType: .dataPlayedBack) { [weak self] _ in
-                self?.trackDidFinish(id: id, generation: generation)
+                queue.async { [weak self] in
+                    self?.trackDidFinish(id: id, generation: generation)
+                }
             }
         } else if let file = track.file {
             track.player.scheduleFile(file, at: nil, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-                self?.trackDidFinish(id: id, generation: generation)
+                queue.async { [weak self] in
+                    self?.trackDidFinish(id: id, generation: generation)
+                }
             }
         }
         track.player.play()
@@ -450,17 +469,26 @@ public final class SceneSoundEngine: @unchecked Sendable {
         scheduleOneShotLocked(track, generation: track.schedulingGeneration)
     }
 
-    private func suspendPlaybackLocked(finalState: SceneSoundEngineState) {
-        for track in tracks.values {
+    private func suspendPlayback(finalState: SceneSoundEngineState) {
+        lock.lock()
+        let players: [AVAudioPlayerNode] = tracks.values.map { track in
             track.randomTimer?.cancel()
             track.randomTimer = nil
             track.schedulingGeneration &+= 1
-            track.player.stop()
+            return track.player
         }
-        if engine.isRunning {
+        let wasRunning = engine.isRunning
+        updateStateLocked(finalState)
+        lock.unlock()
+
+        // Stop players and AVAudioEngine outside `lock` so synchronous CoreAudio completion
+        // callbacks can never deadlock against `lock`.
+        for player in players {
+            player.stop()
+        }
+        if wasRunning {
             engine.stop()
         }
-        updateStateLocked(finalState)
     }
 
     private func applyVolumesLocked() {

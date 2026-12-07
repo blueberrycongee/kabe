@@ -278,12 +278,33 @@ final class SceneSoundEngineTests: XCTestCase {
         XCTAssertTrue(engine.trackInfos.isEmpty)
     }
 
-    private func makePCM16MonoWAVData() -> Data {
+    func testStreamedLoopingTrackPauseStopUnloadDoesNotDeadlock() throws {
+        // 600,000 frames (> 512,000 threshold) exercises the AVAudioFile streaming path.
+        let engine = SceneSoundEngine()
+        engine.isMuted = true
+        try engine.loadTrack(id: "long", data: makePCM16MonoWAVData(frameCount: 600_000), mode: .loop)
+        XCTAssertEqual(engine.trackInfos.first?.frameCount, 600_000)
+        do {
+            try engine.play()
+            for _ in 0..<8 {
+                engine.pause()
+                try engine.play()
+                engine.stop()
+                try engine.play()
+            }
+            engine.unloadTrack(id: "long")
+            XCTAssertTrue(engine.trackInfos.isEmpty)
+        } catch {
+            throw XCTSkip("Audio output unavailable in this environment: \(error.localizedDescription)")
+        }
+    }
+
+    private func makePCM16MonoWAVData(frameCount: Int = 4_410) -> Data {
         let sampleRate = 44_100
-        let frameCount = sampleRate / 10
         let bytesPerSample = 2
         let dataByteCount = frameCount * bytesPerSample
         var data = Data()
+        data.reserveCapacity(44 + dataByteCount)
         data.append(contentsOf: [0x52, 0x49, 0x46, 0x46])
         data.appendLittleEndian(UInt32(36 + dataByteCount))
         data.append(contentsOf: [0x57, 0x41, 0x56, 0x45])

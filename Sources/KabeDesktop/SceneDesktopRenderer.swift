@@ -79,19 +79,23 @@ public final class SceneDesktopRenderer: NSObject, DesktopSurfaceRenderer, MTKVi
         }
         self.queue = queue
         self.telemetry = telemetry
-        let vfs = try resourceProvider.makeRuntimeVFS(assetsPath: assetsPath)
+        let vfs = try await Task.detached(priority: .userInitiated) {
+            try resourceProvider.makeRuntimeVFS(assetsPath: assetsPath)
+        }.value
+        try Task.checkCancellation()
         let defaults = UserPropertySet(project: project).effectiveValues
         let scene = try await SceneRenderer(vfs: vfs, scenePath: project.file, device: device,
                                             soundEnabled: false, userProperties: defaults)
+        try Task.checkCancellation()
         self.scene = scene
-        audio = try DesktopSceneAudio(document: scene.document, vfs: vfs, properties: defaults)
+        audio = try await DesktopSceneAudio.load(document: scene.document, vfs: vfs, properties: defaults)
         surface = SceneMetalView(frame: CGRect(origin: .zero, size: display.frame.size), device: device)
         super.init()
         surface.isPaused = true
         surface.enableSetNeedsDisplay = false
         surface.autoResizeDrawable = false
         if let metalLayer = surface.layer as? CAMetalLayer {
-            metalLayer.maximumDrawableCount = 2
+            metalLayer.maximumDrawableCount = 3
             metalLayer.allowsNextDrawableTimeout = true
         }
         surface.displayScale = display.backingScaleFactor
@@ -181,7 +185,9 @@ public final class SceneDesktopRenderer: NSObject, DesktopSurfaceRenderer, MTKVi
         guard !surface.isPaused, let scene else { return nil }
         let start = CACurrentMediaTime()
         guard let commands = queue.makeCommandBuffer() else { throw KabeError.metalUnavailable }
-        try scene.render(to: target, commandBuffer: commands, deltaTime: lastFrameTime.map { start - $0 } ?? 0)
+        let rawDT = lastFrameTime.map { start - $0 } ?? 0
+        let clampedDT = min(0.1, max(0, rawDT))
+        try scene.render(to: target, commandBuffer: commands, deltaTime: clampedDT)
         lastFrameTime = start
         if let drawable { commands.present(drawable) }
         let semaphore = signalOnComplete ? inFlightSemaphore : nil

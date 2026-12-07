@@ -159,6 +159,7 @@ public final class KabeAppState {
     private let runtimeBridge: any WallpaperRuntimeBridge
     @ObservationIgnored private var telemetryTask: Task<Void, Never>?
     @ObservationIgnored private var screenObserverTask: Task<Void, Never>?
+    @ObservationIgnored private var activationTasksByDisplay: [String: Task<Void, Never>] = [:]
 
     public init(
         configStore: KabeConfigStore? = try? KabeConfigStore(),
@@ -207,6 +208,7 @@ public final class KabeAppState {
     deinit {
         telemetryTask?.cancel()
         screenObserverTask?.cancel()
+        activationTasksByDisplay.values.forEach { $0.cancel() }
     }
 
     // MARK: - Computed Properties
@@ -454,11 +456,14 @@ public final class KabeAppState {
         }
 
         for screen in targetDisplays {
-            Task { [weak self] in
+            activationTasksByDisplay[screen.id]?.cancel()
+            activationTasksByDisplay[screen.id] = Task { [weak self] in
                 guard let self else { return }
                 await self.runtimeBridge.setPaused(false)
                 do {
+                    try Task.checkCancellation()
                     try await self.runtimeBridge.activateWallpaper(item, onDisplay: screen.id, properties: effectiveProps)
+                    try Task.checkCancellation()
                     self.activeWallpapersByDisplay[screen.id] = ref
                     self.recordRecent(item.id)
                     self.statusMessage = "已应用「\(self.displayTitle(for: item))」"

@@ -293,7 +293,9 @@ final class SceneGPU {
         return SceneProgramKey(shader: pass.shader, combos: effectiveCombos)
     }
 
-    private func source(_ key: SceneProgramKey) throws -> TranspiledShaderProgram {
+    private nonisolated static func transpileSource(
+        _ key: SceneProgramKey, transpiler: ShaderTranspiler, preprocessor: ShaderPreprocessor
+    ) throws -> TranspiledShaderProgram {
         if key.shader == "#puppet" || key.shader == "#lit" {
             let vertex = try preprocessor.preprocess(path: "shaders/generic3d.vert", combos: key.combos)
             if key.shader == "#puppet" {
@@ -323,16 +325,29 @@ final class SceneGPU {
             vertexPath: "shaders/\(key.shader).vert",
             fragmentPath: "shaders/\(key.shader).frag", combos: key.combos)
     }
+
+    private func source(_ key: SceneProgramKey) throws -> TranspiledShaderProgram {
+        try Self.transpileSource(key, transpiler: transpiler, preprocessor: preprocessor)
+    }
     @MainActor func prepare(_ pass: ScenePass) async throws {
         let key = resolvedProgramKey(for: pass)
         guard functions[key] == nil else { return }
         let meta = textureMetadata(for: pass.shader)
-        let p = try await compiler.compile(source(key))
+        let transpiled = try await Self.transpileAsync(key, transpiler: transpiler, preprocessor: preprocessor)
+        try Task.checkCancellation()
+        let p = try await compiler.compile(transpiled)
         functions[key] = Functions(vertex: p.vertexFunction, fragment: p.fragmentFunction, reflection: p.reflection, textureDefaults: meta.defaults)
         let id = Key(program: key, format: MTLPixelFormat.rgba16Float.rawValue, blend: .none, depth: false)
         pipelines[id] = try await Pipeline(
             state: compiler.makeRenderPipeline(for: p, colorPixelFormat: .rgba16Float),
             reflection: p.reflection, textureDefaults: meta.defaults)
+    }
+    private nonisolated static func transpileAsync(
+        _ key: SceneProgramKey, transpiler: ShaderTranspiler, preprocessor: ShaderPreprocessor
+    ) async throws -> TranspiledShaderProgram {
+        try await Task.detached(priority: .userInitiated) {
+            try Self.transpileSource(key, transpiler: transpiler, preprocessor: preprocessor)
+        }.value
     }
     func pipeline(_ pass: ScenePass, format: MTLPixelFormat, alpha: Bool, depth: Bool, blendPreset: BlendPreset? = nil) throws -> Pipeline {
         let blend = blendPreset ?? (alpha ? .alpha : .none)

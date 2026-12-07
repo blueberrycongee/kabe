@@ -42,9 +42,14 @@ import simd
         vfs: any VirtualFileSystem, scenePath: String? = nil, device: any MTLDevice,
         soundEnabled: Bool = true, userProperties: [String: UserPropertyValue] = [:]
     ) async throws {
-        let project = try vfs.exists("project.json") ? WallpaperProject(data: vfs.readData("project.json")) : nil
-        let path = scenePath ?? project?.file ?? "scene.json"
-        document = try SceneDocument(vfs: vfs, path: path)
+        let (project, loadedDocument) = try await Task.detached(priority: .userInitiated) { () -> (WallpaperProject?, SceneDocument) in
+            let project = try vfs.exists("project.json") ? WallpaperProject(data: vfs.readData("project.json")) : nil
+            let path = scenePath ?? project?.file ?? "scene.json"
+            let doc = try SceneDocument(vfs: vfs, path: path)
+            return (project, doc)
+        }.value
+        try Task.checkCancellation()
+        document = loadedDocument
         self.device = device; self.soundEnabled = soundEnabled
         let defaults = project.map { UserPropertySet(project: $0).effectiveValues } ?? [:]
         bridge = try SceneScriptBridge(document, users: defaults.merging(userProperties) { _, new in new })
@@ -56,6 +61,8 @@ import simd
             try await gpu.prepare(.init(shader: name))
         }
         for layer in bridge.layers {
+            try Task.checkCancellation()
+            await Task.yield()
             var material = layer.bag["material"]?.text, fallback = "genericimage2", meshPasses: [ScenePass]? = nil
             var imageDescriptor: SceneFields = [:], imageTexture: String?
             if [.image, .fullscreen, .model].contains(layer.kind) {
