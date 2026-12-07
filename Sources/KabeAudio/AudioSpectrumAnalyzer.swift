@@ -79,6 +79,12 @@ public final class AudioSpectrumAnalyzer: @unchecked Sendable {
     private var smoothedRight32 = [Float](repeating: 0, count: 32)
     private var smoothedLeft64 = [Float](repeating: 0, count: 64)
     private var smoothedRight64 = [Float](repeating: 0, count: 64)
+    private var targetLeft16 = [Float](repeating: 0, count: 16)
+    private var targetRight16 = [Float](repeating: 0, count: 16)
+    private var targetLeft32 = [Float](repeating: 0, count: 32)
+    private var targetRight32 = [Float](repeating: 0, count: 32)
+    private var targetLeft64 = [Float](repeating: 0, count: 64)
+    private var targetRight64 = [Float](repeating: 0, count: 64)
 
     private var currentSnapshot = AudioSpectrumSnapshot.silent
 
@@ -265,13 +271,6 @@ public final class AudioSpectrumAnalyzer: @unchecked Sendable {
         computeFFTMagnitudes(input: &leftWindowed, real: leftReal, imaginary: leftImaginary, output: &leftMagnitudes)
         computeFFTMagnitudes(input: &rightWindowed, real: rightReal, imaginary: rightImaginary, output: &rightMagnitudes)
 
-        var targetLeft16 = [Float](repeating: 0, count: 16)
-        var targetRight16 = [Float](repeating: 0, count: 16)
-        var targetLeft32 = [Float](repeating: 0, count: 32)
-        var targetRight32 = [Float](repeating: 0, count: 32)
-        var targetLeft64 = [Float](repeating: 0, count: 64)
-        var targetRight64 = [Float](repeating: 0, count: 64)
-
         mapMagnitudes(leftMagnitudes, using: map16, into: &targetLeft16)
         mapMagnitudes(rightMagnitudes, using: map16, into: &targetRight16)
         mapMagnitudes(leftMagnitudes, using: map32, into: &targetLeft32)
@@ -303,14 +302,27 @@ public final class AudioSpectrumAnalyzer: @unchecked Sendable {
 
     private func appendStereo(left: UnsafeBufferPointer<Float>, right: UnsafeBufferPointer<Float>) {
         guard let leftBaseAddress = left.baseAddress, let rightBaseAddress = right.baseAddress else { return }
+        let discarded = max(0, left.count - fftSize)
+        if discarded > 0 {
+            writeIndex = (writeIndex + discarded) % fftSize
+        }
+        var remaining = left.count - discarded
+        var sourceOffset = discarded
         leftRing.withUnsafeMutableBufferPointer { leftRingBuffer in
             rightRing.withUnsafeMutableBufferPointer { rightRingBuffer in
                 guard let leftRingBase = leftRingBuffer.baseAddress,
                       let rightRingBase = rightRingBuffer.baseAddress else { return }
-                for index in 0..<left.count {
-                    leftRingBase[writeIndex] = leftBaseAddress[index]
-                    rightRingBase[writeIndex] = rightBaseAddress[index]
-                    writeIndex = (writeIndex + 1) % fftSize
+                while remaining > 0 {
+                    let chunk = min(remaining, fftSize - writeIndex)
+                    memcpy(
+                        leftRingBase.advanced(by: writeIndex), leftBaseAddress.advanced(by: sourceOffset),
+                        chunk * MemoryLayout<Float>.stride)
+                    memcpy(
+                        rightRingBase.advanced(by: writeIndex), rightBaseAddress.advanced(by: sourceOffset),
+                        chunk * MemoryLayout<Float>.stride)
+                    writeIndex = (writeIndex + chunk) % fftSize
+                    sourceOffset += chunk
+                    remaining -= chunk
                 }
             }
         }
@@ -322,13 +334,20 @@ public final class AudioSpectrumAnalyzer: @unchecked Sendable {
         ring.withUnsafeBufferPointer { ringBuffer in
             output.withUnsafeMutableBufferPointer { outputBuffer in
                 guard let ringBase = ringBuffer.baseAddress, let outputBase = outputBuffer.baseAddress else { return }
-                for index in 0..<fftSize {
-                    if index < leadingZeros {
-                        outputBase[index] = 0
-                    } else {
-                        let sourceIndex = (writeIndex + fftSize - validSampleCount + index - leadingZeros) % fftSize
-                        outputBase[index] = ringBase[sourceIndex]
-                    }
+                if leadingZeros > 0 {
+                    memset(outputBase, 0, leadingZeros * MemoryLayout<Float>.stride)
+                }
+                guard validSampleCount > 0 else { return }
+                let oldestIndex = (writeIndex + fftSize - validSampleCount) % fftSize
+                let contiguousCount = min(validSampleCount, fftSize - oldestIndex)
+                memcpy(
+                    outputBase.advanced(by: leadingZeros), ringBase.advanced(by: oldestIndex),
+                    contiguousCount * MemoryLayout<Float>.stride)
+                let wrappedCount = validSampleCount - contiguousCount
+                if wrappedCount > 0 {
+                    memcpy(
+                        outputBase.advanced(by: leadingZeros + contiguousCount), ringBase,
+                        wrappedCount * MemoryLayout<Float>.stride)
                 }
             }
         }
@@ -336,15 +355,17 @@ public final class AudioSpectrumAnalyzer: @unchecked Sendable {
 
     private func measure(_ samples: [Float]) -> (rms: Float, peak: Float) {
         guard validSampleCount > 0 else { return (0, 0) }
-        var sumSquares: Float = 0
+        var rms: Float = 0
         var peak: Float = 0
         let start = fftSize - validSampleCount
-        for index in start..<fftSize {
-            let value = samples[index]
-            sumSquares += value * value
-            peak = max(peak, abs(value))
+        samples.withUnsafeBufferPointer { buffer in
+            guard let baseAddress = buffer.baseAddress else { return }
+            let validBase = baseAddress.advanced(by: start)
+            let count = vDSP_Length(validSampleCount)
+            vDSP_rmsqv(validBase, 1, &rms, count)
+            vDSP_maxmgv(validBase, 1, &peak, count)
         }
-        return (sqrt(sumSquares / Float(validSampleCount)), peak)
+        return (rms, peak)
     }
 
     private func multiplyByWindow(input: [Float], output: inout [Float]) {
@@ -366,28 +387,28 @@ public final class AudioSpectrumAnalyzer: @unchecked Sendable {
         imaginary: UnsafeMutablePointer<Float>,
         output: inout [Float]
     ) {
-        real.initialize(repeating: 0, count: fftSize / 2)
-        imaginary.initialize(repeating: 0, count: fftSize / 2)
+        let halfCount = fftSize / 2
+        vDSP_vclr(real, 1, vDSP_Length(halfCount))
+        vDSP_vclr(imaginary, 1, vDSP_Length(halfCount))
         input.withUnsafeMutableBufferPointer { inputBuffer in
             guard let inputBase = inputBuffer.baseAddress else { return }
-            inputBase.withMemoryRebound(to: DSPComplex.self, capacity: fftSize / 2) { complexInput in
+            inputBase.withMemoryRebound(to: DSPComplex.self, capacity: halfCount) { complexInput in
                 var splitComplex = DSPSplitComplex(realp: real, imagp: imaginary)
-                vDSP_ctoz(complexInput, 2, &splitComplex, 1, vDSP_Length(fftSize / 2))
+                vDSP_ctoz(complexInput, 2, &splitComplex, 1, vDSP_Length(halfCount))
                 vDSP_fft_zrip(fftSetup, &splitComplex, 1, log2FFTSize, FFTDirection(kFFTDirection_Forward))
             }
         }
 
-        output[0] = abs(real[0])
-        output[fftSize / 2] = abs(imaginary[0])
-        for bin in 1..<(fftSize / 2) {
-            let realPart = real[bin]
-            let imaginaryPart = imaginary[bin]
-            output[bin] = sqrt(realPart * realPart + imaginaryPart * imaginaryPart)
-        }
-
-        let scale = 4 / Float(fftSize)
-        for index in 0..<fftMagnitudeCount {
-            output[index] *= scale
+        output.withUnsafeMutableBufferPointer { outputBuffer in
+            guard let outputBase = outputBuffer.baseAddress else { return }
+            outputBase[0] = abs(real[0])
+            outputBase[halfCount] = abs(imaginary[0])
+            if halfCount > 1 {
+                var interiorSpectrum = DSPSplitComplex(realp: real.advanced(by: 1), imagp: imaginary.advanced(by: 1))
+                vDSP_zvabs(&interiorSpectrum, 1, outputBase.advanced(by: 1), 1, vDSP_Length(halfCount - 1))
+            }
+            var scale = 4 / Float(fftSize)
+            vDSP_vsmul(outputBase, 1, &scale, outputBase, 1, vDSP_Length(fftMagnitudeCount))
         }
     }
 

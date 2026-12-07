@@ -137,6 +137,83 @@ struct SceneFrameUniforms {
     }
 }
 
+final class SceneNumericStringCache: @unchecked Sendable {
+    static let shared = SceneNumericStringCache()
+    private static let capacity = 4096
+    private let lock = NSLock()
+    private var values: [String: [Double]] = [:]
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return values.count
+    }
+
+    func numbers(for string: String) -> [Double] {
+        lock.lock()
+        if let cached = values[string] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let parsed = Self.parse(string)
+        lock.lock()
+        if let cached = values[string] {
+            lock.unlock()
+            return cached
+        }
+        if values.count >= Self.capacity {
+            values.removeAll(keepingCapacity: true)
+        }
+        values[string] = parsed
+        lock.unlock()
+        return parsed
+    }
+
+    private static func parse(_ string: String) -> [Double] {
+        var result: [Double] = []
+        var usedContiguousStorage = false
+        string.utf8.withContiguousStorageIfAvailable { buffer in
+            usedContiguousStorage = true
+            var index = 0
+            while index < buffer.count {
+                while index < buffer.count {
+                    let byte = buffer[index]
+                    if byte == 32 || byte == 9 || byte == 10 || byte == 13 || byte == 44 { index += 1 } else { break }
+                }
+                let start = index
+                while index < buffer.count {
+                    let byte = buffer[index]
+                    if byte == 32 || byte == 9 || byte == 10 || byte == 13 || byte == 44 { break }
+                    index += 1
+                }
+                if index > start, let token = String(bytes: buffer[start..<index], encoding: .utf8),
+                   let value = Double(token), value.isFinite {
+                    result.append(value)
+                }
+            }
+        }
+        if !usedContiguousStorage {
+            result = string.split { $0 == " " || $0 == "\t" || $0 == "\n" || $0 == "\r" || $0 == "," }
+                .compactMap { Double($0) }.filter(\.isFinite)
+        }
+        return result
+    }
+}
+
+extension ShaderValue {
+    var cachedSceneNumbers: [Double] {
+        switch base {
+        case .number(let number): return number.isFinite ? [number] : []
+        case .bool(let value): return [value ? 1 : 0]
+        case .string(let string): return SceneNumericStringCache.shared.numbers(for: string)
+        case .array(let values): return values.flatMap(\.cachedSceneNumbers)
+        default: return []
+        }
+    }
+}
+
 func writeMaterialBytes(_ reflection: ShaderReflection, _ constants: SceneFields, into dst: UnsafeMutableRawBufferPointer) {
     guard let base = dst.baseAddress else { return }
     memset(base, 0, min(dst.count, reflection.materialBufferSize))
@@ -152,7 +229,7 @@ func writeMaterialBytes(_ reflection: ShaderReflection, _ constants: SceneFields
             switch raw.base {
             case .number(let x): val = x.isFinite ? x : nil
             case .bool(let b): val = b ? 1 : 0
-            default: val = raw.numbers.first
+            default: val = raw.cachedSceneNumbers.first
             }
             guard let v = val else { continue }
             let bits: UInt32
@@ -166,7 +243,7 @@ func writeMaterialBytes(_ reflection: ShaderReflection, _ constants: SceneFields
             dst.storeBytes(of: bits, toByteOffset: f.offset, as: UInt32.self)
             continue
         }
-        let n = raw.numbers
+        let n = raw.cachedSceneNumbers
         let stride = f.size / count
         for i in 0..<count {
             for col in 0..<columns {
