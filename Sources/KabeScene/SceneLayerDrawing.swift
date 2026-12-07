@@ -220,11 +220,14 @@ extension SceneRenderer {
     private func drawChildParticles(
         bag: SceneBag, layer l: SceneLayer, world: simd_float4x4, cursor: SIMD3<Float>,
         rightAxis: SIMD3<Float>, upAxis: SIMD3<Float>, target: any MTLTexture,
-        load: Bool, direct: Bool, graph: SceneRenderGraph
+        load: Bool, direct: Bool, graph: SceneRenderGraph,
+        parentSystem: SceneParticleSystem? = nil, keyPrefix: String? = nil, depth: Int = 0
     ) throws {
         let children = bag.fields.entries("children")
-        guard !children.isEmpty else { return }
+        guard !children.isEmpty, depth < 6 else { return }
         var hasDrawn = load
+        let parent = parentSystem ?? particles[l.id]
+        let keyRoot = keyPrefix ?? "\(l.id)"
         for (idx, child) in children.enumerated() {
             guard let childPath = child["name"]?.text, !childPath.isEmpty else { continue }
             guard let childBag = try? assets.json(childPath, layer: l) else { continue }
@@ -245,12 +248,12 @@ extension SceneRenderer {
 
             var instances: [(key: String, local: simd_float4x4)] = []
             if type == "static" {
-                instances.append(("\(l.id):\(idx):\(childPath)", baseLocal))
-            } else if let parent = particles[l.id] {
+                instances.append((keyRoot + ":\(idx):\(childPath)", baseLocal))
+            } else if let parent {
                 let wanted: ParticleEventKind? = type == "eventspawn" ? .spawn : type == "eventdeath" ? .death : nil
                 if type == "eventfollow" {
                     // Follow children remain anchored to their parent particle while it is alive.
-                    let prefix = "\(l.id):\(idx):\(childPath):follow:"
+                    let prefix = keyRoot + ":\(idx):\(childPath):follow:"
                     var liveIDs = Set<Int>()
                     for parentParticle in parent.liveParticles {
                         liveIDs.insert(parentParticle.id)
@@ -258,15 +261,15 @@ extension SceneRenderer {
                         childParticles[key]?.eventAnchor = parentParticle.p
                         instances.append((key, baseLocal * translation(parentParticle.p)))
                     }
-                    for key in childParticles.keys where key.hasPrefix(prefix) {
+                    for key in Array(childParticles.keys) where key.hasPrefix(prefix) {
                         let suffix = key.dropFirst(prefix.count)
                         if let id = Int(suffix), !liveIDs.contains(id) { childParticles.removeValue(forKey: key) }
                     }
                 } else if let wanted {
-                    let prefix = "\(l.id):\(idx):\(childPath):\(type):"
+                    let prefix = keyRoot + ":\(idx):\(childPath):\(type):"
                     // Existing event instances are persistent independent subsystems; spawn/death
                     // events only create additional instances in later frames.
-                    for key in childParticles.keys where key.hasPrefix(prefix) {
+                    for key in Array(childParticles.keys) where key.hasPrefix(prefix) {
                         if let anchor = childParticles[key]?.eventAnchor {
                             instances.append((key, baseLocal * translation(anchor)))
                         }
@@ -282,8 +285,16 @@ extension SceneRenderer {
                         childParticles[key] = spawned
                         instances.append((key, baseLocal * translation(event.position)))
                     }
-                    for key in childParticles.keys where key.hasPrefix(prefix) {
-                        if childParticles[key]?.count == 0, childParticles[key]?.hasEmitted == true {
+                    if type == "eventspawn" {
+                        let liveIDs = Set(parent.liveParticles.map(\.id))
+                        for key in Array(childParticles.keys) where key.hasPrefix(prefix) {
+                            let suffix = key.dropFirst(prefix.count)
+                            if let id = Int(suffix) { childParticles[key]?.emissionEnabled = liveIDs.contains(id) }
+                        }
+                    }
+                    for key in Array(childParticles.keys) where key.hasPrefix(prefix) {
+                        if childParticles[key]?.count == 0, childParticles[key]?.hasEmitted == true,
+                           childParticles[key]?.emissionEnabled == false {
                             childParticles.removeValue(forKey: key)
                         }
                     }
@@ -296,10 +307,12 @@ extension SceneRenderer {
                     let seedSuffix = abs(instance.key.hashValue)
                     childParticles[key] = .init(definition: childBag, seed: UInt64(truncatingIfNeeded: l.id &* 31 &+ idx &+ seedSuffix))
                 }
+                childParticles[key]!.setInstanceOverride(l.bag["instanceoverride"]?.fields, revision: l.bag.revision)
                 let childWorld = world * instance.local
                 let cursorLocal4 = instance.local.inverse * SIMD4(cursor, 1)
                 let childCursor = SIMD3(cursorLocal4.x, cursorLocal4.y, cursorLocal4.z)
                 if l.isPlaying { childParticles[key]!.advance(frame.dt, cursor: childCursor, emitter: childWorld, audio: frame.audio) }
+                if type == "eventdeath" { childParticles[key]!.emissionEnabled = false }
                 let childBatches = childParticles[key]!.batches(right: rightAxis, up: upAxis, sequence: childSeq, world: childWorld)
                 for batch in childBatches {
                     let image = childSeq.sprite == nil ? childSeq.sample(elapsed) : childSeq.images[batch.image]
@@ -308,6 +321,11 @@ extension SceneRenderer {
                         transform: childWorld, load: hasDrawn, alpha: !direct, blendPreset: direct ? childBlend : nil)
                     hasDrawn = true
                 }
+                try drawChildParticles(
+                    bag: childBag, layer: l, world: childWorld, cursor: childCursor,
+                    rightAxis: rightAxis, upAxis: upAxis, target: target,
+                    load: hasDrawn, direct: direct, graph: graph,
+                    parentSystem: childParticles[key], keyPrefix: key, depth: depth + 1)
             }
         }
     }

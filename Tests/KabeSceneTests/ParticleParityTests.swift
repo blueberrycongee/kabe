@@ -177,4 +177,35 @@ import simd
         // Two connected segments x three quads each x six vertices per quad.
         #expect(vertices.count == 36)
     }
+    @Test func mapSequenceAroundControlPointPreservesEmitterRadius() throws {
+        var definition = baseParticleDefinition(
+            initializers: [["name": "mapsequencearoundcontrolpoint", "controlpoint": 0, "count": 4]],
+            emitterExtra: ["instantaneous": 4, "distancemin": 10, "distancemax": 10]
+        )
+        definition["maxcount"] = 4
+        var system = SceneParticleSystem(definition: try bag(definition), seed: 31)
+        system.advance(1.0 / 30.0, cursor: .zero, emitter: matrix_identity_float4x4)
+        #expect(system.count == 4)
+        for particle in system.liveParticles {
+            #expect(abs(hypot(particle.p.x, particle.p.y) - 10) < 0.01)
+        }
+    }
+
+    @Test func disabledEventEmissionStopsNewParticlesButExistingParticlesFinishNaturally() throws {
+        var definition = baseParticleDefinition(
+            initializers: [["name": "lifetimerandom", "min": 0.5, "max": 0.5]],
+            emitterExtra: ["rate": 100, "instantaneous": 0]
+        )
+        definition["maxcount"] = 64
+        var system = SceneParticleSystem(definition: try bag(definition), seed: 37)
+        system.advance(0.1, cursor: .zero, emitter: matrix_identity_float4x4)
+        let initialCount = system.count
+        #expect(initialCount > 0)
+        system.emissionEnabled = false
+        system.advance(0.1, cursor: .zero, emitter: matrix_identity_float4x4)
+        #expect(system.count <= initialCount)
+        system.advance(0.6, cursor: .zero, emitter: matrix_identity_float4x4)
+        #expect(system.count == 0)
+    }
+
 }

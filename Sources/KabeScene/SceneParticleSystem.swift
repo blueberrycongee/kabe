@@ -110,6 +110,7 @@ struct SceneParticleSystem {
     private(set) var hasEmitted = false
     /// Local-space anchor used by event child instances. Nil for ordinary/static systems.
     var eventAnchor: SIMD3<Float>?
+    var emissionEnabled = true
     var count: Int { particles.count }
     var liveParticles: [Particle] { particles }
 
@@ -385,7 +386,9 @@ struct SceneParticleSystem {
                 sequenceCursor[key] = (index + 1) % max(1, count)
                 let angle = Float(index) / Float(max(1, count)) * 2 * .pi
                 let center = centers[controlPoint] ?? center
-                particle.p = center + SIMD3(cos(angle), sin(angle), 0)
+                let original = particle.p - center
+                let radius = max(0.0001, hypot(original.x, original.y))
+                particle.p = center + SIMD3(cos(angle) * radius, sin(angle) * radius, original.z)
                 let tangent = SIMD3(-sin(angle), cos(angle), 0), outward = SIMD3(cos(angle), sin(angle), 0)
                 let speed = vector(speedMin, speedMax)
                 particle.v += tangent * speed.x + outward * speed.y + SIMD3(0, 0, speed.z)
@@ -464,7 +467,7 @@ struct SceneParticleSystem {
                 events.append(event(for: particle, kind: .death))
             }
             particles.removeAll { $0.age >= $0.lifetime }
-            for (i, e) in compiledEmitters.enumerated() {
+            for (i, e) in compiledEmitters.enumerated() where emissionEnabled {
                 emitterClocks[i] += h
                 let localTime = emitterClocks[i] - e.delay
                 guard localTime >= 0, e.duration == 0 || localTime <= e.duration else { continue }
@@ -506,20 +509,29 @@ struct SceneParticleSystem {
     /// Camera-facing axes are expressed in emitter-local coordinates.
     struct Batch { let image: Int; var vertices: [KabeShaderVertex] }
 
-    private func frameFor(_ particle: Particle, sequence: AnimatedTexture) -> (image: Int, uv: simd_float3x3) {
-        guard let sprite = sequence.sprite, !sprite.frames.isEmpty else { return (0, sequence.images[0].uv) }
+    private func frameFor(_ particle: Particle, sequence: AnimatedTexture)
+        -> (image: Int, uv: simd_float3x3, nextImage: Int?, nextUV: simd_float3x3?, blend: Float) {
+        guard let sprite = sequence.sprite, !sprite.frames.isEmpty else { return (0, sequence.images[0].uv, nil, nil, 0) }
         let progress = particle.age / max(0.0001, particle.lifetime) * sequenceMultiplier
         let count = sprite.frames.count
-        let index: Int
+        var index = 0, nextIndex: Int? = nil, blend: Float = 0
         switch animationMode {
-        case "randomframe": index = Int(wpeParticleRandom(particle.seed, 0x5eed) * Float(count)) % count
-        case "once": index = min(count - 1, max(0, Int(progress * Float(count))))
+        case "randomframe":
+            index = Int(wpeParticleRandom(particle.seed, 0x5eed) * Float(count)) % count
+        case "once":
+            index = min(count - 1, max(0, Int(progress * Float(count))))
         default:
-            let phase = progress.truncatingRemainder(dividingBy: 1)
-            index = min(count - 1, max(0, Int((phase < 0 ? phase + 1 : phase) * Float(count))))
+            let position = max(0, progress * Float(count))
+            index = Int(position.rounded(.down)) % count
+            nextIndex = (index + 1) % count
+            blend = position - position.rounded(.down)
         }
         let frame = sprite.frames[index]
-        return (frame.imageId, frame.uvTransform)
+        if let nextIndex, !noFrameBlending, blend > 0.0001, animationMode != "once" {
+            let next = sprite.frames[nextIndex]
+            return (frame.imageId, frame.uvTransform, next.imageId, next.uvTransform, blend)
+        }
+        return (frame.imageId, frame.uvTransform, nil, nil, 0)
     }
 
     func batches(right: SIMD3<Float>, up: SIMD3<Float>, sequence: AnimatedTexture, world: simd_float4x4 = matrix_identity_float4x4) -> [Batch] {
@@ -607,9 +619,18 @@ struct SceneParticleSystem {
                     x = perpendicular * halfWidth
                     y = direction * halfTrail
                 }
+                var firstColor = color
+                firstColor.w *= 1 - animated.blend
                 appendProjectedQuad(animated.image, animated.uv,
                                     center - x - y, center + x - y, center + x + y, center - x + y,
-                                    color, color, color, color)
+                                    firstColor, firstColor, firstColor, firstColor)
+                if let nextImage = animated.nextImage, let nextUV = animated.nextUV, nextImage == animated.image {
+                    var nextColor = color
+                    nextColor.w *= animated.blend
+                    appendProjectedQuad(animated.image, nextUV,
+                                        center - x - y, center + x - y, center + x + y, center - x + y,
+                                        nextColor, nextColor, nextColor, nextColor)
+                }
             }
 
             if (mode == "rope" || mode == "ropetrail"), ropeSamples.count > 1 {
