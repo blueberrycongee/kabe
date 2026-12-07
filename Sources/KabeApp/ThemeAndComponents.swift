@@ -3,14 +3,83 @@ import KabeCore
 import SwiftUI
 import UniformTypeIdentifiers
 
+// MARK: - Liquid Glass Helpers
+
+public extension View {
+    @ViewBuilder
+    func kabeGlass<S: InsettableShape>(in shape: S, interactive: Bool = false) -> some View {
+        if #available(macOS 26.0, *) {
+            self.glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
+        } else {
+            self.background(.ultraThinMaterial, in: shape)
+                .overlay(shape.strokeBorder(.white.opacity(0.18), lineWidth: 0.75))
+        }
+    }
+}
+
+public struct KabeGlassContainer<Content: View>: View {
+    private let spacing: CGFloat
+    private let content: Content
+
+    public init(spacing: CGFloat = 12, @ViewBuilder content: () -> Content) {
+        self.spacing = spacing
+        self.content = content()
+    }
+
+    public var body: some View {
+        if #available(macOS 26.0, *) {
+            GlassEffectContainer(spacing: spacing) {
+                content
+            }
+        } else {
+            content
+        }
+    }
+}
+
+public struct KabeAmbientBackground: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    public init() {}
+
+    public var body: some View {
+        ZStack {
+            Color(nsColor: .windowBackgroundColor)
+
+            RadialGradient(
+                colors: [
+                    Color.accentColor.opacity(colorScheme == .dark ? 0.14 : 0.08),
+                    Color.clear,
+                ],
+                center: .topLeading,
+                startRadius: 40,
+                endRadius: 680
+            )
+
+            RadialGradient(
+                colors: [
+                    Color.teal.opacity(colorScheme == .dark ? 0.10 : 0.05),
+                    Color.clear,
+                ],
+                center: .bottomTrailing,
+                startRadius: 60,
+                endRadius: 720
+            )
+        }
+        .ignoresSafeArea()
+    }
+}
+
+// MARK: - Model Display Extensions
+
 extension WallpaperType {
     public var displayName: String {
         switch self {
-        case .scene: return "Scene"
-        case .video: return "Video"
-        case .web: return "Web"
-        case .application: return "App"
-        case .unknown: return "Other"
+        case .scene: return "场景"
+        case .video: return "视频"
+        case .web: return "网页"
+        case .application: return "应用"
+        case .unknown: return "其他"
         }
     }
 
@@ -38,13 +107,13 @@ extension WallpaperType {
 extension PlaybackState {
     public var label: String {
         switch self {
-        case .playing: return "Playing"
-        case .pausedByUser: return "Paused"
-        case .pausedByFullscreen: return "Paused (Fullscreen)"
-        case .pausedByOcclusion: return "Paused (Occluded)"
-        case .pausedByBattery: return "Paused (Low Power)"
-        case .pausedByLockScreen: return "Paused (Locked)"
-        case .stopped: return "Idle"
+        case .playing: return "运行中"
+        case .pausedByUser: return "已暂停"
+        case .pausedByFullscreen: return "全屏暂停"
+        case .pausedByOcclusion: return "遮挡暂停"
+        case .pausedByBattery: return "省电暂停"
+        case .pausedByLockScreen: return "锁屏暂停"
+        case .stopped: return "空闲"
         }
     }
 
@@ -58,41 +127,27 @@ extension PlaybackState {
     }
 }
 
-public struct WallpaperTypeBadge: View {
-    public let type: WallpaperType
-    public var compact: Bool = false
-
-    public var body: some View {
-        Label {
-            Text(type.displayName)
-                .font(compact ? .caption2.weight(.semibold) : .caption.weight(.semibold))
-        } icon: {
-            Image(systemName: type.symbolName)
-                .font(compact ? .caption2 : .caption)
-        }
-        .padding(.horizontal, compact ? 6 : 8)
-        .padding(.vertical, compact ? 3 : 4)
-        .foregroundStyle(type.accentColor)
-        .background(type.accentColor.opacity(0.14), in: Capsule())
-        .overlay(Capsule().strokeBorder(type.accentColor.opacity(0.25), lineWidth: 0.5))
-    }
-}
+// MARK: - Shared UI Components
 
 public struct PlaybackStatusPill: View {
     public let state: PlaybackState
 
+    public init(state: PlaybackState) {
+        self.state = state
+    }
+
     public var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 5) {
             Circle()
                 .fill(state.tintColor)
-                .frame(width: 7, height: 7)
+                .frame(width: 6, height: 6)
             Text(state.label)
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.primary)
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 9)
         .padding(.vertical, 4)
-        .background(.quaternary.opacity(0.65), in: Capsule())
+        .background(.quaternary.opacity(0.55), in: Capsule())
     }
 }
 
@@ -104,6 +159,12 @@ public struct PreviewThumbnailView: View {
     @State private var image: NSImage?
     @State private var didAttemptLoad = false
 
+    public init(url: URL?, type: WallpaperType, maxPixelSize: Int = 560) {
+        self.url = url
+        self.type = type
+        self.maxPixelSize = maxPixelSize
+    }
+
     public var body: some View {
         ZStack {
             if let image {
@@ -114,22 +175,15 @@ public struct PreviewThumbnailView: View {
             } else {
                 LinearGradient(
                     colors: [
-                        type.accentColor.opacity(0.22),
-                        type.accentColor.opacity(0.06),
+                        type.accentColor.opacity(0.24),
+                        type.accentColor.opacity(0.08),
                     ],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 )
-                VStack(spacing: 6) {
-                    Image(systemName: type.symbolName)
-                        .font(.system(size: 26, weight: .light))
-                        .foregroundStyle(type.accentColor.opacity(0.8))
-                    if didAttemptLoad {
-                        Text(type.displayName)
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.secondary)
-                    }
-                }
+                Image(systemName: type.symbolName)
+                    .font(.system(size: 26, weight: .light))
+                    .foregroundStyle(type.accentColor.opacity(didAttemptLoad ? 0.78 : 0.45))
             }
         }
         .clipped()
@@ -152,40 +206,6 @@ public struct PreviewThumbnailView: View {
     }
 }
 
-public struct MetricTileCard: View {
-    public let title: String
-    public let value: String
-    public let subtitle: String
-    public let systemImage: String
-    public var tint: Color = .accentColor
-
-    public var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Label(title, systemImage: systemImage)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-                Spacer()
-            }
-            Text(value)
-                .font(.system(size: 24, weight: .semibold, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(.primary)
-            Text(subtitle)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(tint.opacity(0.16), lineWidth: 1)
-        )
-    }
-}
-
 public struct SteamCMDAssistantSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable var state: KabeAppState
@@ -199,90 +219,64 @@ public struct SteamCMDAssistantSheet: View {
         KabeAppState.steamCMDCommand(for: state.steamCMDInput)
     }
 
+    public init(state: KabeAppState) {
+        self.state = state
+    }
+
     public var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack(spacing: 12) {
-                Image(systemName: "arrow.down.circle.fill")
-                    .font(.title2)
-                    .foregroundStyle(Color.accentColor)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("SteamCMD Workshop Downloader")
-                        .font(.headline)
-                    Text("Download any Wallpaper Engine Workshop item (AppID 431960) without running Windows Steam.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text("SteamCMD 下载")
+                    .font(.headline)
                 Spacer()
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Workshop URL or Item ID")
-                    .font(.subheadline.weight(.medium))
-                TextField("e.g. https://steamcommunity.com/sharedfiles/filedetails/?id=123456789 or 123456789", text: $state.steamCMDInput)
-                    .textFieldStyle(.roundedBorder)
                 if let extractedID {
-                    Label("Detected Workshop ID: \(extractedID)", systemImage: "checkmark.circle.fill")
-                        .font(.caption)
+                    Label(extractedID, systemImage: "checkmark.circle.fill")
+                        .font(.caption.monospacedDigit())
                         .foregroundStyle(.green)
-                } else if !state.steamCMDInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Label("Enter a numeric Workshop ID or Steam Workshop URL", systemImage: "exclamationmark.triangle")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
                 }
             }
 
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("Generated Command")
-                        .font(.subheadline.weight(.medium))
-                    Spacer()
-                    Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(command, forType: .string)
-                        copied = true
-                        Task {
-                            try? await Task.sleep(for: .seconds(1.8))
-                            copied = false
-                        }
-                    } label: {
-                        Label(copied ? "Copied" : "Copy Command", systemImage: copied ? "checkmark" : "doc.on.doc")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                }
+            TextField("输入创意工坊链接或 ID", text: $state.steamCMDInput)
+                .textFieldStyle(.roundedBorder)
 
+            HStack(spacing: 10) {
                 Text(command)
-                    .font(.system(.callout, design: .monospaced))
+                    .font(.system(.caption, design: .monospaced))
                     .textSelection(.enabled)
-                    .padding(12)
+                    .lineLimit(2)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            }
+                    .padding(10)
+                    .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text("After Downloading")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Text("SteamCMD saves items under ~/Library/Application Support/Steam/steamapps/workshop/content/431960/<id> or your SteamCMD steamapps directory. Click Refresh or drag the downloaded folder into Kabe.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(command, forType: .string)
+                    copied = true
+                    Task {
+                        try? await Task.sleep(for: .seconds(1.5))
+                        copied = false
+                    }
+                } label: {
+                    Label(copied ? "已复制" : "复制", systemImage: copied ? "checkmark" : "doc.on.doc")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.regular)
             }
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.background.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
             HStack {
                 Spacer()
-                Button("Done") {
+                Button("完成") {
                     dismiss()
                 }
                 .keyboardShortcut(.defaultAction)
             }
         }
-        .padding(22)
-        .frame(width: 560)
+        .padding(20)
+        .frame(width: 480)
     }
 }
+
+// MARK: - Utilities
 
 public func formatBytes(_ bytes: UInt64) -> String {
     let formatter = ByteCountFormatter()

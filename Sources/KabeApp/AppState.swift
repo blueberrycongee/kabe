@@ -14,17 +14,17 @@ public enum SidebarSection: String, CaseIterable, Identifiable, Sendable {
 
     public var title: String {
         switch self {
-        case .library: return "Library"
-        case .displays: return "Displays"
-        case .performance: return "Engine & Power"
+        case .library: return "壁纸"
+        case .displays: return "显示器"
+        case .performance: return "设置"
         }
     }
 
     public var systemImage: String {
         switch self {
-        case .library: return "square.grid.2x2"
+        case .library: return "photo.on.rectangle.angled"
         case .displays: return "display.2"
-        case .performance: return "gauge.with.dots.needle.33percent"
+        case .performance: return "slider.horizontal.3"
         }
     }
 }
@@ -39,10 +39,10 @@ public enum WallpaperTypeFilter: String, CaseIterable, Identifiable, Sendable {
 
     public var title: String {
         switch self {
-        case .all: return "All"
-        case .scene: return "Scene"
-        case .video: return "Video"
-        case .web: return "Web"
+        case .all: return "全部"
+        case .scene: return "场景"
+        case .video: return "视频"
+        case .web: return "网页"
         }
     }
 
@@ -65,9 +65,9 @@ public enum LibrarySortOrder: String, CaseIterable, Identifiable, Sendable {
 
     public var title: String {
         switch self {
-        case .title: return "Title"
-        case .workshopID: return "Workshop ID"
-        case .sizeDescending: return "Size (Largest)"
+        case .title: return "名称"
+        case .workshopID: return "编号"
+        case .sizeDescending: return "大小"
         }
     }
 }
@@ -347,7 +347,7 @@ public final class KabeAppState {
             self.selectedItemID = items.first(where: { $0.id == firstActive })?.id
         }
         rebuildCurrentPropertySet()
-        statusMessage = "Found \(items.count) wallpaper\(items.count == 1 ? "" : "s")"
+        statusMessage = "已加载 \(items.count) 项壁纸"
     }
 
     public func selectItem(_ item: WorkshopItem?, openInspector: Bool = true) {
@@ -374,7 +374,7 @@ public final class KabeAppState {
                 items.append(singleItem)
             }
             selectItem(singleItem, openInspector: true)
-            statusMessage = "Imported \"\(displayTitle(for: singleItem))\""
+            statusMessage = "已导入「\(displayTitle(for: singleItem))」"
             return
         }
 
@@ -385,9 +385,9 @@ public final class KabeAppState {
             if let first = scanned.first {
                 selectItem(first, openInspector: true)
             }
-            statusMessage = "Added folder with \(scanned.count) wallpaper\(scanned.count == 1 ? "" : "s")"
+            statusMessage = "已导入 \(scanned.count) 项壁纸"
         } else {
-            errorMessage = "No project.json found in \(standardized.lastPathComponent)."
+            errorMessage = "在「\(standardized.lastPathComponent)」中未找到 project.json"
         }
     }
 
@@ -419,7 +419,7 @@ public final class KabeAppState {
         Task { [weak self] in
             await self?.runtimeBridge.updateUserProperties(effective, forWallpaper: item.id, onDisplay: nil)
         }
-        statusMessage = "Reset properties for \"\(displayTitle(for: item))\""
+        statusMessage = "已重置「\(displayTitle(for: item))」属性"
     }
 
     public func applyWallpaper(_ item: WorkshopItem, toDisplay explicitDisplayID: String? = nil) {
@@ -440,7 +440,7 @@ public final class KabeAppState {
         }
 
         guard !targetDisplays.isEmpty else {
-            errorMessage = "No active display detected."
+            errorMessage = "未检测到可用显示器"
             return
         }
 
@@ -461,9 +461,9 @@ public final class KabeAppState {
                     try await self.runtimeBridge.activateWallpaper(item, onDisplay: screen.id, properties: effectiveProps)
                     self.activeWallpapersByDisplay[screen.id] = ref
                     self.recordRecent(item.id)
-                    self.statusMessage = "Applied \"\(self.displayTitle(for: item))\" to \(screen.name)"
+                    self.statusMessage = "已应用「\(self.displayTitle(for: item))」"
                 } catch is CancellationError {} catch {
-                    self.errorMessage = "Could not apply to \(screen.name): \(error.localizedDescription)"
+                    self.errorMessage = "无法应用到 \(screen.name)：\(error.localizedDescription)"
                 }
                 await self.refreshMetrics()
             }
@@ -486,7 +486,7 @@ public final class KabeAppState {
             await self.runtimeBridge.stopAllWallpapers()
             await self.refreshMetrics()
         }
-        statusMessage = "Cleared all display wallpapers"
+        statusMessage = "已清除所有桌面壁纸"
     }
 
     public func togglePaused() {
@@ -578,6 +578,183 @@ public final class KabeAppState {
     public nonisolated static func steamCMDCommand(for input: String) -> String {
         let workshopID = extractWorkshopID(from: input) ?? "<WORKSHOP_ID>"
         return "steamcmd +login anonymous +workshop_download_item 431960 \(workshopID) +quit"
+    }
+
+    // MARK: - Property Label Sanitization
+
+    private nonisolated static let knownPropertyKeyLabels: [String: String] = [
+        "ui_browse_properties_scheme_color": "主题色",
+        "ui_browse_properties_alignment": "对齐方式",
+        "ui_browse_properties_playback_rate": "播放速度",
+        "ui_browse_properties_volume": "音量",
+        "ui_browse_properties_audio_recording": "音频响应",
+        "ui_browse_properties_custom_image": "自定义图片",
+    ]
+
+    private nonisolated static let noisePropertyTokens: [String] = [
+        "made by",
+        "created by",
+        "art by",
+        "artwork by",
+        "animated by",
+        "animation by",
+        "wallpaper by",
+        "music by",
+        "author:",
+        "creator:",
+        "credits",
+        "copyright",
+        "©",
+        "patreon",
+        "ko-fi",
+        "buymeacoffee",
+        "paypal",
+        "donate",
+        "discord.gg",
+        "steamcommunity.com",
+        "twitter.com",
+        "x.com/",
+        "pixiv",
+        "bilibili",
+        "youtube.com",
+        "twitch.tv",
+        "instagram.com",
+        "follow me",
+        "subscribe",
+        "support me",
+    ]
+
+    /// Strips dirty HTML tags/entities and maps Wallpaper Engine internal tokens to clean UI labels.
+    public nonisolated static func cleanPropertyLabel(_ raw: String) -> String {
+        let initialTrimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !initialTrimmed.isEmpty else { return "" }
+
+        if let mapped = knownPropertyKeyLabels[initialTrimmed.lowercased()] {
+            return mapped
+        }
+
+        var text = initialTrimmed
+        // Preserve separation where block/break tags appear before stripping markup.
+        text = text.replacingOccurrences(
+            of: #"(?i)<\s*(br|hr)\s*/?\s*>|</\s*(p|div|li|h[1-6]|tr)\s*>"#,
+            with: " ",
+            options: .regularExpression
+        )
+        // Remove all HTML tags such as <hr>, <h4>, <b>, <a href=...>, <li>, etc.
+        text = text.replacingOccurrences(
+            of: #"<[^>]+>"#,
+            with: "",
+            options: .regularExpression
+        )
+
+        text = decodeHTMLEntities(in: text)
+
+        // Collapse whitespace and trim stray bullet/divider characters at edges.
+        text = text.replacingOccurrences(
+            of: #"\s+"#,
+            with: " ",
+            options: .regularExpression
+        )
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let bulletTrimmed = text.replacingOccurrences(
+            of: #"^[\-\*•·]+\s+"#,
+            with: "",
+            options: .regularExpression
+        )
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if let mapped = knownPropertyKeyLabels[bulletTrimmed.lowercased()] {
+            return mapped
+        }
+        return bulletTrimmed
+    }
+
+    /// Returns true when a Workshop property is pure HTML divider, credit link, or footer noise.
+    public nonisolated static func shouldHideProperty(
+        _ definition: UserProperty,
+        cleanedLabel: String,
+        cleanedValue: String? = nil
+    ) -> Bool {
+        if definition.type == .group {
+            return !containsMeaningfulText(cleanedLabel)
+        }
+
+        guard definition.type == .text && !definition.editable else {
+            return false
+        }
+
+        let rawText = definition.text ?? ""
+        let rawValue: String = {
+            if case .string(let s)? = definition.value { return s }
+            return ""
+        }()
+        let combinedRaw = (rawText + " " + rawValue).lowercased()
+
+        if combinedRaw.contains("<a ") || combinedRaw.contains("href=")
+            || combinedRaw.contains("http://") || combinedRaw.contains("https://") {
+            return true
+        }
+
+        let cleanVal = cleanedValue.map { cleanPropertyLabel($0) } ?? ""
+        if !containsMeaningfulText(cleanedLabel) && !containsMeaningfulText(cleanVal) {
+            return true
+        }
+
+        let combinedClean = (cleanedLabel + " " + cleanVal).lowercased()
+        if noisePropertyTokens.contains(where: { combinedClean.contains($0) }) {
+            return true
+        }
+
+        return false
+    }
+
+    private nonisolated static func containsMeaningfulText(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            CharacterSet.alphanumerics.contains(scalar) || (scalar.value >= 0x4E00 && scalar.value <= 0x9FFF)
+        }
+    }
+
+    private nonisolated static func decodeHTMLEntities(in input: String) -> String {
+        var result = input
+        let namedEntities: [(String, String)] = [
+            ("&nbsp;", " "),
+            ("&amp;", "&"),
+            ("&lt;", "<"),
+            ("&gt;", ">"),
+            ("&quot;", "\""),
+            ("&#39;", "'"),
+            ("&apos;", "'"),
+            ("&ndash;", "–"),
+            ("&mdash;", "—"),
+            ("&bull;", "•"),
+            ("&copy;", "©"),
+        ]
+        for (entity, replacement) in namedEntities {
+            result = result.replacingOccurrences(of: entity, with: replacement, options: .caseInsensitive)
+        }
+
+        // Decode decimal (&#123;) and hex (&#x1A;) numeric entities.
+        guard let regex = try? NSRegularExpression(pattern: #"&#(x?[0-9a-fA-F]+);"#) else {
+            return result
+        }
+        let nsString = result as NSString
+        let matches = regex.matches(in: result, range: NSRange(location: 0, length: nsString.length))
+        for match in matches.reversed() {
+            guard match.numberOfRanges >= 2 else { continue }
+            let token = nsString.substring(with: match.range(at: 1))
+            let codePoint: UInt32?
+            if token.lowercased().hasPrefix("x") {
+                codePoint = UInt32(token.dropFirst(), radix: 16)
+            } else {
+                codePoint = UInt32(token, radix: 10)
+            }
+            if let codePoint, let scalar = UnicodeScalar(codePoint) {
+                let replacement = String(scalar)
+                result = (result as NSString).replacingCharacters(in: match.range, with: replacement)
+            }
+        }
+        return result
     }
 
     // MARK: - Private

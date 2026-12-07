@@ -5,246 +5,181 @@ import SwiftUI
 public struct InspectorView: View {
     @Bindable var state: KabeAppState
 
+    private let cardShape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+
+    public init(state: KabeAppState) {
+        self.state = state
+    }
+
     public var body: some View {
         Group {
             if let item = state.selectedItem {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        headerCard(for: item)
-                        applyActionBar(for: item)
-                        metadataSection(for: item)
-                        propertiesSection(for: item)
+                    VStack(alignment: .leading, spacing: 14) {
+                        headerSection(for: item)
+                        actionRow(for: item)
+                        propertiesSection
                     }
-                    .padding(16)
+                    .padding(14)
                 }
-            } else {
-                ContentUnavailableView(
-                    "No Wallpaper Selected",
-                    systemImage: "sidebar.right",
-                    description: Text("Select a wallpaper from the library to inspect details and customize user properties.")
-                )
             }
         }
-        .background(.background)
+        .frame(width: 310)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .kabeGlass(in: cardShape)
+        .shadow(color: .black.opacity(0.12), radius: 18, y: 6)
     }
 
-    private func headerCard(for item: WorkshopItem) -> some View {
+    private func headerSection(for item: WorkshopItem) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            ZStack(alignment: .bottomLeading) {
-                PreviewThumbnailView(url: item.previewURL, type: item.project.type, maxPixelSize: 720)
-                    .frame(height: 170)
-                    .frame(maxWidth: .infinity)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                HStack(spacing: 6) {
-                    WallpaperTypeBadge(type: item.project.type)
-                    if item.project.general.supportsAudioProcessing {
-                        Label("Audio", systemImage: "waveform")
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .foregroundStyle(.pink)
-                            .background(.ultraThickMaterial, in: Capsule())
-                    }
+            Color.clear
+                .aspectRatio(16.0 / 10.0, contentMode: .fit)
+                .overlay {
+                    PreviewThumbnailView(url: item.previewURL, type: item.project.type, maxPixelSize: 640)
                 }
-                .padding(8)
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(state.displayTitle(for: item))
-                    .font(.headline)
-                    .textSelection(.enabled)
-
-                HStack(spacing: 8) {
-                    if let author = item.project.author, !author.isEmpty {
-                        Text("by \(author)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(alignment: .topTrailing) {
+                    Button {
+                        state.isInspectorPresented = false
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.primary)
+                            .frame(width: 24, height: 24)
                     }
-                    Text("ID #\(item.id)")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text(formatBytes(item.sizeBytes))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
+                    .buttonStyle(.plain)
+                    .kabeGlass(in: Circle(), interactive: true)
+                    .padding(8)
+                    .help("关闭")
                 }
-            }
 
-            if let desc = item.project.description?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
-                Text(desc)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(4)
-                    .textSelection(.enabled)
-            }
-
-            if !item.project.tags.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(item.project.tags, id: \.self) { tag in
-                            Text(tag)
-                                .font(.caption2.weight(.medium))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(.quaternary.opacity(0.6), in: Capsule())
-                        }
-                    }
-                }
-            }
+            Text(state.displayTitle(for: item))
+                .font(.headline)
+                .lineLimit(2)
+                .textSelection(.enabled)
         }
     }
 
-    private func applyActionBar(for item: WorkshopItem) -> some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 8) {
-                Button {
-                    state.applyWallpaper(item, toDisplay: nil)
-                } label: {
-                    Label("Apply to Primary", systemImage: "play.fill")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
+    private func actionRow(for item: WorkshopItem) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                state.applyWallpaper(item, toDisplay: nil)
+            } label: {
+                Text("设为壁纸")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 2)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.regular)
 
-                if state.displays.count > 1 {
-                    Menu {
-                        ForEach(state.displays) { display in
-                            Button {
-                                state.applyWallpaper(item, toDisplay: display.id)
-                            } label: {
-                                Label(
-                                    display.isPrimary ? "\(display.name) (Primary)" : display.name,
-                                    systemImage: "display"
-                                )
-                            }
+            if state.displays.count > 1 {
+                Menu {
+                    ForEach(state.displays) { display in
+                        Button(display.name) {
+                            state.applyWallpaper(item, toDisplay: display.id)
                         }
-                        Divider()
-                        Button("Apply to All Displays") {
-                            for display in state.displays {
-                                state.applyWallpaper(item, toDisplay: display.id)
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "display.2")
                     }
-                    .menuStyle(.borderedButton)
-                    .fixedSize()
-                    .help("Apply to a specific display")
-                }
-
-                Button {
-                    NSWorkspace.shared.activateFileViewerSelecting([item.directoryURL])
+                    Divider()
+                    Button("全部显示器") {
+                        for display in state.displays {
+                            state.applyWallpaper(item, toDisplay: display.id)
+                        }
+                    }
                 } label: {
-                    Image(systemName: "folder")
+                    Image(systemName: "display.2")
+                }
+                .menuStyle(.borderedButton)
+                .fixedSize()
+                .help("应用到显示器")
+            }
+
+            if let propertySet = state.currentPropertySet, !propertySet.definitions.isEmpty {
+                Button {
+                    state.resetSelectedProperties()
+                } label: {
+                    Image(systemName: "arrow.counterclockwise")
                 }
                 .buttonStyle(.bordered)
-                .help("Reveal in Finder")
+                .disabled(propertySet.overrides.isEmpty)
+                .help("重置属性")
             }
-
-            let activeOn = state.assignedDisplays(for: item)
-            if !activeOn.isEmpty {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(.green)
-                        .frame(width: 7, height: 7)
-                    Text("Active on \(activeOn.map(\.name).joined(separator: ", "))")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    Spacer()
-                }
-            }
-        }
-    }
-
-    private func metadataSection(for item: WorkshopItem) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Source")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 4) {
-                GridRow {
-                    Text("Entry File")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text(item.project.file.isEmpty ? "—" : item.project.file)
-                        .font(.caption.monospaced())
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                GridRow {
-                    Text("Directory")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text(item.directoryURL.path(percentEncoded: false))
-                        .font(.caption.monospaced())
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-            }
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.background.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
     }
 
     @ViewBuilder
-    private func propertiesSection(for item: WorkshopItem) -> some View {
+    private var propertiesSection: some View {
         if let propertySet = state.currentPropertySet {
-            let visibleKeys = propertySet.visibleKeys
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("User Properties")
-                        .font(.subheadline.weight(.semibold))
-                    Spacer()
-                    Button("Reset Defaults") {
-                        state.resetSelectedProperties()
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.caption.weight(.medium))
-                    .disabled(propertySet.overrides.isEmpty)
-                }
+            let entries = filteredPropertyEntries(from: propertySet)
+            if !entries.isEmpty {
+                Divider()
+                    .opacity(0.5)
 
-                if propertySet.definitions.isEmpty {
-                    Text("This wallpaper does not expose customizable user properties.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                } else if visibleKeys.isEmpty {
-                    Text("All user properties are currently hidden by condition rules.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                } else {
-                    VStack(alignment: .leading, spacing: 12) {
-                        ForEach(visibleKeys, id: \.self) { key in
-                            if let definition = propertySet.definitions[key] {
-                                DynamicPropertyRow(
-                                    property: definition,
-                                    label: propertySet.localizedText(for: key) ?? definition.text ?? key,
-                                    currentValue: propertySet.value(for: key),
-                                    isModified: propertySet.hasOverride(for: key),
-                                    optionLabel: { option in
-                                        propertySet.localizedOptionLabel(for: option)
-                                    },
-                                    onChange: { newValue in
-                                        state.updateProperty(newValue, for: key)
-                                    }
-                                )
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(entries) { entry in
+                        DynamicPropertyRow(
+                            property: entry.definition,
+                            label: entry.label,
+                            currentValue: propertySet.value(for: entry.key),
+                            isModified: propertySet.hasOverride(for: entry.key),
+                            optionLabel: { option in
+                                KabeAppState.cleanPropertyLabel(propertySet.localizedOptionLabel(for: option))
+                            },
+                            onChange: { newValue in
+                                state.updateProperty(newValue, for: entry.key)
                             }
-                        }
+                        )
                     }
-                    .padding(12)
-                    .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
+            } else if !propertySet.definitions.isEmpty {
+                Text("无可调属性")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 8)
             }
         }
     }
+
+    private func filteredPropertyEntries(from propertySet: UserPropertySet) -> [CleanedPropertyEntry] {
+        var rawEntries: [CleanedPropertyEntry] = []
+        for key in propertySet.visibleKeys {
+            guard let definition = propertySet.definitions[key] else { continue }
+            let rawLabel = propertySet.localizedText(for: key) ?? definition.text ?? key
+            let cleanedLabel = KabeAppState.cleanPropertyLabel(rawLabel)
+            let stringValue: String? = {
+                if case .string(let s)? = propertySet.value(for: key) { return s }
+                return nil
+            }()
+            if KabeAppState.shouldHideProperty(definition, cleanedLabel: cleanedLabel, cleanedValue: stringValue) {
+                continue
+            }
+            let effectiveLabel = cleanedLabel.isEmpty ? key : cleanedLabel
+            rawEntries.append(CleanedPropertyEntry(key: key, definition: definition, label: effectiveLabel))
+        }
+
+        // Drop empty group headers (groups with no following non-group property before the next group/end).
+        var result: [CleanedPropertyEntry] = []
+        for (index, entry) in rawEntries.enumerated() {
+            if entry.definition.type == .group {
+                let hasChildren = rawEntries[(index + 1)...].prefix(while: { $0.definition.type != .group }).isEmpty == false
+                if hasChildren {
+                    result.append(entry)
+                }
+            } else {
+                result.append(entry)
+            }
+        }
+        return result
+    }
+}
+
+private struct CleanedPropertyEntry: Identifiable {
+    let key: String
+    let definition: UserProperty
+    let label: String
+
+    var id: String { key }
 }
 
 private struct DynamicPropertyRow: View {
@@ -258,14 +193,10 @@ private struct DynamicPropertyRow: View {
     var body: some View {
         switch property.type {
         case .group:
-            VStack(alignment: .leading, spacing: 4) {
-                Divider()
-                    .padding(.top, 4)
-                Text(label)
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.secondary)
-                    .textCase(.uppercase)
-            }
+            Text(label)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.top, 4)
 
         case .bool:
             let boolVal: Bool = {
@@ -276,13 +207,7 @@ private struct DynamicPropertyRow: View {
                 get: { boolVal },
                 set: { onChange(.bool($0)) }
             )) {
-                HStack(spacing: 6) {
-                    Text(label)
-                        .font(.subheadline)
-                    if isModified {
-                        modifiedDot
-                    }
-                }
+                propertyTitle
             }
             .toggleStyle(.switch)
             .controlSize(.small)
@@ -304,13 +229,7 @@ private struct DynamicPropertyRow: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
-                    HStack(spacing: 6) {
-                        Text(label)
-                            .font(.subheadline)
-                        if isModified {
-                            modifiedDot
-                        }
-                    }
+                    propertyTitle
                     Spacer()
                     Text(String(format: "%.\(precision)f", clamped))
                         .font(.caption.monospacedDigit())
@@ -326,6 +245,7 @@ private struct DynamicPropertyRow: View {
                         in: minVal...maxVal,
                         step: step
                     )
+                    .controlSize(.small)
                 } else {
                     Slider(
                         value: Binding(
@@ -334,6 +254,7 @@ private struct DynamicPropertyRow: View {
                         ),
                         in: minVal...maxVal
                     )
+                    .controlSize(.small)
                 }
             }
 
@@ -345,17 +266,8 @@ private struct DynamicPropertyRow: View {
                 return (1, 1, 1)
             }()
             HStack {
-                HStack(spacing: 6) {
-                    Text(label)
-                        .font(.subheadline)
-                    if isModified {
-                        modifiedDot
-                    }
-                }
+                propertyTitle
                 Spacer()
-                Text(hexString(r: rgb.r, g: rgb.g, b: rgb.b))
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
                 ColorPicker(
                     "",
                     selection: Binding(
@@ -383,19 +295,10 @@ private struct DynamicPropertyRow: View {
                 }
                 return 0
             }()
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text(label)
-                        .font(.subheadline)
-                    if isModified {
-                        modifiedDot
-                    }
-                }
-                if options.isEmpty {
-                    Text("No options defined")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
+            if !options.isEmpty {
+                HStack(spacing: 10) {
+                    propertyTitle
+                    Spacer()
                     Picker(
                         label,
                         selection: Binding(
@@ -407,32 +310,33 @@ private struct DynamicPropertyRow: View {
                         )
                     ) {
                         ForEach(Array(options.enumerated()), id: \.offset) { index, option in
-                            Text(optionLabel(option)).tag(index)
+                            let text = optionLabel(option)
+                            Text(text.isEmpty ? "\(index + 1)" : text).tag(index)
                         }
                     }
                     .labelsHidden()
                     .pickerStyle(.menu)
+                    .controlSize(.small)
                 }
             }
 
         case .text, .textinput:
             let textVal: String = {
-                if case .string(let s)? = currentValue { return s }
+                if case .string(let s)? = currentValue { return KabeAppState.cleanPropertyLabel(s) }
                 return ""
             }()
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text(label)
-                        .font(.subheadline)
-                    if isModified {
-                        modifiedDot
-                    }
-                }
-                if property.type == .text && !property.editable {
+            if property.type == .text && !property.editable {
+                HStack {
+                    propertyTitle
+                    Spacer()
                     Text(textVal.isEmpty ? "—" : textVal)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                } else {
+                        .lineLimit(1)
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 4) {
+                    propertyTitle
                     TextField(
                         label,
                         text: Binding(
@@ -441,6 +345,7 @@ private struct DynamicPropertyRow: View {
                         )
                     )
                     .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
                 }
             }
 
@@ -457,47 +362,38 @@ private struct DynamicPropertyRow: View {
                     .map { $0.replacingOccurrences(of: "*.", with: "").trimmingCharacters(in: .whitespacesAndNewlines) }
                     .filter { !$0.isEmpty && $0 != "*" }
             }()
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text(label)
-                        .font(.subheadline)
-                    if isModified {
-                        modifiedDot
+            HStack(spacing: 8) {
+                propertyTitle
+                Spacer()
+
+                if !pathVal.isEmpty {
+                    Text(URL(fileURLWithPath: pathVal).lastPathComponent)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                Button("选择…") {
+                    if let url = openFolderPanel(
+                        title: label,
+                        canChooseFiles: !isDir,
+                        canChooseDirectories: isDir,
+                        allowedExtensions: extensions
+                    ) {
+                        onChange(.string(url.path(percentEncoded: false)))
                     }
                 }
-                HStack(spacing: 6) {
-                    Text(pathVal.isEmpty ? (isDir ? "No folder chosen" : "No file chosen") : pathVal)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(pathVal.isEmpty ? .tertiary : .secondary)
-                        .lineLimit(1)
-                        .truncationMode(.head)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .controlSize(.small)
 
-                    Button("Choose…") {
-                        if let url = openFolderPanel(
-                            title: "Select \(label)",
-                            canChooseFiles: !isDir,
-                            canChooseDirectories: isDir,
-                            allowedExtensions: extensions
-                        ) {
-                            onChange(.string(url.path(percentEncoded: false)))
-                        }
+                if !pathVal.isEmpty {
+                    Button {
+                        onChange(.string(""))
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
                     }
-                    .controlSize(.small)
-
-                    if !pathVal.isEmpty {
-                        Button {
-                            onChange(.string(""))
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .help("Clear path")
-                    }
+                    .buttonStyle(.plain)
                 }
             }
 
@@ -506,33 +402,31 @@ private struct DynamicPropertyRow: View {
                 switch currentValue {
                 case .string(let s): return s
                 case .number(let n): return String(n)
-                case .bool(let b): return b ? "true" : "false"
-                case .color(let r, let g, let b): return hexString(r: r, g: g, b: b)
+                case .bool(let b): return b ? "是" : "否"
+                case .color(let r, let g, let b): return String(format: "#%02X%02X%02X", Int(r * 255), Int(g * 255), Int(b * 255))
                 case nil: return "—"
                 }
             }()
             HStack {
-                Text(label)
-                    .font(.subheadline)
+                propertyTitle
                 Spacer()
                 Text(displayVal)
-                    .font(.caption.monospaced())
+                    .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
         }
     }
 
-    private var modifiedDot: some View {
-        Circle()
-            .fill(Color.accentColor)
-            .frame(width: 6, height: 6)
-            .help("Modified from default")
-    }
-
-    private func hexString(r: Double, g: Double, b: Double) -> String {
-        let ri = Int((min(max(r, 0), 1) * 255).rounded())
-        let gi = Int((min(max(g, 0), 1) * 255).rounded())
-        let bi = Int((min(max(b, 0), 1) * 255).rounded())
-        return String(format: "#%02X%02X%02X", ri, gi, bi)
+    private var propertyTitle: some View {
+        HStack(spacing: 5) {
+            Text(label)
+                .font(.subheadline)
+                .lineLimit(1)
+            if isModified {
+                Circle()
+                    .fill(Color.accentColor)
+                    .frame(width: 5, height: 5)
+            }
+        }
     }
 }
