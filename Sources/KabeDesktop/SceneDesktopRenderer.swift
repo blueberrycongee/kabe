@@ -91,7 +91,7 @@ public final class SceneDesktopRenderer: NSObject, DesktopSurfaceRenderer, MTKVi
         surface.enableSetNeedsDisplay = false
         surface.autoResizeDrawable = false
         if let metalLayer = surface.layer as? CAMetalLayer {
-            metalLayer.maximumDrawableCount = 3
+            metalLayer.maximumDrawableCount = 2
             metalLayer.allowsNextDrawableTimeout = true
         }
         surface.displayScale = display.backingScaleFactor
@@ -154,6 +154,11 @@ public final class SceneDesktopRenderer: NSObject, DesktopSurfaceRenderer, MTKVi
 
     public func draw(in view: MTKView) {
         guard !surface.isPaused else { return }
+        let fps = surface.preferredFramesPerSecond
+        if let last = lastFrameTime, fps > 0 {
+            let minInterval = (1.0 / Double(fps)) * 0.90
+            if CACurrentMediaTime() - last < minInterval { return }
+        }
         guard inFlightSemaphore.wait(timeout: .now()) == .success else { return }
         guard let drawable = view.currentDrawable else {
             inFlightSemaphore.signal()

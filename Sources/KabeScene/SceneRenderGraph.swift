@@ -18,7 +18,8 @@ final class SceneTargetPool: Sendable {
             return $0.popLast()?.textures ?? []
         }
     }
-    func recycle(_ completed: Completed) { storage.withLock { if $0.count < 3 { $0.append(completed) } } }
+    func recycle(_ completed: Completed) { storage.withLock { if $0.count < 2 { $0.append(completed) } } }
+    func clear() { storage.withLock { $0.removeAll() } }
 }
 
 final class SceneRenderGraph {

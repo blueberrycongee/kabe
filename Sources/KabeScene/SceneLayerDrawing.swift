@@ -78,7 +78,7 @@ extension SceneRenderer {
             var dim = simd_clamp(abs(size) * resolutionScale, SIMD2(repeating: 1), SIMD2(repeating: 16384))
             // Cap offscreen local effect FBOs proportionally to the active render viewport to avoid
             // allocating 70MB+ 4K/5K scratch buffers for oversized layers on 1080p/2.5K screens.
-            let maxEdge = Float(max(graph.width, graph.height))
+            let maxEdge = min(Float(max(graph.width, graph.height)), 1600)
             let longest = max(dim.x, dim.y)
             if longest > maxEdge, maxEdge > 0 {
                 dim *= (maxEdge / longest)

@@ -156,6 +156,7 @@ import simd
         particles.removeAll()
         childParticles.removeAll()
         texts.removeAll()
+        pool.clear()
     }
 
     public func particleCount(layerID: Int) -> Int { particles[layerID]?.count ?? 0 }

@@ -50,11 +50,37 @@ extension ShaderValue: SceneValueDecodable {
     var text: String? { if case .string(let s) = base { s } else { nil } }
     var numbers: [Double] {
         switch base {
-        case .number(let n): n.isFinite ? [n] : []
-        case .bool(let b): [b ? 1 : 0]
-        case .string(let s): s.split { $0.isWhitespace || $0 == "," }.compactMap { Double($0) }.filter(\.isFinite)
-        case .array(let a): a.flatMap(\.numbers)
-        default: []
+        case .number(let n): return n.isFinite ? [n] : []
+        case .bool(let b): return [b ? 1 : 0]
+        case .string(let s):
+            // Fast ASCII UTF-8 numeric scan without Unicode Character.isWhitespace lookups.
+            var result: [Double] = []
+            s.utf8.withContiguousStorageIfAvailable { buf in
+                let count = buf.count
+                var i = 0
+                while i < count {
+                    while i < count {
+                        let b = buf[i]
+                        if b == 32 || b == 9 || b == 10 || b == 13 || b == 44 { i += 1 } else { break }
+                    }
+                    let start = i
+                    while i < count {
+                        let b = buf[i]
+                        if b == 32 || b == 9 || b == 10 || b == 13 || b == 44 { break }
+                        i += 1
+                    }
+                    if i > start, let token = String(bytes: buf[start..<i], encoding: .utf8),
+                       let v = Double(token), v.isFinite {
+                        result.append(v)
+                    }
+                }
+            } ?? {
+                result = s.split { $0 == " " || $0 == "\t" || $0 == "\n" || $0 == "\r" || $0 == "," }
+                    .compactMap { Double($0) }.filter(\.isFinite)
+            }()
+            return result
+        case .array(let a): return a.flatMap(\.numbers)
+        default: return []
         }
     }
     var scriptValue: ScriptValue {
