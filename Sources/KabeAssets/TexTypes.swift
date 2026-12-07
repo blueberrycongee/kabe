@@ -13,16 +13,18 @@ public struct TexFlags: OptionSet, Sendable {
 }
 
 public enum TexFormat: Int32, Sendable, CaseIterable {
-    case rgba8888 = 0, dxt5 = 4, dxt3 = 6, dxt1 = 7, rg88 = 8, r8 = 9
-    case rg16F = 10, r16F = 11, bc7 = 12, rgba16F = 14
+    case rgba8888 = 0, rgb888 = 1, rgb565 = 2, dxt5 = 4, dxt3 = 6, dxt1 = 7, rg88 = 8, r8 = 9
+    case rg16F = 10, r16F = 11, bc7 = 12, rgb10a2 = 13, rgba16F = 14, rgb16F = 15
 
     var blockSize: Int {
         switch self { case .dxt1, .dxt3, .dxt5, .bc7: 4; default: 1 }
     }
     var bytesPerBlock: Int {
         switch self {
-        case .rgba8888, .rg16F: 4
-        case .rg88, .r16F: 2
+        case .rgba8888, .rg16F, .rgb10a2: 4
+        case .rgb888: 3
+        case .rg88, .r16F, .rgb565: 2
+        case .rgb16F: 6
         case .r8: 1
         case .dxt1, .rgba16F: 8
         case .dxt3, .dxt5, .bc7: 16
@@ -66,7 +68,11 @@ public struct TexFrame: Sendable {
     /// Multiply by (u, v, 1). The two independent axes preserve rotated and mirrored tiles.
     public var uvTransform: simd_float3x3 {
         let size = SIMD2<Float>(atlasSize)
-        return simd_float3x3(columns: (SIMD3(widthAxis / size, 0), SIMD3(heightAxis / size, 0),
+        // Wallpaper Engine stores the horizontal axis in units of the sprite width and
+        // the vertical axis in units of the sprite height. In particular, both components
+        // of widthAxis divide by width (not componentwise by width/height); this matters
+        // for rotated and sheared frames.
+        return simd_float3x3(columns: (SIMD3(widthAxis / size.x, 0), SIMD3(heightAxis / size.y, 0),
                                        SIMD3(origin / size, 1)))
     }
 }

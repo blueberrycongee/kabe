@@ -938,6 +938,7 @@ internal enum SceneScriptStdlib {
         if (!handle) return null;
         if (_layerCache[handle]) return _layerCache[handle];
         var base = {
+            get __handle() { return handle; },
             get id() { return bridge.layerGetId(handle); },
             get name() { return bridge.layerGetName(handle); },
             get origin() { return bridge.layerGetOrigin(handle); },
@@ -1052,6 +1053,22 @@ internal enum SceneScriptStdlib {
         },
         getLayerCount: function() {
             return bridge.sceneGetLayerCount();
+        },
+        getLayerIndex: function(layer) {
+            var count = bridge.sceneGetLayerCount();
+            for (var i = 0; i < count; i++) {
+                if (_wrapLayer(bridge.sceneGetLayerByIndex(i)) === layer) return i;
+            }
+            return -1;
+        },
+        createLayer: function(path) {
+            return _wrapLayer(bridge.sceneCreateLayer(String(path)));
+        },
+        sortLayer: function(layer, index) {
+            if (layer && typeof layer.id === 'number') bridge.sceneSortLayer(layer.__handle || 0, index | 0);
+        },
+        destroyLayer: function(layer) {
+            if (layer && typeof layer.id === 'number') bridge.sceneDestroyLayer(layer.__handle || 0);
         },
         enumerateLayers: function() {
             var count = bridge.sceneGetLayerCount();
@@ -1257,6 +1274,11 @@ internal enum SceneScriptStdlib {
     global.thisLayer = null;
     global.thisObject = null;
     global.thisEffect = null;
+    global.MediaPlaybackEvent = {
+        PLAYBACK_STOPPED: 0,
+        PLAYBACK_PLAYING: 1,
+        PLAYBACK_PAUSED: 2
+    };
     global.console = consoleObj;
     global.setTimeout = engine.setTimeout;
     global.clearTimeout = engine.clearTimeout;

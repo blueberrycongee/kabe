@@ -122,8 +122,8 @@ final class TexTests: XCTestCase {
             XCTAssertEqual(parsed.sampleFrame(at: 4)?.imageId, 1)
             XCTAssertEqual(parsed.sampleFrame(at: -0.1)?.imageId, 0)
             let matrix = parsed.frames[0].uvTransform
-            XCTAssertEqual(matrix * SIMD3<Float>(1, 0, 1), SIMD3(0.75, 0.75, 1))
-            XCTAssertEqual(matrix * SIMD3<Float>(0, 1, 1), SIMD3(0.25, 0.25, 1))
+            XCTAssertEqual(matrix * SIMD3<Float>(1, 0, 1), SIMD3(0.75, 0.5, 1))
+            XCTAssertEqual(matrix * SIMD3<Float>(0, 1, 1), SIMD3(-0.25, 0.25, 1))
         }
     }
 
@@ -174,4 +174,49 @@ final class TexTests: XCTestCase {
         XCTAssertThrowsError(try TexMetalUploader.upload(tex, device: device))
         XCTAssertThrowsError(try TexMetalUploader.upload(tex, imageIndex: 1, device: device))
     }
+
+    func testLegacyPackedFormatsUploadAsMetalCompatiblePixels() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let rgb = Data([255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255])
+        let rgb565 = Data([0x00, 0xf8, 0xe0, 0x07, 0x1f, 0x00, 0xff, 0xff])
+        let half = Data([0x00, 0x3c, 0x00, 0x00, 0x00, 0x00])
+        for (format, payload) in [(TexFormat.rgb888, rgb), (.rgb565, rgb565), (.rgb16F, half)] {
+            let width = format == .rgb16F ? 1 : 2, height = format == .rgb16F ? 1 : 2
+            let tex = try TexParser.parse(TexWriter.write(format: format, images: [[TexMipmap(width: width, height: height, data: payload)]]))
+            let gpu = try TexMetalUploader.upload(tex, device: device)
+            XCTAssertEqual(gpu.pixelFormat, format == .rgb16F ? .rgba16Float : .rgba8Unorm)
+            var out = Data(count: width * height * (format == .rgb16F ? 8 : 4))
+            out.withUnsafeMutableBytes {
+                gpu.getBytes($0.baseAddress!, bytesPerRow: width * (format == .rgb16F ? 8 : 4),
+                             from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+            }
+            if format == .rgb888 { XCTAssertEqual(out, Data([255,0,0,255, 0,255,0,255, 0,0,255,255, 255,255,255,255])) }
+            if format == .rgb565 { XCTAssertEqual(out, Data([255,0,0,255, 0,255,0,255, 0,0,255,255, 255,255,255,255])) }
+            if format == .rgb16F { XCTAssertEqual(out, Data([0x00,0x3c, 0,0, 0,0, 0x00,0x3c])) }
+        }
+    }
+
+    func testRealKobeniMaskFormatsAndCompressedPuppetTexture() throws {
+        let root = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Kabe/Workshops/kobeni-wallpaper/materials")
+        guard FileManager.default.fileExists(atPath: root.path) else { return }
+        let maskURL = root.appendingPathComponent("masks/shake_mask_5355aef9.tex")
+        if FileManager.default.fileExists(atPath: maskURL.path) {
+            let mask = try TexParser.parse(Data(contentsOf: maskURL))
+            XCTAssertEqual(mask.format, .rg88)
+            XCTAssertEqual(mask.images[0][0].data.count, mask.format.byteCount(mask.images[0][0].width, mask.images[0][0].height))
+            let center = (mask.images[0][0].height / 2 * mask.images[0][0].width + mask.images[0][0].width / 2) * 2
+            // Flow masks are centered on the shake shader's neutral point (~0.498 in normalized RG).
+            XCTAssertEqual(Int(mask.images[0][0].data[center]), 127, accuracy: 4)
+            XCTAssertEqual(Int(mask.images[0][0].data[center + 1]), 127, accuracy: 4)
+            let gpu = try TexMetalUploader.upload(mask, device: XCTUnwrap(MTLCreateSystemDefaultDevice()))
+            XCTAssertEqual(gpu.pixelFormat, .rg8Unorm)
+        }
+        let sheet = try TexParser.parse(Data(contentsOf: root.appendingPathComponent("kobeni character sheet.tex")))
+        XCTAssertEqual(sheet.format, .dxt5)
+        XCTAssertEqual(sheet.images[0].count, 4)
+        XCTAssertEqual(sheet.images[0][0].data.count, sheet.format.byteCount(sheet.images[0][0].width, sheet.images[0][0].height))
+    }
+
+
 }

@@ -366,11 +366,32 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
         }
     }
 
-    let layers: [SceneLayer]
+    private(set) var layers: [SceneLayer]
+    private var runtimeVFS: (any VirtualFileSystem)?
     let general: SceneBag
     let camera: SceneBag
     var input = ScriptInputState.zero
     var users: [String: UserPropertyValue]
+    private func conditionedScriptValue(_ value: ScriptValue, condition: ShaderValue?) -> ScriptValue {
+        guard let condition else { return value }
+        func one(_ condition: ShaderValue) -> Bool {
+            let expected = condition.envelope?["value"] ?? condition
+            switch (value, expected.base) {
+            case (.string(let a), .string(let b)): return a == b
+            case (.bool(let a), .bool(let b)): return a == b
+            case (.number(let a), .number(let b)): return abs(a - b) <= 1e-9
+            case (.bool(let a), .number(let b)): return (a ? 1.0 : 0.0) == b
+            case (.number(let a), .bool(let b)): return a == (b ? 1.0 : 0.0)
+            case (.string(let a), .number(let b)): return Double(a).map { abs($0 - b) <= 1e-9 } ?? false
+            case (.number(let a), .string(let b)): return Double(b).map { abs($0 - a) <= 1e-9 } ?? false
+            case (.string(let a), .bool(let b)): return (a as NSString).boolValue == b
+            case (.bool(let a), .string(let b)): return a == (b as NSString).boolValue
+            default: return false
+            }
+        }
+        if case .array(let accepted) = condition.base { return .bool(accepted.contains(where: one)) }
+        return .bool(one(condition))
+    }
     private(set) var engine: SceneScriptEngine?
     private var updates: [(ScriptInstance, () -> ScriptValue, (ScriptValue) -> Void)] = []
     private var propertyAnimations: [PropertyKeyframeAnimation] = []
@@ -405,6 +426,7 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
     }
 
     func bindScene(vfs: any VirtualFileSystem) throws {
+        runtimeVFS = vfs
         try bind(general, vfs: vfs); try bind(camera, vfs: vfs)
         for l in layers {
             try bind(l.bag, layer: l, vfs: vfs)
@@ -429,8 +451,10 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
                     let index = propertyAnimations.count
                     propertyAnimations.append(anim)
                     if let u = bound.user {
-                        let animSetter: (ScriptValue) -> Void = { [weak self] val in
-                            guard val != .null, let self, self.propertyAnimations.indices.contains(index) else { return }
+                        let condition = bound.userCondition
+                        let animSetter: (ScriptValue) -> Void = { [weak self] rawValue in
+                            guard rawValue != .null, let self, self.propertyAnimations.indices.contains(index) else { return }
+                            let val = self.conditionedScriptValue(rawValue, condition: condition)
                             self.propertyAnimations[index].baseNumbers = ShaderValue(val).numbers
                             self.propertyAnimations[index].apply()
                         }
@@ -439,8 +463,13 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
                     }
                     propertyAnimations[index].apply()
                 } else if let u = bound.user {
-                    setters[u, default: []].append(set)
-                    if let initial = users[u] { set(ScriptValue(initial)) }
+                    let condition = bound.userCondition
+                    let userSet: (ScriptValue) -> Void = { [weak self] rawValue in
+                        guard let self else { return }
+                        set(self.conditionedScriptValue(rawValue, condition: condition))
+                    }
+                    setters[u, default: []].append(userSet)
+                    if let initial = users[u] { userSet(ScriptValue(initial)) }
                 }
                 if let source = bound.script, !source.isEmpty {
                     let vm = engine ?? SceneScriptEngine(host: self)
@@ -496,6 +525,39 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
             }
         }
     }
+    func createLayer(path: String) -> (any ScriptLayerProxy)? {
+        let id = (layers.map(\.id).max() ?? 0) + 1
+        let fields: SceneFields = [
+            "id": .number(Double(id)),
+            "image": .string(path),
+            "origin": .string("0 0 0"),
+            "scale": .string("1 1 1"),
+            "angles": .string("0 0 0"),
+            "visible": .bool(true),
+            "alpha": .number(1),
+            "name": .string((path as NSString).lastPathComponent)
+        ]
+        let layer = SceneLayer(SceneObject(id: id, kind: .image, fields: fields))
+        layers.append(layer)
+        if let vfs = runtimeVFS {
+            try? bind(layer.bag, layer: layer, vfs: vfs)
+            try? linkParents()
+        }
+        return layer
+    }
+
+    func sortLayer(_ proxy: any ScriptLayerProxy, index: Int) {
+        guard let layer = proxy as? SceneLayer, let old = layers.firstIndex(where: { $0 === layer }) else { return }
+        layers.remove(at: old)
+        layers.insert(layer, at: min(max(0, index), layers.count))
+    }
+
+    func destroyLayer(_ proxy: any ScriptLayerProxy) {
+        guard let layer = proxy as? SceneLayer else { return }
+        layer.visible = false
+        layers.removeAll { $0 === layer }
+    }
+
     func teardown() {
         updates.removeAll()
         propertyAnimations.removeAll()

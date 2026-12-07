@@ -54,6 +54,8 @@ struct SceneCamera {
     var smoothed = SIMD2<Float>(repeating: 0.5)
     var view = matrix_identity_float4x4, projection = matrix_identity_float4x4
     var canvas = SIMD2<Float>(1920, 1080), parallax = SIMD2<Float>.zero
+    private var mouseVec = SIMD2<Float>.zero, camPos = SIMD3<Float>.zero, parallaxAmount: Float = 0, parallaxOn = false
+    private var mouseDelayTime: Float = 0, lastPointerInput = SIMD2<Float>(0.5, 0.5)
 
     mutating func update(
         state: ScriptSceneState, general: SceneFields, viewport: SIMD2<Float>,
@@ -61,13 +63,26 @@ struct SceneCamera {
     ) {
         let ortho = general["orthogonalprojection"]?.fields ?? [:]
         canvas = [max(1, ortho.get("width", viewport.x)), max(1, ortho.get("height", viewport.y))]
-        let delay = state.cameraParallaxDelay
-        smoothed += (pointer - smoothed) * Float(delay > 0 ? -expm1(-dt / delay) : 1)
-        parallax =
-            state.cameraParallax
-            ? (smoothed - 0.5) * canvas * Float(state.cameraParallaxAmount * state.cameraParallaxMouseInfluence) : .zero
+        let delay = Float(state.cameraParallaxDelay)
+        if pointer != lastPointerInput {
+            // A new input restarts the finite parallax delay ramp, matching the
+            // reference implementation's time-based mouse interpolation.
+            mouseDelayTime = 0
+            lastPointerInput = pointer
+        }
+        mouseDelayTime = min(delay, mouseDelayTime + Float(max(0, dt)))
+        let mouseBlend = delay > 0 ? mouseDelayTime / delay : 1
+        smoothed += (pointer - smoothed) * mouseBlend
+        parallaxAmount = Float(state.cameraParallaxAmount)
+        parallaxOn = state.cameraParallax
+        let mouseDelta = SIMD2<Float>(0.5 - smoothed.x, smoothed.y - 0.5)
+        mouseVec = parallaxOn ? mouseDelta * canvas * Float(state.cameraParallaxMouseInfluence) : .zero
+        parallax = mouseVec * parallaxAmount
         let near = Float(max(0.0001, state.nearZ)), far = max(near + 1, Float(state.farZ))
         let eye = SIMD3<Float>(state.cameraEye), center = SIMD3<Float>(state.cameraCenter)
+        // In 2D scenes camera.eye is editor pan state; the runtime ortho camera is
+        // positioned at the center of the ortho canvas. Perspective scenes use eye.
+        camPos = state.ortho ? SIMD3(canvas * 0.5, 0) : eye
         let z = simd_length_squared(eye - center) > 1e-10 ? simd_normalize(eye - center) : [0, 0, 1]
         var x = simd_cross(SIMD3<Float>(state.cameraUp), z)
         if simd_length_squared(x) < 1e-10 { x = simd_cross(abs(z.x) < 0.9 ? [1, 0, 0] : [0, 1, 0], z) }
@@ -111,7 +126,13 @@ struct SceneCamera {
         let rotation =
             simd_quatf(angle: a.z, axis: [0, 0, 1]) * simd_quatf(angle: a.y, axis: [0, 1, 0])
             * simd_quatf(angle: a.x, axis: [1, 0, 0])
-        let p = SIMD3<Float>(l.origin) + SIMD3(parallax * SIMD2<Float>(l.parallaxDepth), 0)
+        var p = SIMD3<Float>(l.origin)
+        if parallaxOn {
+            let depth = SIMD2<Float>(l.parallaxDepth)
+            let objectSpace = SIMD2(p.x - camPos.x, p.y - camPos.y) + mouseVec
+            p.x += objectSpace.x * depth.x * parallaxAmount
+            p.y += objectSpace.y * depth.y * parallaxAmount
+        }
         return translation(p) * simd_float4x4(rotation) * scaling(SIMD3<Float>(l.scale))
     }
 }

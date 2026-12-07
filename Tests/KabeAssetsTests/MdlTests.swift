@@ -179,4 +179,34 @@ final class MdlTests: XCTestCase {
     private func assertClose(_ a: SIMD4<Float>, _ b: SIMD4<Float>, file: StaticString = #filePath, line: UInt = #line) {
         for i in 0..<4 { XCTAssertEqual(a[i], b[i], accuracy: 0.0001, file: file, line: line) }
     }
+
+    func testAnimationLayerStackUsesTRSCompositionAndAdditiveDeltas() throws {
+        let skeleton = try MdlSkeleton(bones: [.init(name: "root")])
+        let baseKeys = [
+            MdlKeyframe(position: [2, 0, 0], rotation: [0, 0, 0.25], scale: [1.5, 1.5, 1]),
+            MdlKeyframe(position: [6, 2, 0], rotation: [0, 0, 0.75], scale: [2, 0.5, 1])
+        ]
+        let base = try MdlAnimation(id: 1, name: "base", mode: .single, fps: 1, frameCount: 1, tracks: [baseKeys])
+        let single = MdlPoseEvaluator.palette(skeleton: skeleton, animation: base, at: 0.5)[0]
+        let layered = MdlPoseEvaluator.palette(
+            skeleton: skeleton, layers: [MdlPoseLayer(animation: base, time: 0.5, blend: 1)])[0]
+        for column in 0..<4 {
+            for row in 0..<4 { XCTAssertEqual(single[column][row], layered[column][row], accuracy: 0.0001) }
+        }
+
+        let additiveKeys = [MdlKeyframe(), MdlKeyframe(position: [10, 0, 0], rotation: [0, 0, 0.5])]
+        let additive = try MdlAnimation(id: 2, name: "add", mode: .single, fps: 1, frameCount: 1, tracks: [additiveKeys])
+        let additivePose = MdlPoseEvaluator.palette(
+            skeleton: skeleton,
+            layers: [
+                MdlPoseLayer(animation: base, time: 0, blend: 1),
+                MdlPoseLayer(animation: additive, time: 1, blend: 0.5, additive: true)
+            ])[0]
+        // The additive layer contributes half of its position delta, but does not replace
+        // the underlying base pose with its own first-frame pose.
+        XCTAssertEqual(additivePose.columns.3.x, 7, accuracy: 0.0001)
+        XCTAssertEqual(additivePose.columns.3.y, 0, accuracy: 0.0001)
+    }
+
+
 }
