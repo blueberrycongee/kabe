@@ -60,6 +60,36 @@ private final class SceneMetalView: MTKView {
     }
 }
 
+private final class SceneDisplayLinkToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var displayLink: CADisplayLink?
+
+    init(displayLink: CADisplayLink) {
+        self.displayLink = displayLink
+    }
+
+    func invalidate() {
+        lock.lock()
+        let displayLink = self.displayLink
+        self.displayLink = nil
+        lock.unlock()
+        displayLink?.invalidate()
+    }
+}
+
+@MainActor
+private final class SceneDisplayLinkTarget: NSObject {
+    weak var owner: SceneDesktopRenderer?
+
+    init(owner: SceneDesktopRenderer) {
+        self.owner = owner
+    }
+
+    @objc func fire(_ displayLink: CADisplayLink) {
+        owner?.displayLinkDidFire(displayLink)
+    }
+}
+
 @MainActor
 public final class SceneDesktopRenderer: NSObject, DesktopSurfaceRenderer, MTKViewDelegate {
     private nonisolated static let log = Logger(subsystem: "dev.blueberrycongee.kabe", category: "scene")
@@ -69,8 +99,22 @@ public final class SceneDesktopRenderer: NSObject, DesktopSurfaceRenderer, MTKVi
     private var scene: SceneRenderer?
     private var audio: DesktopSceneAudio?
     private var lastFrameTime: CFTimeInterval?
+    private var displayLink: CADisplayLink?
+    private var displayLinkToken: SceneDisplayLinkToken?
+    private var displayLinkTarget: SceneDisplayLinkTarget?
+    private var renderingPaused = true
+    private var targetFPS = 60
     private let inFlightSemaphore = DispatchSemaphore(value: 2)
     public var view: NSView { surface }
+
+    var isRenderingPaused: Bool { renderingPaused }
+    var hasDisplayLink: Bool { displayLink != nil }
+    var displayLinkIsPaused: Bool { displayLink?.isPaused ?? true }
+    var displayLinkFrameRateRange: CAFrameRateRange? { displayLink?.preferredFrameRateRange }
+
+    deinit {
+        displayLinkToken?.invalidate()
+    }
 
     public init(project: WallpaperProject, display: DisplayDescriptor, resourceProvider: WallpaperResourceProvider,
                 assetsPath: URL? = nil, telemetry: TelemetryCollector = TelemetryCollector()) async throws {
@@ -104,11 +148,24 @@ public final class SceneDesktopRenderer: NSObject, DesktopSurfaceRenderer, MTKVi
         surface.onWindowAttached = { [weak self] in
             self?.presentInitialFrameIfNeeded()
         }
+        let displayLinkTarget = SceneDisplayLinkTarget(owner: self)
+        self.displayLinkTarget = displayLinkTarget
+        let displayLink = surface.displayLink(
+            target: displayLinkTarget,
+            selector: #selector(SceneDisplayLinkTarget.fire(_:))
+        )
+        displayLink.isPaused = true
+        displayLink.add(to: .main, forMode: .common)
+        self.displayLink = displayLink
+        displayLinkToken = SceneDisplayLinkToken(displayLink: displayLink)
+        updateDisplayLinkFrameRate()
     }
 
     public func setPaused(_ paused: Bool) {
-        guard scene != nil, surface.isPaused != paused else { return }
-        surface.isPaused = paused
+        guard scene != nil, renderingPaused != paused else { return }
+        renderingPaused = paused
+        displayLink?.isPaused = paused
+        surface.isPaused = true
         lastFrameTime = nil
         scene?.setPaused(paused)
         audio?.setPaused(paused)
@@ -116,7 +173,9 @@ public final class SceneDesktopRenderer: NSObject, DesktopSurfaceRenderer, MTKVi
 
     public func setTargetFPS(_ fps: Int) {
         // A zero-FPS policy decision stops the display link via setPaused, not a busy timer.
-        if fps > 0 { surface.preferredFramesPerSecond = fps }
+        guard fps > 0 else { return }
+        targetFPS = fps
+        updateDisplayLinkFrameRate()
     }
 
     public func setResolutionScale(_ scale: Float) {
@@ -138,6 +197,16 @@ public final class SceneDesktopRenderer: NSObject, DesktopSurfaceRenderer, MTKVi
     public func setMuted(_ muted: Bool) { scene?.setMuted(muted); audio?.setMuted(muted) }
     public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
+    func displayLinkDidFire(_ displayLink: CADisplayLink) {
+        draw(in: surface)
+    }
+
+    private func updateDisplayLinkFrameRate() {
+        let rate = Float(max(1, targetFPS))
+        surface.preferredFramesPerSecond = targetFPS
+        displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: rate, maximum: rate, preferred: rate)
+    }
+
     private var hasPresentedFrame = false
 
     private func presentInitialFrameIfNeeded() {
@@ -145,9 +214,9 @@ public final class SceneDesktopRenderer: NSObject, DesktopSurfaceRenderer, MTKVi
         surface.resizeDrawable()
         guard let drawable = surface.currentDrawable else { return }
         do {
-            let wasPaused = surface.isPaused
-            surface.isPaused = false
-            defer { surface.isPaused = wasPaused }
+            let wasPaused = renderingPaused
+            renderingPaused = false
+            defer { renderingPaused = wasPaused }
             if try renderFrame(to: drawable.texture, presenting: drawable, signalOnComplete: false) != nil {
                 hasPresentedFrame = true
             }
@@ -157,10 +226,9 @@ public final class SceneDesktopRenderer: NSObject, DesktopSurfaceRenderer, MTKVi
     }
 
     public func draw(in view: MTKView) {
-        guard !surface.isPaused else { return }
-        let fps = surface.preferredFramesPerSecond
-        if let last = lastFrameTime, fps > 0 {
-            let minInterval = (1.0 / Double(fps)) * 0.90
+        guard !renderingPaused else { return }
+        if let last = lastFrameTime, targetFPS > 0 {
+            let minInterval = (1.0 / Double(targetFPS)) * 0.90
             if CACurrentMediaTime() - last < minInterval { return }
         }
         guard inFlightSemaphore.wait(timeout: .now()) == .success else { return }
@@ -182,7 +250,7 @@ public final class SceneDesktopRenderer: NSObject, DesktopSurfaceRenderer, MTKVi
     @discardableResult
     func renderFrame(to target: any MTLTexture, presenting drawable: (any CAMetalDrawable)? = nil,
                      signalOnComplete: Bool = false) throws -> (any MTLCommandBuffer)? {
-        guard !surface.isPaused, let scene else { return nil }
+        guard !renderingPaused, let scene else { return nil }
         let start = CACurrentMediaTime()
         guard let commands = queue.makeCommandBuffer() else { throw KabeError.metalUnavailable }
         let rawDT = lastFrameTime.map { start - $0 } ?? 0
@@ -206,6 +274,10 @@ public final class SceneDesktopRenderer: NSObject, DesktopSurfaceRenderer, MTKVi
 
     public func teardown() {
         setPaused(true)
+        displayLinkToken?.invalidate()
+        displayLinkToken = nil
+        displayLink = nil
+        displayLinkTarget = nil
         surface.delegate = nil
         surface.releaseDrawables()
         audio = nil

@@ -176,6 +176,127 @@ final class DesktopWallpaperCoordinatorTests: XCTestCase {
         XCTAssertEqual(provider.renderers.count, 2)
         XCTAssertNotNil(coordinator.renderer(for: display.id))
     }
+
+    func testDisplaySleepAndWakePauseAndResumeRendererImmediately() async {
+        let display = TestFixtures.display(id: 1, x: 0, width: 100, height: 100)
+        let powerProvider = MutableSystemPowerProvider()
+        let monitor = PowerAndOcclusionMonitor(
+            displays: [display],
+            windowSnapshotProvider: MutableWindowSnapshotProvider(),
+            systemPowerProvider: powerProvider,
+            fallbackEvaluationInterval: 60,
+            startAutomatically: false
+        )
+        let tracker = GlobalInputTracker(
+            displays: [display],
+            monitorInstaller: { _, _ in NSObject() },
+            monitorRemover: { _ in }
+        )
+        let coordinator = DesktopWallpaperCoordinator(
+            windowManager: DesktopWindowManager(displays: [display], observesScreenParameterChanges: false),
+            powerMonitor: monitor,
+            inputTracker: tracker,
+            configStore: nil
+        )
+        defer { coordinator.teardown() }
+        let renderer = MockDesktopSurfaceRenderer()
+        coordinator.install(renderer: renderer, displayID: display.id, wallpaperID: "wallpaper")
+        coordinator.start()
+        XCTAssertEqual(renderer.pausedHistory.last, false)
+
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        powerProvider.state = SystemPowerState(isDisplayAsleep: true)
+        workspaceCenter.post(name: NSWorkspace.screensDidSleepNotification, object: NSWorkspace.shared)
+        var transitioned = false
+        for _ in 0..<100 {
+            if renderer.pausedHistory.last == true {
+                transitioned = true
+                break
+            }
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertTrue(transitioned, "display sleep must reach the renderer without fallback polling")
+        XCTAssertEqual(renderer.fpsHistory.last, 0)
+
+        powerProvider.state = SystemPowerState()
+        workspaceCenter.post(name: NSWorkspace.screensDidWakeNotification, object: NSWorkspace.shared)
+        transitioned = false
+        for _ in 0..<100 {
+            if renderer.pausedHistory.last == false {
+                transitioned = true
+                break
+            }
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertTrue(transitioned, "display wake must resume the renderer without fallback polling")
+    }
+
+    func testInputAndAudioStopWhenAllDisplaysPauseAndResumeWhenOnePlays() {
+        let display = TestFixtures.display(id: 1, x: 0, width: 100, height: 100)
+        let windowsProvider = MutableWindowSnapshotProvider()
+        let monitor = PowerAndOcclusionMonitor(
+            displays: [display],
+            windowSnapshotProvider: windowsProvider,
+            systemPowerProvider: MutableSystemPowerProvider(),
+            fallbackEvaluationInterval: 60
+        )
+        var installCount = 0
+        var removeCount = 0
+        let tracker = GlobalInputTracker(
+            displays: [display],
+            windowSnapshotProvider: windowsProvider,
+            monitorInstaller: { _, _ in
+                installCount += 1
+                return NSObject()
+            },
+            monitorRemover: { _ in
+                removeCount += 1
+            }
+        )
+        let coordinator = DesktopWallpaperCoordinator(
+            windowManager: DesktopWindowManager(displays: [display], observesScreenParameterChanges: false),
+            powerMonitor: monitor,
+            inputTracker: tracker,
+            configStore: nil
+        )
+        defer { coordinator.teardown() }
+        let renderer = MockDesktopSurfaceRenderer()
+        coordinator.install(renderer: renderer, displayID: display.id, wallpaperID: "wallpaper")
+
+        coordinator.start()
+        XCTAssertTrue(tracker.isTracking)
+        XCTAssertFalse(tracker.isPaused)
+        XCTAssertEqual(installCount, 1)
+        XCTAssertTrue(coordinator.isAudioForwardingActive)
+
+        windowsProvider.windows = [TestFixtures.window(owner: "Game", bounds: display.frame)]
+        monitor.evaluateNow()
+        XCTAssertEqual(renderer.pausedHistory.last, true)
+        XCTAssertTrue(tracker.isPaused)
+        XCTAssertFalse(tracker.isTracking)
+        XCTAssertEqual(removeCount, 1)
+        XCTAssertFalse(coordinator.isAudioForwardingActive)
+
+        windowsProvider.windows = []
+        monitor.evaluateNow()
+        XCTAssertEqual(renderer.pausedHistory.last, false)
+        XCTAssertFalse(tracker.isPaused)
+        XCTAssertTrue(tracker.isTracking)
+        XCTAssertEqual(installCount, 2)
+        XCTAssertTrue(coordinator.isAudioForwardingActive)
+
+        let silentRenderer = MockDesktopSurfaceRenderer()
+        coordinator.install(
+            renderer: silentRenderer,
+            project: WallpaperProject(title: "Silent", type: .scene, file: "scene.json"),
+            displayID: display.id,
+            wallpaperID: "silent"
+        )
+        XCTAssertTrue(tracker.isTracking, "visual playback must keep pointer tracking active")
+        XCTAssertFalse(coordinator.isAudioForwardingActive, "non-audio-reactive wallpaper must not keep the audio timer alive")
+        coordinator.forwardAudioSpectrumNow()
+        XCTAssertTrue(silentRenderer.spectra.isEmpty)
+    }
 }
 
 @MainActor

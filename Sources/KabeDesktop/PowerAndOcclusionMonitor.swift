@@ -53,18 +53,36 @@ public struct CGWindowSnapshotProvider: WindowSnapshotProvider {
             return []
         }
         let mainDisplayHeight = CGDisplayBounds(CGMainDisplayID()).height
+        let currentProcessID = ProcessInfo.processInfo.processIdentifier
+        var runningApplications: [Int32: NSRunningApplication?] = [:]
         return rawWindows.compactMap { raw in
             guard let boundsDictionary = raw[kCGWindowBounds as String] as? [String: Any],
                   let x = numericValue(boundsDictionary["X"]),
                   let y = numericValue(boundsDictionary["Y"]),
                   let width = numericValue(boundsDictionary["Width"]),
-                  let height = numericValue(boundsDictionary["Height"]) else {
+                  let height = numericValue(boundsDictionary["Height"]),
+                  width >= 10,
+                  height >= 10 else {
                 return nil
             }
+            let alpha = numericValue(raw[kCGWindowAlpha as String]) ?? 1
+            let isOnScreen = (raw[kCGWindowIsOnscreen as String] as? Bool) ?? true
+            guard alpha > 0.01, isOnScreen else { return nil }
             let ownerPID = Int32(numericValue(raw[kCGWindowOwnerPID as String]) ?? 0)
-            if ownerPID == ProcessInfo.processInfo.processIdentifier { return nil }
+            if ownerPID == currentProcessID { return nil }
             let ownerName = raw[kCGWindowOwnerName as String] as? String ?? ""
-            let runningApp = ownerPID > 0 ? NSRunningApplication(processIdentifier: pid_t(ownerPID)) : nil
+            let runningApp: NSRunningApplication?
+            if ownerPID > 0 {
+                if let cached = runningApplications[ownerPID] {
+                    runningApp = cached
+                } else {
+                    let resolved = NSRunningApplication(processIdentifier: pid_t(ownerPID))
+                    runningApplications[ownerPID] = .some(resolved)
+                    runningApp = resolved
+                }
+            } else {
+                runningApp = nil
+            }
             // Ignore macOS system chrome (Dock/程序坞, Control Center, Notification Center, Window Server)
             // and transparent background utility overlays whose activationPolicy is not .regular.
             if let runningApp, runningApp.activationPolicy != .regular {
@@ -86,8 +104,8 @@ public struct CGWindowSnapshotProvider: WindowSnapshotProvider {
                 ownerPID: ownerPID,
                 bounds: convertedBounds,
                 layer: Int(numericValue(raw[kCGWindowLayer as String]) ?? 0),
-                alpha: numericValue(raw[kCGWindowAlpha as String]) ?? 1,
-                isOnScreen: (raw[kCGWindowIsOnscreen as String] as? Bool) ?? true,
+                alpha: alpha,
+                isOnScreen: isOnScreen,
                 isRegularApplication: runningApp.map { $0.activationPolicy == .regular } ?? true
             )
         }
@@ -108,11 +126,18 @@ public struct SystemPowerState: Sendable, Equatable {
     public var isLowPowerModeEnabled: Bool
     public var isOnBattery: Bool
     public var isScreenLocked: Bool
+    public var isDisplayAsleep: Bool
 
-    public init(isLowPowerModeEnabled: Bool = false, isOnBattery: Bool = false, isScreenLocked: Bool = false) {
+    public init(
+        isLowPowerModeEnabled: Bool = false,
+        isOnBattery: Bool = false,
+        isScreenLocked: Bool = false,
+        isDisplayAsleep: Bool = false
+    ) {
         self.isLowPowerModeEnabled = isLowPowerModeEnabled
         self.isOnBattery = isOnBattery
         self.isScreenLocked = isScreenLocked
+        self.isDisplayAsleep = isDisplayAsleep
     }
 }
 
@@ -122,19 +147,20 @@ public protocol SystemPowerProvider: Sendable {
 
 private final class PowerNotificationObserverToken: @unchecked Sendable {
     private let observer: any NSObjectProtocol
-    private let usesDistributedCenter: Bool
+    private let removal: () -> Void
 
-    init(observer: any NSObjectProtocol, distributed: Bool) {
+    init(observer: any NSObjectProtocol, center: NotificationCenter) {
         self.observer = observer
-        self.usesDistributedCenter = distributed
+        removal = { center.removeObserver(observer) }
+    }
+
+    init(observer: any NSObjectProtocol, distributedCenter: DistributedNotificationCenter) {
+        self.observer = observer
+        removal = { distributedCenter.removeObserver(observer) }
     }
 
     func remove() {
-        if usesDistributedCenter {
-            DistributedNotificationCenter.default().removeObserver(observer)
-        } else {
-            NotificationCenter.default.removeObserver(observer)
-        }
+        removal()
     }
 }
 
@@ -161,6 +187,8 @@ private final class MonitorTimerToken: @unchecked Sendable {
 public final class DefaultSystemPowerProvider: SystemPowerProvider, @unchecked Sendable {
     private let lock = NSLock()
     private var screenLocked = false
+    private var displaySleeping = false
+    private var systemSleeping = false
     private var observerTokens: [PowerNotificationObserverToken] = []
 
     public init() {
@@ -168,14 +196,15 @@ public final class DefaultSystemPowerProvider: SystemPowerProvider, @unchecked S
            (session["CGSSessionScreenIsLocked"] as? Bool) == true {
             screenLocked = true
         }
-        let lockedObserver = DistributedNotificationCenter.default().addObserver(
+        let distributedCenter = DistributedNotificationCenter.default()
+        let lockedObserver = distributedCenter.addObserver(
             forName: Notification.Name("com.apple.screenIsLocked"),
             object: nil,
             queue: nil
         ) { [weak self] _ in
             self?.setScreenLocked(true)
         }
-        let unlockedObserver = DistributedNotificationCenter.default().addObserver(
+        let unlockedObserver = distributedCenter.addObserver(
             forName: Notification.Name("com.apple.screenIsUnlocked"),
             object: nil,
             queue: nil
@@ -183,9 +212,27 @@ public final class DefaultSystemPowerProvider: SystemPowerProvider, @unchecked S
             self?.setScreenLocked(false)
         }
         observerTokens = [
-            PowerNotificationObserverToken(observer: lockedObserver, distributed: true),
-            PowerNotificationObserverToken(observer: unlockedObserver, distributed: true),
+            PowerNotificationObserverToken(observer: lockedObserver, distributedCenter: distributedCenter),
+            PowerNotificationObserverToken(observer: unlockedObserver, distributedCenter: distributedCenter),
         ]
+
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        let sleepStates: [(Notification.Name, Bool?, Bool?)] = [
+            (NSWorkspace.screensDidSleepNotification, true, nil),
+            (NSWorkspace.screensDidWakeNotification, false, nil),
+            (NSWorkspace.willSleepNotification, nil, true),
+            (NSWorkspace.didWakeNotification, nil, false),
+        ]
+        for (name, displayAsleep, systemAsleep) in sleepStates {
+            let observer = workspaceCenter.addObserver(
+                forName: name,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.setSleepState(displayAsleep: displayAsleep, systemAsleep: systemAsleep)
+            }
+            observerTokens.append(PowerNotificationObserverToken(observer: observer, center: workspaceCenter))
+        }
     }
 
     deinit {
@@ -196,7 +243,8 @@ public final class DefaultSystemPowerProvider: SystemPowerProvider, @unchecked S
         SystemPowerState(
             isLowPowerModeEnabled: ProcessInfo.processInfo.isLowPowerModeEnabled,
             isOnBattery: Self.isRunningOnBattery(),
-            isScreenLocked: isScreenLocked()
+            isScreenLocked: isScreenLocked(),
+            isDisplayAsleep: isDisplayAsleep()
         )
     }
 
@@ -221,10 +269,23 @@ public final class DefaultSystemPowerProvider: SystemPowerProvider, @unchecked S
         lock.unlock()
     }
 
+    private func setSleepState(displayAsleep: Bool?, systemAsleep: Bool?) {
+        lock.lock()
+        if let displayAsleep { displaySleeping = displayAsleep }
+        if let systemAsleep { systemSleeping = systemAsleep }
+        lock.unlock()
+    }
+
     private func isScreenLocked() -> Bool {
         lock.lock()
         defer { lock.unlock() }
         return screenLocked
+    }
+
+    private func isDisplayAsleep() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return displaySleeping || systemSleeping
     }
 }
 
@@ -525,7 +586,7 @@ public enum PowerPolicyEvaluator {
 
         if isUserPaused {
             state = .pausedByUser
-        } else if powerState.isScreenLocked {
+        } else if powerState.isScreenLocked || powerState.isDisplayAsleep {
             state = .pausedByLockScreen
         } else if occlusion.hasFullscreenApplication {
             switch policy.fullscreenAction {
@@ -582,6 +643,7 @@ public final class PowerAndOcclusionMonitor {
     /// Optional live provider used by the coordinator to reflect system audio activity without polling at high frequency.
     public var otherAudioPlayingProvider: (@Sendable () -> Bool)?
     public var fallbackEvaluationInterval: TimeInterval
+    public var eventEvaluationDebounceInterval: TimeInterval
 
     public var onDecisionsChanged: (@MainActor ([DisplayID: DisplayPowerDecision]) -> Void)?
     public var onOcclusionChanged: (@MainActor ([DisplayID: DisplayOcclusionState]) -> Void)?
@@ -590,11 +652,13 @@ public final class PowerAndOcclusionMonitor {
     private let systemPowerProvider: any SystemPowerProvider
     private let occlusionAnalyzer: DisplayOcclusionAnalyzer
     private var timerToken: MonitorTimerToken?
+    private var eventEvaluationTimerToken: MonitorTimerToken?
     private var observerTokens: [PowerNotificationObserverToken] = []
     private var isMonitoring = false
 
     deinit {
         timerToken?.invalidate()
+        eventEvaluationTimerToken?.invalidate()
         for token in observerTokens { token.remove() }
     }
 
@@ -605,6 +669,7 @@ public final class PowerAndOcclusionMonitor {
         occlusionAnalyzer: DisplayOcclusionAnalyzer = DisplayOcclusionAnalyzer(),
         policy: PowerPolicy = .balanced,
         fallbackEvaluationInterval: TimeInterval = 2.0,
+        eventEvaluationDebounceInterval: TimeInterval = 0.1,
         startAutomatically: Bool = false
     ) {
         self.displays = displays
@@ -613,6 +678,7 @@ public final class PowerAndOcclusionMonitor {
         self.occlusionAnalyzer = occlusionAnalyzer
         self.policy = policy
         self.fallbackEvaluationInterval = max(0.5, fallbackEvaluationInterval)
+        self.eventEvaluationDebounceInterval = max(0, eventEvaluationDebounceInterval)
         evaluateNow()
         if startAutomatically {
             startMonitoring()
@@ -623,41 +689,55 @@ public final class PowerAndOcclusionMonitor {
         guard !isMonitoring else { return }
         isMonitoring = true
 
-        let workspaceObserver = NotificationCenter.default.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.evaluateNow() }
+        let workspaceEventNames: [Notification.Name] = [
+            NSWorkspace.didActivateApplicationNotification,
+            NSWorkspace.didHideApplicationNotification,
+            NSWorkspace.didUnhideApplicationNotification,
+            NSWorkspace.activeSpaceDidChangeNotification,
+        ]
+        for name in workspaceEventNames {
+            observeWorkspaceNotification(name, immediate: false)
         }
-        observerTokens.append(PowerNotificationObserverToken(observer: workspaceObserver, distributed: false))
+
+        let sleepEventNames: [Notification.Name] = [
+            NSWorkspace.screensDidSleepNotification,
+            NSWorkspace.screensDidWakeNotification,
+            NSWorkspace.willSleepNotification,
+            NSWorkspace.didWakeNotification,
+        ]
+        for name in sleepEventNames {
+            observeWorkspaceNotification(name, immediate: true)
+        }
 
         let powerObserver = NotificationCenter.default.addObserver(
             forName: Notification.Name.NSProcessInfoPowerStateDidChange,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.evaluateNow() }
+            MainActor.assumeIsolated {
+                self?.scheduleEventDrivenEvaluation()
+            }
         }
-        observerTokens.append(PowerNotificationObserverToken(observer: powerObserver, distributed: false))
+        observerTokens.append(PowerNotificationObserverToken(observer: powerObserver, center: .default))
 
+        let distributedCenter = DistributedNotificationCenter.default()
         for name in ["com.apple.screenIsLocked", "com.apple.screenIsUnlocked"] {
-            let observer = DistributedNotificationCenter.default().addObserver(
+            let observer = distributedCenter.addObserver(
                 forName: Notification.Name(name),
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
-                Task { @MainActor [weak self] in self?.evaluateNow() }
+                MainActor.assumeIsolated {
+                    self?.evaluateImmediatelyFromEvent()
+                }
             }
-            observerTokens.append(PowerNotificationObserverToken(observer: observer, distributed: true))
+            observerTokens.append(PowerNotificationObserverToken(observer: observer, distributedCenter: distributedCenter))
         }
 
-        let timer = Timer(timeInterval: fallbackEvaluationInterval, repeats: true) { [weak self] timer in
-            guard let self else {
-                timer.invalidate()
-                return
+        let timer = Timer(timeInterval: fallbackEvaluationInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.evaluateNow()
             }
-            Task { @MainActor in self.evaluateNow() }
         }
         RunLoop.main.add(timer, forMode: .common)
         timerToken = MonitorTimerToken(timer: timer)
@@ -667,8 +747,53 @@ public final class PowerAndOcclusionMonitor {
         isMonitoring = false
         timerToken?.invalidate()
         timerToken = nil
+        eventEvaluationTimerToken?.invalidate()
+        eventEvaluationTimerToken = nil
         for token in observerTokens { token.remove() }
         observerTokens.removeAll()
+    }
+
+    private func observeWorkspaceNotification(_ name: Notification.Name, immediate: Bool) {
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        let observer = workspaceCenter.addObserver(
+            forName: name,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                if immediate {
+                    self?.evaluateImmediatelyFromEvent()
+                } else {
+                    self?.scheduleEventDrivenEvaluation()
+                }
+            }
+        }
+        observerTokens.append(PowerNotificationObserverToken(observer: observer, center: workspaceCenter))
+    }
+
+    private func evaluateImmediatelyFromEvent() {
+        guard isMonitoring else { return }
+        eventEvaluationTimerToken?.invalidate()
+        eventEvaluationTimerToken = nil
+        evaluateNow()
+    }
+
+    private func scheduleEventDrivenEvaluation() {
+        guard isMonitoring, eventEvaluationTimerToken == nil else { return }
+        guard eventEvaluationDebounceInterval > 0 else {
+            evaluateNow()
+            return
+        }
+        let timer = Timer(timeInterval: eventEvaluationDebounceInterval, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.eventEvaluationTimerToken?.invalidate()
+                self.eventEvaluationTimerToken = nil
+                self.evaluateNow()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        eventEvaluationTimerToken = MonitorTimerToken(timer: timer)
     }
 
     public func teardown() {
@@ -703,6 +828,7 @@ public final class PowerAndOcclusionMonitor {
         let windows = windowSnapshotProvider.snapshotWindows()
         let powerState = systemPowerProvider.currentPowerState()
         let occlusions = occlusionAnalyzer.analyze(displays: displays, windows: windows)
+        let otherAudioPlaying = otherAudioPlayingProvider?() ?? isOtherAudioPlaying
         var decisions: [DisplayID: DisplayPowerDecision] = [:]
 
         for display in displays {
@@ -712,7 +838,7 @@ public final class PowerAndOcclusionMonitor {
                 powerState: powerState,
                 policy: policy,
                 isUserPaused: isUserPaused,
-                isOtherAudioPlaying: otherAudioPlayingProvider?() ?? isOtherAudioPlaying
+                isOtherAudioPlaying: otherAudioPlaying
             )
         }
 

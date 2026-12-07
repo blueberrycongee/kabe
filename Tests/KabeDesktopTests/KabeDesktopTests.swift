@@ -170,6 +170,43 @@ final class GlobalInputTrackerTests: XCTestCase {
         XCTAssertEqual(events.last?.scrollDeltaX, 2)
         XCTAssertEqual(events.last?.scrollDeltaY, -6)
     }
+
+    func testRapidMouseMovesAreCoalescedWhileClicksAndScrollStayImmediate() async {
+        let display = TestFixtures.display(id: 1, x: 0, width: 200, height: 100)
+        let tracker = GlobalInputTracker(displays: [display], maxMoveRateHz: 30)
+        tracker.moveDeadzonePoints = 0
+        var events: [NormalizedPointerEvent] = []
+        tracker.onPointerEvent = { events.append($0) }
+
+        tracker.processEvent(globalPoint: CGPoint(x: 1, y: 50), kind: .mouseMoved)
+        XCTAssertEqual(events.count, 1)
+        for index in 2...40 {
+            tracker.processEvent(globalPoint: CGPoint(x: CGFloat(index), y: 50), kind: .mouseMoved)
+        }
+        XCTAssertEqual(events.count, 1, "a same-runloop high-frequency move burst must not reach the renderer")
+
+        tracker.processEvent(globalPoint: CGPoint(x: 100, y: 50), kind: .leftMouseDown)
+        tracker.processEvent(globalPoint: CGPoint(x: 100, y: 50), kind: .leftMouseUp)
+        tracker.processEvent(globalPoint: CGPoint(x: 100, y: 50), kind: .scrollWheel, scrollDeltaY: -4)
+        XCTAssertEqual(events.dropFirst().map(\.kind), [.leftMouseDown, .leftMouseUp, .scrollWheel])
+        XCTAssertEqual(events.last?.scrollDeltaY, -4)
+
+        tracker.processEvent(globalPoint: CGPoint(x: 20, y: 50), kind: .mouseMoved)
+        for index in 21...30 {
+            tracker.processEvent(globalPoint: CGPoint(x: CGFloat(index), y: 50), kind: .mouseMoved)
+        }
+        let countBeforeFlush = events.count
+        var flushed = false
+        for _ in 0..<100 {
+            if events.count > countBeforeFlush {
+                flushed = true
+                break
+            }
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertTrue(flushed, "the latest coalesced mouse position must be delivered on the trailing edge")
+        XCTAssertEqual(events.last?.globalX, 30)
+    }
 }
 
 

@@ -54,10 +54,12 @@ public struct NormalizedPointerEvent: Sendable, Equatable {
 
 private final class GlobalEventMonitorToken: @unchecked Sendable {
     private var monitor: Any?
+    private let remover: (Any) -> Void
     private let lock = NSLock()
 
-    init(monitor: Any) {
+    init(monitor: Any, remover: @escaping (Any) -> Void) {
         self.monitor = monitor
+        self.remover = remover
     }
 
     func remove() {
@@ -66,9 +68,16 @@ private final class GlobalEventMonitorToken: @unchecked Sendable {
         self.monitor = nil
         lock.unlock()
         if let monitor {
-            NSEvent.removeMonitor(monitor)
+            remover(monitor)
         }
     }
+}
+
+private struct PendingMoveEvent {
+    var globalPoint: CGPoint
+    var kind: GlobalPointerEventKind
+    var scrollDeltaX: Double
+    var scrollDeltaY: Double
 }
 
 /// Low-overhead global cursor tracker. Monitors exist only while explicitly started and are
@@ -77,17 +86,25 @@ private final class GlobalEventMonitorToken: @unchecked Sendable {
 public final class GlobalInputTracker {
     public private(set) var displays: [DisplayDescriptor]
     public private(set) var isTracking = false
+    public private(set) var isPaused = false
     public var windowSnapshotProvider: (any WindowSnapshotProvider)?
     public var onPointerEvent: (@MainActor @Sendable (NormalizedPointerEvent) -> Void)?
+    public var maxMoveRateHz: Double = 30
+    public var moveDeadzonePoints: Double = 0.5
 
+    private let monitorInstaller: (NSEvent.EventTypeMask, @escaping (NSEvent) -> Void) -> Any?
+    private let monitorRemover: (Any) -> Void
     private var monitorTokens: [GlobalEventMonitorToken] = []
     private var wantsTracking = false
-    private var isPaused = false
     private var leftButtonDown = false
     private var rightButtonDown = false
     private var otherButtonDown = false
+    private var hasDispatchedMoveEvent = false
+    private var bypassMoveCoalescingOnce = false
     private var lastDispatchedMoveTime: CFTimeInterval = 0
     private var lastDispatchedMovePoint: CGPoint = .init(x: -10_000, y: -10_000)
+    private var pendingMoveEvent: PendingMoveEvent?
+    private var pendingMoveTimer: Timer?
     private var cachedWindows: [WindowSnapshot] = []
     private var cachedWindowsTime: CFTimeInterval = -1
     private var workspaceObservers: [any NSObjectProtocol] = []
@@ -96,10 +113,30 @@ public final class GlobalInputTracker {
 
     public init(
         displays: [DisplayDescriptor] = [],
-        windowSnapshotProvider: (any WindowSnapshotProvider)? = nil
+        windowSnapshotProvider: (any WindowSnapshotProvider)? = nil,
+        maxMoveRateHz: Double = 30
     ) {
         self.displays = displays.sorted { $0.id < $1.id }
         self.windowSnapshotProvider = windowSnapshotProvider
+        self.maxMoveRateHz = maxMoveRateHz
+        monitorInstaller = { mask, handler in
+            NSEvent.addGlobalMonitorForEvents(matching: mask, handler: handler)
+        }
+        monitorRemover = { monitor in
+            NSEvent.removeMonitor(monitor)
+        }
+    }
+
+    init(
+        displays: [DisplayDescriptor] = [],
+        windowSnapshotProvider: (any WindowSnapshotProvider)? = nil,
+        monitorInstaller: @escaping (NSEvent.EventTypeMask, @escaping (NSEvent) -> Void) -> Any?,
+        monitorRemover: @escaping (Any) -> Void
+    ) {
+        self.displays = displays.sorted { $0.id < $1.id }
+        self.windowSnapshotProvider = windowSnapshotProvider
+        self.monitorInstaller = monitorInstaller
+        self.monitorRemover = monitorRemover
     }
 
     public func updateDisplays(_ displays: [DisplayDescriptor]) {
@@ -226,97 +263,210 @@ public final class GlobalInputTracker {
         scrollDeltaX: Double = 0,
         scrollDeltaY: Double = 0
     ) {
-        let resolvedKind: GlobalPointerEventKind
-        var resolvedScrollX = scrollDeltaX
-        var resolvedScrollY = scrollDeltaY
-
-        switch kind {
-        case .mouseMoved:
-            resolvedKind = .mouseMoved
-        case .leftMouseDown:
-            if isPointOnEmptyDesktop(globalPoint) {
-                leftButtonDown = true
-                resolvedKind = .leftMouseDown
-            } else {
-                resolvedKind = .mouseMoved
-                resolvedScrollX = 0
-                resolvedScrollY = 0
-            }
-        case .leftMouseUp:
-            if leftButtonDown {
-                leftButtonDown = false
-                resolvedKind = .leftMouseUp
-            } else if isPointOnEmptyDesktop(globalPoint) {
-                leftButtonDown = false
-                resolvedKind = .leftMouseUp
-            } else {
-                resolvedKind = .mouseMoved
-                resolvedScrollX = 0
-                resolvedScrollY = 0
-            }
-        case .mouseDragged:
-            if leftButtonDown || rightButtonDown || otherButtonDown || isPointOnEmptyDesktop(globalPoint) {
-                resolvedKind = .mouseDragged
-            } else {
-                resolvedKind = .mouseMoved
-                resolvedScrollX = 0
-                resolvedScrollY = 0
-            }
-        case .rightMouseDown:
-            if isPointOnEmptyDesktop(globalPoint) {
-                rightButtonDown = true
-                resolvedKind = .rightMouseDown
-            } else {
-                resolvedKind = .mouseMoved
-                resolvedScrollX = 0
-                resolvedScrollY = 0
-            }
-        case .rightMouseUp:
-            if rightButtonDown || isPointOnEmptyDesktop(globalPoint) {
-                rightButtonDown = false
-                resolvedKind = .rightMouseUp
-            } else {
-                resolvedKind = .mouseMoved
-                resolvedScrollX = 0
-                resolvedScrollY = 0
-            }
-        case .otherMouseDown:
-            if isPointOnEmptyDesktop(globalPoint) {
-                otherButtonDown = true
-                resolvedKind = .otherMouseDown
-            } else {
-                resolvedKind = .mouseMoved
-                resolvedScrollX = 0
-                resolvedScrollY = 0
-            }
-        case .otherMouseUp:
-            if otherButtonDown || isPointOnEmptyDesktop(globalPoint) {
-                otherButtonDown = false
-                resolvedKind = .otherMouseUp
-            } else {
-                resolvedKind = .mouseMoved
-                resolvedScrollX = 0
-                resolvedScrollY = 0
-            }
-        case .scrollWheel:
-            if isPointOnEmptyDesktop(globalPoint) {
-                resolvedKind = .scrollWheel
-            } else {
-                resolvedKind = .mouseMoved
-                resolvedScrollX = 0
-                resolvedScrollY = 0
+        let now = CACurrentMediaTime()
+        if Self.isMoveKind(kind) {
+            guard shouldDispatchMoveNow(
+                globalPoint: globalPoint,
+                kind: kind,
+                scrollDeltaX: scrollDeltaX,
+                scrollDeltaY: scrollDeltaY,
+                now: now
+            ) else { return }
+        } else {
+            cancelPendingMoveEvent()
+            if Self.isButtonTransitionKind(kind) {
+                bypassMoveCoalescingOnce = true
             }
         }
 
+        let resolved = resolveEvent(
+            globalPoint: globalPoint,
+            kind: kind,
+            scrollDeltaX: scrollDeltaX,
+            scrollDeltaY: scrollDeltaY
+        )
+        if dispatchNormalizedEvent(
+            globalPoint: globalPoint,
+            kind: resolved.kind,
+            scrollDeltaX: resolved.scrollDeltaX,
+            scrollDeltaY: resolved.scrollDeltaY
+        ) {
+            recordPointerDelivery(at: globalPoint, time: now)
+        }
+    }
+
+    private func resolveEvent(
+        globalPoint: CGPoint,
+        kind: GlobalPointerEventKind,
+        scrollDeltaX: Double,
+        scrollDeltaY: Double
+    ) -> (kind: GlobalPointerEventKind, scrollDeltaX: Double, scrollDeltaY: Double) {
+        switch kind {
+        case .mouseMoved:
+            return (.mouseMoved, scrollDeltaX, scrollDeltaY)
+        case .leftMouseDown:
+            if isPointOnEmptyDesktop(globalPoint) {
+                leftButtonDown = true
+                return (.leftMouseDown, scrollDeltaX, scrollDeltaY)
+            }
+            return (.mouseMoved, 0, 0)
+        case .leftMouseUp:
+            if leftButtonDown {
+                leftButtonDown = false
+                return (.leftMouseUp, scrollDeltaX, scrollDeltaY)
+            } else if isPointOnEmptyDesktop(globalPoint) {
+                leftButtonDown = false
+                return (.leftMouseUp, scrollDeltaX, scrollDeltaY)
+            }
+            return (.mouseMoved, 0, 0)
+        case .mouseDragged:
+            if leftButtonDown || rightButtonDown || otherButtonDown || isPointOnEmptyDesktop(globalPoint) {
+                return (.mouseDragged, scrollDeltaX, scrollDeltaY)
+            }
+            return (.mouseMoved, 0, 0)
+        case .rightMouseDown:
+            if isPointOnEmptyDesktop(globalPoint) {
+                rightButtonDown = true
+                return (.rightMouseDown, scrollDeltaX, scrollDeltaY)
+            }
+            return (.mouseMoved, 0, 0)
+        case .rightMouseUp:
+            if rightButtonDown || isPointOnEmptyDesktop(globalPoint) {
+                rightButtonDown = false
+                return (.rightMouseUp, scrollDeltaX, scrollDeltaY)
+            }
+            return (.mouseMoved, 0, 0)
+        case .otherMouseDown:
+            if isPointOnEmptyDesktop(globalPoint) {
+                otherButtonDown = true
+                return (.otherMouseDown, scrollDeltaX, scrollDeltaY)
+            }
+            return (.mouseMoved, 0, 0)
+        case .otherMouseUp:
+            if otherButtonDown || isPointOnEmptyDesktop(globalPoint) {
+                otherButtonDown = false
+                return (.otherMouseUp, scrollDeltaX, scrollDeltaY)
+            }
+            return (.mouseMoved, 0, 0)
+        case .scrollWheel:
+            if isPointOnEmptyDesktop(globalPoint) {
+                return (.scrollWheel, scrollDeltaX, scrollDeltaY)
+            }
+            return (.mouseMoved, 0, 0)
+        }
+    }
+
+    private func dispatchNormalizedEvent(
+        globalPoint: CGPoint,
+        kind: GlobalPointerEventKind,
+        scrollDeltaX: Double,
+        scrollDeltaY: Double
+    ) -> Bool {
         guard let event = Self.normalizedEvent(
             globalPoint: globalPoint,
-            kind: resolvedKind,
+            kind: kind,
             leftDown: leftButtonDown,
-            scrollDeltaX: resolvedScrollX,
-            scrollDeltaY: resolvedScrollY,
+            scrollDeltaX: scrollDeltaX,
+            scrollDeltaY: scrollDeltaY,
             displays: displays
-        ) else { return }
+        ) else { return false }
         onPointerEvent?(event)
+        return true
+    }
+
+    private func shouldDispatchMoveNow(
+        globalPoint: CGPoint,
+        kind: GlobalPointerEventKind,
+        scrollDeltaX: Double,
+        scrollDeltaY: Double,
+        now: CFTimeInterval
+    ) -> Bool {
+        if bypassMoveCoalescingOnce {
+            bypassMoveCoalescingOnce = false
+            cancelPendingMoveEvent()
+            return true
+        }
+        let minimumInterval = minimumMoveInterval
+        guard minimumInterval > 0, hasDispatchedMoveEvent else { return true }
+        let elapsed = now - lastDispatchedMoveTime
+        guard elapsed < minimumInterval else { return true }
+
+        let deadzone = max(0, moveDeadzonePoints)
+        let dx = abs(globalPoint.x - lastDispatchedMovePoint.x)
+        let dy = abs(globalPoint.y - lastDispatchedMovePoint.y)
+        guard dx >= deadzone || dy >= deadzone else { return false }
+
+        pendingMoveEvent = PendingMoveEvent(
+            globalPoint: globalPoint,
+            kind: kind,
+            scrollDeltaX: scrollDeltaX,
+            scrollDeltaY: scrollDeltaY
+        )
+        schedulePendingMoveFlush(after: minimumInterval - elapsed)
+        return false
+    }
+
+    private var minimumMoveInterval: CFTimeInterval {
+        guard maxMoveRateHz.isFinite, maxMoveRateHz > 0 else { return 0 }
+        return 1.0 / maxMoveRateHz
+    }
+
+    private static func isMoveKind(_ kind: GlobalPointerEventKind) -> Bool {
+        kind == .mouseMoved || kind == .mouseDragged
+    }
+
+    private static func isButtonTransitionKind(_ kind: GlobalPointerEventKind) -> Bool {
+        switch kind {
+        case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp:
+            return true
+        case .mouseMoved, .mouseDragged, .scrollWheel:
+            return false
+        }
+    }
+
+    private func schedulePendingMoveFlush(after delay: TimeInterval) {
+        guard pendingMoveTimer == nil else { return }
+        let timer = Timer(timeInterval: max(0, delay), repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.flushPendingMoveEvent()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        pendingMoveTimer = timer
+    }
+
+    func flushPendingMoveEvent() {
+        guard let pending = pendingMoveEvent else { return }
+        pendingMoveEvent = nil
+        pendingMoveTimer?.invalidate()
+        pendingMoveTimer = nil
+        let now = CACurrentMediaTime()
+        let resolved = resolveEvent(
+            globalPoint: pending.globalPoint,
+            kind: pending.kind,
+            scrollDeltaX: pending.scrollDeltaX,
+            scrollDeltaY: pending.scrollDeltaY
+        )
+        if dispatchNormalizedEvent(
+            globalPoint: pending.globalPoint,
+            kind: resolved.kind,
+            scrollDeltaX: resolved.scrollDeltaX,
+            scrollDeltaY: resolved.scrollDeltaY
+        ) {
+            recordPointerDelivery(at: pending.globalPoint, time: now)
+        }
+    }
+
+    private func cancelPendingMoveEvent() {
+        pendingMoveEvent = nil
+        pendingMoveTimer?.invalidate()
+        pendingMoveTimer = nil
+    }
+
+    private func recordPointerDelivery(at point: CGPoint, time: CFTimeInterval) {
+        hasDispatchedMoveEvent = true
+        lastDispatchedMoveTime = time
+        lastDispatchedMovePoint = point
     }
 
     private func installMonitorsIfNeeded() {
@@ -334,6 +484,29 @@ public final class GlobalInputTracker {
             .otherMouseUp,
             .scrollWheel,
         ]
+        guard let monitor = monitorInstaller(mask, { [weak self] event in
+            let location = NSEvent.mouseLocation
+            let kind = GlobalInputTracker.kind(for: event.type)
+            let scrollX = event.type == .scrollWheel ? Double(event.scrollingDeltaX) : 0
+            let scrollY = event.type == .scrollWheel ? Double(event.scrollingDeltaY) : 0
+            let dispatchDirect: @MainActor () -> Void = {
+                guard let self else { return }
+                // Coalesce high-polling-rate mouse moves while forwarding clicks and releases
+                // immediately with zero Task allocation overhead.
+                self.processEvent(
+                    globalPoint: location,
+                    kind: kind,
+                    scrollDeltaX: scrollX,
+                    scrollDeltaY: scrollY
+                )
+            }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { dispatchDirect() }
+            } else {
+                Task { @MainActor in dispatchDirect() }
+            }
+        }) else { return }
+
         let wsCenter = NSWorkspace.shared.notificationCenter
         let invalidateNames: [Notification.Name] = [
             NSWorkspace.didActivateApplicationNotification,
@@ -347,41 +520,8 @@ public final class GlobalInputTracker {
             }
             workspaceObservers.append(obs)
         }
-        if let monitor = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: { [weak self] event in
-            let location = NSEvent.mouseLocation
-            let kind = GlobalInputTracker.kind(for: event.type)
-            let scrollX = event.type == .scrollWheel ? Double(event.scrollingDeltaX) : 0
-            let scrollY = event.type == .scrollWheel ? Double(event.scrollingDeltaY) : 0
-            let dispatchDirect: @MainActor () -> Void = {
-                guard let self else { return }
-                // Coalesce high-polling-rate mouse moves (up to 1000Hz) to 120Hz with 0.5pt deadzone,
-                // while forwarding clicks and releases immediately with zero Task allocation overhead.
-                if kind == .mouseMoved || kind == .mouseDragged {
-                    let now = CACurrentMediaTime()
-                    let dx = abs(location.x - self.lastDispatchedMovePoint.x)
-                    let dy = abs(location.y - self.lastDispatchedMovePoint.y)
-                    if (dx < 0.5 && dy < 0.5) || (now - self.lastDispatchedMoveTime) < (1.0 / 120.0) {
-                        return
-                    }
-                    self.lastDispatchedMoveTime = now
-                    self.lastDispatchedMovePoint = location
-                }
-                self.processEvent(
-                    globalPoint: location,
-                    kind: kind,
-                    scrollDeltaX: scrollX,
-                    scrollDeltaY: scrollY
-                )
-            }
-            if Thread.isMainThread {
-                MainActor.assumeIsolated { dispatchDirect() }
-            } else {
-                Task { @MainActor in dispatchDirect() }
-            }
-        }) {
-            monitorTokens.append(GlobalEventMonitorToken(monitor: monitor))
-            isTracking = true
-        }
+        monitorTokens.append(GlobalEventMonitorToken(monitor: monitor, remover: monitorRemover))
+        isTracking = true
     }
 
     private func removeMonitors() {
@@ -390,6 +530,11 @@ public final class GlobalInputTracker {
         let wsCenter = NSWorkspace.shared.notificationCenter
         for obs in workspaceObservers { wsCenter.removeObserver(obs) }
         workspaceObservers.removeAll()
+        cancelPendingMoveEvent()
+        bypassMoveCoalescingOnce = false
+        hasDispatchedMoveEvent = false
+        lastDispatchedMoveTime = 0
+        lastDispatchedMovePoint = CGPoint(x: -10_000, y: -10_000)
         invalidateWindowSnapshotCache()
         isTracking = false
     }
