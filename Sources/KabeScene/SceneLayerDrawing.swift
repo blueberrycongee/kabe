@@ -1,0 +1,186 @@
+import Foundation
+import KabeAssets
+import KabeCore
+import KabeScript
+import KabeShader
+import Metal
+import simd
+
+extension SceneRenderer {
+    private func sample(_ name: String, layer l: SceneLayer) throws -> SceneTexture {
+        let sequence = try assets.sequence(name)
+        guard let sprite = sequence.sprite else { return sequence.sample(elapsed) }
+        let proxy = l.textureAnimation
+        var clock = textureClocks[l.id] ?? (name: name, time: 0.0, index: 0)
+        if clock.name != name || proxy.frame != Double(clock.index) {
+            clock.name = name; clock.time = sequence.time(atFrame: proxy.frame)
+        }
+        if proxy.isPlaying { clock.time += Double(frame.dt) * proxy.rate }
+        clock.index = sequence.frame(atTime: clock.time)
+        proxy.frame = Double(clock.index); proxy.bag["framecount"] = .number(Double(sprite.frames.count))
+        textureClocks[l.id] = clock
+        return sequence.sample(clock.time)
+    }
+
+    func drawLayer(
+        _ l: SceneLayer, world: simd_float4x4, source: inout any MTLTexture,
+        background: any MTLTexture, blend: inout String, graph: SceneRenderGraph
+    ) throws -> Bool {
+        let f = l.bag.fields
+        var image: SceneTexture?
+        var descriptor: SceneFields = [:], material = f["material"]?.text
+        switch l.kind {
+        case .image, .model, .fullscreen:
+            let definition = try assets.imageSource(l)
+            material = definition.material; descriptor = definition.descriptor
+            if let model = definition.model {
+                try drawModel(
+                    model, layer: l, material: material, world: world,
+                    source: source, blend: &blend, graph: graph)
+                return false
+            }
+            if let tex = definition.texture { image = try sample(tex, layer: l) }
+        case .text: image = try SceneTexture(texts[l.id, default: SceneTextRenderer()].texture(for: l, device: device))
+        case .particle:
+            try drawParticles(l, material: material, world: world, source: &source, blend: &blend, graph: graph)
+            return false
+        default: break
+        }
+        var passes = try assets.passes(
+            material: material, defaultShader: l.kind == .fullscreen ? "passthrough" : "genericimage2", layer: l)
+        for (i, override) in f.entries("passes").enumerated() where passes.indices.contains(i) { passes[i].override(override) }
+        var pass = passes.removeFirst(); pass.override(f)
+        if image == nil, let tex = pass.textures.first?.text { image = try sample(tex, layer: l) }
+        if image == nil { image = try l.kind == .fullscreen ? SceneTexture(background) : assets.texture("util/white") }
+        guard let image else { throw KabeError.invalidFormat("Missing layer texture") }
+        // The first input may be a sampled atlas frame or a video frame. Do not re-resolve its path in draw().
+        if !pass.textures.isEmpty { pass.textures[0] = .null }
+        let fallback = SIMD2<Float>(descriptor.get("width", image.logicalSize.x), descriptor.get("height", image.logicalSize.y))
+        let size = f.get("size", fallback)
+        var offset = SIMD2<Float>.zero
+        let align = f.get("alignment", "center").lowercased()
+        if align.contains("left") { offset.x = size.x / 2 }
+        if align.contains("right") { offset.x = -size.x / 2 }
+        if align.contains("top") { offset.y = -size.y / 2 }
+        if align.contains("bottom") { offset.y = size.y / 2 }
+        let m = world * translation(SIMD3(offset, 0)) * scaling(SIMD3(size / 2, 1))
+        let projectedUV = try gpu.pipeline(pass, format: .rgba16Float, alpha: false, depth: false).reflection.globalUniforms
+        let bakeUV =
+            image.uv != matrix_identity_float3x3
+            && projectedUV.isDisjoint(with: ["g_Texture0Rotation", "g_Texture0Translation"])
+        let uvBuffer = bakeUV ? try buffer(sceneQuad(uv: image.uv), device) : nil
+        // Image effects address layer UVs, not the viewport. Moving the camera must
+        // not move a mask or change the wavelength of an authored effect.
+        let local = l.kind != .fullscreen && (!passes.isEmpty || l.effects.contains { $0.visible })
+        var surface = source
+        if local {
+            let dim = simd_clamp(abs(size) * resolutionScale, SIMD2(repeating: 1), SIMD2(repeating: 16384))
+            surface = try graph.take(width: Int(ceil(dim.x)), height: Int(ceil(dim.y)))
+        }
+        try graph.draw(
+            pass, to: surface, inputs: [0: image], vertices: uvBuffer, transform: local || l.kind == .fullscreen ? nil : m)
+        blend = pass.blend
+        for p in passes {
+            let next = try graph.take(width: surface.width, height: surface.height)
+            try graph.draw(p, to: next, inputs: [0: SceneTexture(surface)])
+            graph.give(surface); surface = next
+        }
+        if local {
+            surface = try graph.effects(l, source: surface, background: background)
+            try graph.draw(.init(shader: "genericimage2"), to: source, inputs: [0: SceneTexture(surface)], transform: m)
+            graph.give(surface)
+        } else {
+            source = surface
+        }
+        return local
+    }
+
+    private func drawParticles(
+        _ l: SceneLayer, material: String?, world: simd_float4x4, source: inout any MTLTexture,
+        blend: inout String, graph: SceneRenderGraph
+    ) throws {
+        guard let raw = l.bag["particle"] else { throw KabeError.invalidFormat("Missing particle definition") }
+        let bag: SceneBag
+        if let path = raw.text {
+            bag = try assets.json(path, layer: l)
+        } else {
+            bag = particles[l.id]?.definition ?? SceneBag(raw.fields)
+            for (key, value) in raw.fields { bag[key] = value }
+        }
+        if particles[l.id] == nil || (raw.text != nil && particles[l.id]?.definition !== bag) {
+            particles[l.id] = .init(definition: bag, seed: UInt64(truncatingIfNeeded: l.id))
+        }
+        let inv = world.inverse
+        let cursor = inv * SIMD4(camera.worldPointer(frame.pointer), 1)
+        let basis = (camera.view * world).inverse
+        func unit(_ v: SIMD4<Float>) -> SIMD3<Float> {
+            let a = SIMD3(v.x, v.y, v.z)
+            return a / max(0.00001, simd_length(a))
+        }
+        if l.isPlaying { particles[l.id]!.advance(frame.dt, cursor: SIMD3(cursor.x, cursor.y, cursor.z), emitter: world) }
+        var pass = try assets.passes(material: material ?? bag["material"]?.text, defaultShader: "genericparticle", layer: l)[0]
+        pass.override(l.bag.fields)
+        let sequence = try assets.sequence(pass.textures.first?.text ?? "util/white")
+        if !pass.textures.isEmpty { pass.textures[0] = .null }
+        let batches = particles[l.id]!.batches(right: unit(basis.columns.0), up: unit(basis.columns.1), sequence: sequence)
+        guard !batches.isEmpty else { try graph.clear(source); return }
+        for (i, batch) in batches.enumerated() {
+            let image = sequence.sprite == nil ? sequence.sample(elapsed) : sequence.images[batch.image]
+            try graph.draw(
+                pass, to: source, inputs: [0: image], vertices: buffer(batch.vertices, device), count: batch.vertices.count,
+                transform: world, load: i != 0, alpha: true)
+        }
+        blend = pass.blend
+        let next = try graph.take()
+        try graph.draw(.init(shader: "#straight"), to: next, inputs: [0: SceneTexture(source)])
+        graph.give(source); source = next
+    }
+
+    private func drawModel(
+        _ model: SceneModel, layer l: SceneLayer, material: String?, world: simd_float4x4,
+        source: any MTLTexture, blend: inout String, graph: SceneRenderGraph
+    ) throws {
+        var palette: (any MTLBuffer)?
+        if let skeleton = model.skeleton {
+            var matrices = MdlPoseEvaluator.palette(skeleton: skeleton)
+            if l.animations.isEmpty {
+                matrices = MdlPoseEvaluator.palette(skeleton: skeleton, animation: model.animations.first, at: elapsed)
+            } else {
+                for a in l.animations where a.bag.get("visible", true) {
+                    let id = a.bag.get("animation", a.bag.get("id", -1))
+                    guard
+                        let clip = model.animations.first(where: { $0.id == id || $0.name == a.name }) ?? model.animations.first
+                    else { continue }
+                    a.bag["framecount"] = .number(Double(clip.frameCount))
+                    if a.isPlaying && l.isPlaying { a.frame += Double(frame.dt * clip.fps) * a.rate }
+                    let pose = MdlPoseEvaluator.palette(skeleton: skeleton, animation: clip, at: a.frame / Double(clip.fps))
+                    let w = Float(min(1, max(0, a.blend)))
+                    for i in matrices.indices { matrices[i] = matrices[i] * (1 - w) + pose[i] * w }
+                }
+            }
+            matrices += Array(repeating: matrix_identity_float4x4, count: 128 - matrices.count)
+            palette = try buffer(matrices, device)
+        }
+        let depth = try graph.take(depth: true)
+        defer { graph.give(depth) }
+        var load = false
+        for mesh in model.meshes {
+            for var pass in try assets.meshPasses(mesh, material: material, layer: l) {
+                if pass.shader == "#lit" || pass.shader == "generic3d" {
+                    let state = bridge.sceneState()
+                    pass.constants["ambient"] = ShaderValue(.init(state.ambientColor))
+                    pass.constants["sky"] = ShaderValue(.init(state.skylightColor))
+                    if let light = bridge.layers.first(where: { $0.kind == .light && $0.visible }) {
+                        pass.constants["lightColor"] = ShaderValue(.init(light.color * light.bag.get("intensity", 1.0)))
+                        pass.constants["lightDirection"] = ShaderValue(.init(light.origin - l.origin))
+                    }
+                }
+                try graph.draw(
+                    pass, to: source, vertices: mesh.vertices, indices: mesh.indices, count: mesh.count,
+                    transform: world, palette: palette, load: load, depth: depth)
+                blend = pass.blend; load = true
+            }
+        }
+        if !load { try graph.clear(source) }
+    }
+}

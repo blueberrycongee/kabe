@@ -1,0 +1,303 @@
+import Foundation
+import KabeAssets
+import KabeCore
+import KabeShader
+import KabeVideo
+import Metal
+import MetalKit
+import simd
+
+private struct SceneMount: VFSMount {
+    let source: any VirtualFileSystem
+    var mountName: String { "scene" }
+    func exists(_ path: String) -> Bool { source.exists(path) }
+    func readData(_ path: String) throws -> Data { try source.readData(path) }
+    func listFiles(prefix: String) -> [String] { source.listFiles(prefix: prefix) }
+}
+
+struct SceneTexture {
+    let texture: any MTLTexture
+    var sampler: (any MTLSamplerState)?
+    var videoFrame: VideoFrame?
+    var logicalSize: SIMD2<Float>
+    var uv = matrix_identity_float3x3
+    init(_ texture: any MTLTexture) {
+        self.texture = texture
+        logicalSize = [Float(texture.width), Float(texture.height)]
+    }
+    var resolution: SIMD4<Float> { [Float(texture.width), Float(texture.height), logicalSize.x, logicalSize.y] }
+}
+
+struct AnimatedTexture {
+    let images: [SceneTexture]
+    let sprite: TexSpriteAnimation?
+    let video: VideoWallpaperController?
+    private let starts: [Double]
+    init(images: [SceneTexture], sprite: TexSpriteAnimation?, video: VideoWallpaperController?) {
+        self.images = images; self.sprite = sprite; self.video = video
+        var t = 0.0
+        starts =
+            sprite?.frames.map { f in
+                defer { t += Double(f.frameTime) }; return t
+            } ?? []
+    }
+    func time(atFrame frame: Double) -> Double {
+        guard !starts.isEmpty, frame.isFinite else { return 0 }
+        let index = Int(min(Double(starts.count - 1), max(0, frame)))
+        return starts[index]
+    }
+    func frame(atTime time: Double) -> Int {
+        guard let duration = sprite?.duration, duration > 0, time.isFinite else { return 0 }
+        var phase = time.truncatingRemainder(dividingBy: duration)
+        if phase < 0 { phase += duration }
+        var lo = 0, hi = starts.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if starts[mid] <= phase { lo = mid + 1 } else { hi = mid }
+        }
+        return max(0, lo - 1)
+    }
+    func sample(_ time: Double) -> SceneTexture {
+        if let frame = video?.latestFrame, let t = frame.metalTexture {
+            var result = SceneTexture(t); result.videoFrame = frame
+            return result
+        }
+        guard let f = sprite?.sampleFrame(at: time), images.indices.contains(f.imageId) else { return images[0] }
+        var result = images[f.imageId]
+        if let sprite, sprite.gifWidth > 0, sprite.gifHeight > 0 {
+            result.logicalSize = [Float(sprite.gifWidth), Float(sprite.gifHeight)]
+        }
+        result.uv = f.uvTransform
+        return result
+    }
+}
+
+struct SceneMesh {
+    let vertices, indices: any MTLBuffer
+    let count: Int
+    let material: String?
+    let skinned: Bool
+}
+struct SceneModel {
+    let meshes: [SceneMesh]
+    let skeleton: MdlSkeleton?
+    let animations: [MdlAnimation]
+}
+
+struct SceneImageSource {
+    var descriptor: SceneFields = [:]
+    var model: SceneModel?
+    var material, texture: String?
+}
+
+final class SceneResources {
+    let vfs: CompositeVFS
+    let device: any MTLDevice
+    let builtinLighting: Bool
+    let builtinImageVertex: Bool
+    private let bridge: SceneScriptBridge
+    private struct MeshKey: Hashable { let path, skeleton: String; let clips: [String] }
+    private var textures: [String: AnimatedTexture] = [:], models: [MeshKey: SceneModel] = [:]
+    private struct JSONKey: Hashable { let layer: Int; let effect: ObjectIdentifier?; let path: String }
+    private var documents: [JSONKey: SceneBag] = [:]
+
+    init(device: any MTLDevice, vfs: any VirtualFileSystem, bridge: SceneScriptBridge) {
+        self.device = device; self.bridge = bridge
+        builtinLighting = !vfs.exists("shaders/generic3d.frag")
+        builtinImageVertex = !vfs.exists("shaders/genericimage2.vert")
+        self.vfs = CompositeVFS(mounts: [SceneMount(source: vfs), BuiltinAssetsProvider()])
+    }
+    func json(_ path: String, layer: SceneLayer, effect: SceneEffect? = nil) throws -> SceneBag {
+        let key = JSONKey(layer: layer.id, effect: effect.map(ObjectIdentifier.init), path: path)
+        if let existing = documents[key] { return existing }
+        let raw = try JSONDecoder().decode(SceneFields.self, from: vfs.readData(path))
+        let bag = SceneBag(raw)
+        try bridge.bind(bag, layer: layer, effect: effect, vfs: vfs)
+        documents[key] = bag
+        return bag
+    }
+    func imageSource(_ layer: SceneLayer) throws -> SceneImageSource {
+        let f = layer.bag.fields
+        var result = SceneImageSource(material: f["material"]?.text)
+        let path = f["model"]?.text ?? f["image"]?.text ?? f["fullscreen"]?.text
+        var mesh = f["puppet"]?.text
+        if let path, path.lowercased().hasSuffix(".json") {
+            let d = try json(path, layer: layer).fields
+            result.descriptor = d; result.material = result.material ?? d["material"]?.text
+            result.texture = d["texture"]?.text
+            mesh = mesh ?? d["puppet"]?.text ?? d["model"]?.text
+        } else if let path, path.lowercased().hasSuffix(".mdl") {
+            mesh = mesh ?? path
+        } else if let path, !path.isEmpty {
+            result.texture = path
+        }
+        if let mesh {
+            let skeleton = f["skeleton"]?.text ?? result.descriptor["skeleton"]?.text
+            let tracks = f.entries("animationlayers").compactMap { $0["file"]?.text }.filter {
+                $0.lowercased().hasSuffix(".mdla")
+            }
+            result.model = try model(mesh, skeleton: skeleton, tracks: tracks)
+        }
+        return result
+    }
+    func texture(_ name: String, at time: Double = 0) throws -> SceneTexture {
+        try sequence(name).sample(time)
+    }
+    func sequence(_ name: String) throws -> AnimatedTexture {
+        if let cached = textures[name] { return cached }
+        let path = [name, "materials/\(name)", "materials/\(name).tex", "\(name).tex"].first(where: vfs.exists)
+        guard let path else { throw KabeError.fileNotFound(name) }
+        let data = try vfs.readData(path)
+        let result: AnimatedTexture
+        if path.lowercased().hasSuffix(".tex") {
+            let tex = try TexParser.parse(data)
+            if let mp4 = tex.embeddedVideoData {
+                let player = VideoWallpaperController(configuration: .init(isMuted: true))
+                try player.load(data: mp4, fileExtension: "mp4")
+                try player.play()
+                result = try AnimatedTexture(images: [texture("util/black")], sprite: nil, video: player)
+            } else {
+                let sampler = device.makeSamplerState(descriptor: TexMetalUploader.samplerDescriptor(for: tex.flags))
+                let images = try tex.images.indices.map { i -> SceneTexture in
+                    var image = try SceneTexture(TexMetalUploader.upload(tex, imageIndex: i, device: device))
+                    image.logicalSize = [Float(tex.imageWidth), Float(tex.imageHeight)]
+                    image.uv.columns.0.x = image.logicalSize.x / Float(tex.textureWidth)
+                    image.uv.columns.1.y = image.logicalSize.y / Float(tex.textureHeight)
+                    image.sampler = sampler
+                    return image
+                }
+                guard !images.isEmpty else { throw KabeError.invalidFormat("Empty TEX: \(path)") }
+                result = AnimatedTexture(images: images, sprite: tex.animation, video: nil)
+            }
+        } else {
+            let t = try MTKTextureLoader(device: device).newTexture(data: data, options: [.SRGB: false])
+            result = AnimatedTexture(images: [SceneTexture(t)], sprite: nil, video: nil)
+        }
+        textures[name] = result
+        return result
+    }
+
+    private func model(_ path: String, skeleton: String?, tracks: [String]) throws -> SceneModel {
+        let base = (path as NSString).deletingPathExtension
+        var files = tracks
+        if files.isEmpty, vfs.exists(base + ".mdla") { files.append(base + ".mdla") }
+        let key = MeshKey(path: path, skeleton: skeleton ?? base + ".mdls", clips: files)
+        if let model = models[key] { return model }
+        let file = try MdlParser.parse(vfs.readData(path))
+        let skel =
+            try skeleton != nil || vfs.exists(key.skeleton)
+            ? MdlParser.parseSkeleton(vfs.readData(key.skeleton)) : file.skeleton
+        var clips = file.animations, loaded = Set<String>()
+        for name in files where loaded.insert(name).inserted {
+            clips += try MdlParser.parseAnimations(vfs.readData(name), meshCount: file.meshes.count)
+        }
+        guard (skel?.bones.count ?? 0) <= 128 else { throw KabeError.resourceLimitExceeded("ShaderABI supports 128 bones") }
+        let meshes = try file.meshes.filter { !$0.indices.isEmpty }.map { mesh in
+            let skinned = mesh.vertexFormat & 0x1800000 != 0
+            let vertices = try mesh.vertices.map { v in
+                var indices = v.boneIndices
+                for i in 0..<4 {
+                    if v.boneWeights[i] == 0 {
+                        indices[i] = 0
+                    } else if indices[i] >= skel?.bones.count ?? 0 {
+                        throw KabeError.invalidFormat("Missing bone in \(path)")
+                    }
+                }
+                return KabeShaderVertex(
+                    position: v.position, normal: v.normal, texCoord: v.uv, boneIndices: indices, boneWeights: v.boneWeights)
+            }
+            return try SceneMesh(
+                vertices: buffer(vertices, device), indices: buffer(mesh.indices, device),
+                count: mesh.indices.count, material: mesh.materialPaths.first, skinned: skinned)
+        }
+        let model = SceneModel(meshes: meshes, skeleton: skel, animations: clips)
+        models[key] = model
+        return model
+    }
+    deinit { for t in textures.values { t.video?.stop() } }
+}
+
+func buffer<T>(_ values: [T], _ device: any MTLDevice) throws -> any MTLBuffer {
+    try values.withUnsafeBytes {
+        guard let address = $0.baseAddress, !$0.isEmpty,
+            let buffer = device.makeBuffer(bytes: address, length: $0.count, options: .storageModeShared)
+        else {
+            throw KabeError.resourceLimitExceeded("Metal buffer allocation")
+        }
+        return buffer
+    }
+}
+
+struct ScenePass {
+    var shader: String
+    var combos: [String: Int] = [:]
+    var constants: SceneFields = [:]
+    var textures: [ShaderValue] = []
+    var blend = "normal"
+    var target: String?
+    var targetScale: Float = 1
+    var bindings: [Int: String] = [:]
+
+    mutating func override(_ f: SceneFields) {
+        shader = f.get("shader", shader); blend = f.get("blending", blend)
+        target = f["target"]?.text ?? target
+        for binding in f.entries("bind") {
+            if let slot = binding["index"].flatMap(Int.decodeSceneValue), (0..<16).contains(slot) {
+                bindings[slot] = binding["name"]?.text
+            }
+        }
+        combos.merge(f["combos"]?.fields.compactMapValues(Int.decodeSceneValue) ?? [:]) { _, new in new }
+        constants.merge(f["constantshadervalues"]?.fields ?? [:]) { _, new in new }
+        for (i, v) in (f["textures"]?.list ?? []).prefix(16).enumerated() {
+            if textures.count <= i { textures.append(v) } else if v != .null { textures[i] = v }
+        }
+    }
+}
+
+extension SceneResources {
+    func meshPasses(_ mesh: SceneMesh, material: String?, layer: SceneLayer) throws -> [ScenePass] {
+        let path = material ?? mesh.material.flatMap { $0.isEmpty ? nil : $0 }
+        return try passes(material: path, defaultShader: "generic3d", layer: layer).map {
+            var pass = $0
+            pass.override(layer.bag.fields)
+            if mesh.skinned {
+                pass.combos["SKINNING"] = 1
+                if pass.shader == "genericimage2", builtinImageVertex { pass.shader = "#puppet" }
+            }
+            if pass.shader == "generic3d", builtinLighting { pass.shader = "#lit" }
+            return pass
+        }
+    }
+    func passes(material: String?, defaultShader: String, layer: SceneLayer, effect: SceneEffect? = nil) throws -> [ScenePass] {
+        guard let material, !material.isEmpty else { return [.init(shader: defaultShader)] }
+        let path = [material, "materials/\(material).json"].first(where: vfs.exists) ?? material
+        let definitions = try json(path, layer: layer, effect: effect).fields.entries("passes")
+        guard !definitions.isEmpty else { throw KabeError.invalidFormat("No passes in \(path)") }
+        return definitions.map {
+            var pass = ScenePass(shader: defaultShader); pass.override($0); return pass
+        }
+    }
+    func effects(_ effect: SceneEffect, layer: SceneLayer) throws -> [ScenePass] {
+        let file = effect.bag.get("file", ""), path = vfs.exists(file) ? file : "effects/\(file)/effect.json"
+        let definition = try json(path, layer: layer, effect: effect).fields
+        let entries = definition.entries("passes")
+        let overrides = effect.bag.fields.entries("passes")
+        var result: [ScenePass] = []
+        for entry in entries {
+            var passes = try passes(
+                material: entry["material"]?.text, defaultShader: "passthrough", layer: layer, effect: effect)
+            for i in passes.indices {
+                passes[i].override(entry)
+                if overrides.indices.contains(result.count) { passes[i].override(overrides[result.count]) }
+                if let target = passes[i].target,
+                    let fbo = definition.entries("fbos").first(where: { $0["name"]?.text == target })
+                {
+                    passes[i].targetScale = max(1, fbo.get("scale", Float(1)))
+                }
+                passes[i].constants.merge(effect.bag.fields) { _, new in new }
+                result.append(passes[i])
+            }
+        }
+        return result
+    }
+}
