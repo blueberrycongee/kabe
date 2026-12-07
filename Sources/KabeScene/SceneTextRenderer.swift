@@ -17,22 +17,26 @@ struct SceneTextRenderer {
     private var previous: Style?
     private var cached: (any MTLTexture)?
     private var revision: UInt64?
-    private var fontDescriptorCache: [String: CTFontDescriptor] = [:]
+    private var fontDescriptorCache: [String: CTFontDescriptor?] = [:]
     private(set) var rasterizations = 0
 
     private mutating func resolveFont(named fontSpec: String, pointSize: CGFloat, vfs: (any VirtualFileSystem)?) -> CTFont {
         let trimmed = fontSpec.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty, let vfs {
-            if let desc = fontDescriptorCache[trimmed] {
-                return CTFontCreateWithFontDescriptor(desc, pointSize, nil)
-            }
-            let candidates = [trimmed, "fonts/\(trimmed)"]
-            if let found = candidates.first(where: { vfs.exists($0) }),
-               let fontData = try? vfs.readData(found),
-               let descriptors = CTFontManagerCreateFontDescriptorsFromData(fontData as CFData) as? [CTFontDescriptor],
-               let first = descriptors.first {
-                fontDescriptorCache[trimmed] = first
-                return CTFontCreateWithFontDescriptor(first, pointSize, nil)
+            if let cachedEntry = fontDescriptorCache[trimmed] {
+                if let desc = cachedEntry {
+                    return CTFontCreateWithFontDescriptor(desc, pointSize, nil)
+                }
+            } else {
+                let candidates = [trimmed, "fonts/\(trimmed)"]
+                if let found = candidates.first(where: { vfs.exists($0) }),
+                   let fontData = try? vfs.readData(found),
+                   let descriptors = CTFontManagerCreateFontDescriptorsFromData(fontData as CFData) as? [CTFontDescriptor],
+                   let first = descriptors.first {
+                    fontDescriptorCache[trimmed] = first
+                    return CTFontCreateWithFontDescriptor(first, pointSize, nil)
+                }
+                fontDescriptorCache[trimmed] = .some(nil)
             }
         }
         let fallbackName = trimmed.isEmpty ? "Helvetica" : ((trimmed as NSString).lastPathComponent as NSString).deletingPathExtension

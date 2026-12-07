@@ -239,7 +239,6 @@ private struct WallpaperCardView: View {
     let onReveal: () -> Void
 
     @State private var isHovered = false
-    @State private var isPulsing = false
 
     private let cardShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
 
@@ -271,20 +270,10 @@ private struct WallpaperCardView: View {
                     Spacer(minLength: 4)
 
                     if isActive {
-                        ZStack {
-                            Circle()
-                                .fill(.green.opacity(0.42))
-                                .frame(width: 15, height: 15)
-                                .scaleEffect(isPulsing ? 1.18 : 0.72)
-                                .opacity(isPulsing ? 0.12 : 0.38)
-                            Circle()
-                                .fill(.green)
-                                .frame(width: 7, height: 7)
-                        }
-                        .animation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true), value: isPulsing)
-                        .onAppear {
-                            isPulsing = true
-                        }
+                        Circle()
+                            .fill(.green)
+                            .frame(width: 7, height: 7)
+                            .shadow(color: .green.opacity(0.75), radius: 4)
                     }
                 }
                 .padding(.horizontal, 11)
