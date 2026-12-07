@@ -184,6 +184,7 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
         let mode: PlaybackMode
         let isBool: Bool
         let isRelative: Bool
+        var isPlaying: Bool
         var time: Double = 0
         var baseNumbers: [Double]
         weak var layer: SceneLayer?
@@ -233,6 +234,9 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
             }
 
             let isRelative = animMap.get("relative", false)
+            let animationName = options.get("name", "")
+            let startPaused = options.get("startpaused", !animationName.isEmpty)
+            let isPlaying = options.get("autostart", !startPaused)
             return PropertyKeyframeAnimation(
                 channels: parsedChannels,
                 fps: fps,
@@ -240,6 +244,7 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
                 mode: mode,
                 isBool: isBool,
                 isRelative: isRelative,
+                isPlaying: isPlaying,
                 time: 0,
                 baseNumbers: baseValue.numbers,
                 layer: layer,
@@ -359,8 +364,12 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
             return .array(components.map(ShaderValue.number))
         }
 
-        func apply() { write(evaluatedValue()) }
+        func apply() {
+            guard isPlaying else { return }
+            write(evaluatedValue())
+        }
         mutating func advanceAndApply(_ dt: Double) {
+            guard isPlaying else { return }
             if dt.isFinite, dt > 0 { time += dt }
             apply()
         }
