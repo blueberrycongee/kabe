@@ -1,0 +1,200 @@
+{
+  "camera": {
+    "center": "0 0 0",
+    "eye": "0 0 1",
+    "up": "0 1 0"
+  },
+  "general": {
+    "ambientcolor": "0.18 0.24 0.34",
+    "bloom": {
+      "user": "bloom_enabled",
+      "value": true
+    },
+    "bloomstrength": 0.92,
+    "bloomthreshold": 0.66,
+    "bloomtint": "0.75 0.96 1.0",
+    "cameraparallax": true,
+    "cameraparallaxamount": 0.035,
+    "cameraparallaxdelay": 0.12,
+    "cameraparallaxmouseinfluence": 1.0,
+    "camerashake": false,
+    "clearcolor": "0.02 0.03 0.07",
+    "clearenabled": true,
+    "orthogonalprojection": {
+      "height": 1080,
+      "width": 1920
+    },
+    "skylightcolor": "0.24 0.36 0.48"
+  },
+  "objects": [
+    {
+      "alignment": "center",
+      "alpha": 1.0,
+      "angles": "0 0 0",
+      "color": "1 1 1",
+      "effects": [
+        {
+          "alpha": 1.0,
+          "file": "effects/waterwaves/effect.json",
+          "name": "waterwaves",
+          "passes": [
+            {
+              "constantshadervalues": {
+                "speed": {
+                  "user": "wave_speed",
+                  "value": 1.0
+                },
+                "strength": 0.42
+              }
+            }
+          ],
+          "visible": true
+        },
+        {
+          "alpha": 1.0,
+          "file": "effects/tint/effect.json",
+          "name": "tint",
+          "passes": [
+            {
+              "constantshadervalues": {
+                "color": {
+                  "user": "aurora_color",
+                  "value": "0.22 0.95 0.78"
+                },
+                "strength": 0.45
+              }
+            }
+          ],
+          "visible": true
+        }
+      ],
+      "id": 1,
+      "image": "models/aurora_sky.json",
+      "name": "Aurora Sky",
+      "origin": "960 540 0",
+      "parallaxDepth": "0.35 0.35",
+      "scale": "1 1 1",
+      "size": "2048 1152",
+      "visible": true
+    },
+    {
+      "alignment": "center",
+      "alpha": {
+        "script": "scripts/breath_alpha.js",
+        "scriptproperties": {
+          "maxAlpha": 0.52,
+          "minAlpha": 0.26,
+          "phase": 0.0,
+          "speed": 0.85
+        },
+        "value": 0.38
+      },
+      "angles": "0 0 0",
+      "blending": "additive",
+      "color": {
+        "user": "aurora_color",
+        "value": "0.22 0.95 0.78"
+      },
+      "colorblendmode": "additive",
+      "id": 2,
+      "image": "models/aurora_glow.json",
+      "name": "Aurora Glow",
+      "origin": {
+        "script": "scripts/glow_drift.js",
+        "value": "960 640 0"
+      },
+      "parallaxDepth": "0.65 0.65",
+      "scale": "1.08 1.04 1",
+      "size": "1920 900",
+      "visible": true
+    },
+    {
+      "alpha": {
+        "user": "star_alpha",
+        "value": 0.85
+      },
+      "angles": "0 0 0",
+      "blending": "additive",
+      "color": "1 1 1",
+      "colorblendmode": "additive",
+      "id": 3,
+      "name": "Cosmic Stardust",
+      "origin": "960 540 0",
+      "parallaxDepth": "0.90 0.90",
+      "particle": "particles/stardust.json",
+      "scale": "1 1 1",
+      "visible": true
+    },
+    {
+      "alignment": "center",
+      "alpha": {
+        "script": "scripts/breath_alpha.js",
+        "scriptproperties": {
+          "maxAlpha": 0.96,
+          "minAlpha": 0.72,
+          "phase": 1.1,
+          "speed": 1.15
+        },
+        "value": 0.9
+      },
+      "angles": "0 0 0",
+      "color": "0.94 0.98 1.0",
+      "font": "HelveticaNeue-Light",
+      "horizontalalign": "center",
+      "id": 4,
+      "name": "ClockDisplay",
+      "origin": "960 955 0",
+      "parallaxDepth": "0.15 0.15",
+      "pointsize": 76,
+      "scale": "1 1 1",
+      "shadow": true,
+      "shadowblur": 12,
+      "shadowcolor": "0.02 0.08 0.16",
+      "shadowoffset": "0 -3",
+      "size": "640 112",
+      "text": {
+        "script": "scripts/clock.js",
+        "value": "20:00:00"
+      },
+      "verticalalign": "center",
+      "visible": true
+    },
+    {
+      "alignment": "center",
+      "alpha": {
+        "script": "scripts/breath_alpha.js",
+        "scriptproperties": {
+          "maxAlpha": 0.90,
+          "minAlpha": 0.60,
+          "phase": 2.2,
+          "speed": 1.15
+        },
+        "value": 0.78
+      },
+      "angles": "0 0 0",
+      "color": {
+        "user": "aurora_color",
+        "value": "0.22 0.95 0.78"
+      },
+      "font": "HelveticaNeue-Medium",
+      "horizontalalign": "center",
+      "id": 5,
+      "name": "AccentTagline",
+      "origin": "960 892 0",
+      "parallaxDepth": "0.15 0.15",
+      "pointsize": 20,
+      "scale": "1 1 1",
+      "shadow": true,
+      "shadowblur": 8,
+      "shadowcolor": "0.01 0.05 0.12",
+      "shadowoffset": "0 -2",
+      "size": "920 48",
+      "text": {
+        "user": "accent_text",
+        "value": "NORTHERN LIGHTS · KABE"
+      },
+      "verticalalign": "center",
+      "visible": true
+    }
+  ]
+}

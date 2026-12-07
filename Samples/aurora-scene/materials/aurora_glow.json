@@ -1,0 +1,14 @@
+{
+  "passes": [
+    {
+      "blending": "additive",
+      "cullmode": "nocull",
+      "depthtest": "disabled",
+      "depthwrite": "disabled",
+      "shader": "genericimage2",
+      "textures": [
+        "aurora_glow"
+      ]
+    }
+  ]
+}
