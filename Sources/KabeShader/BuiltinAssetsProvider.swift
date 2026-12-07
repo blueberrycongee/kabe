@@ -222,10 +222,12 @@ public struct BuiltinAssetsProvider: VFSMount, Sendable {
         put("materials/util/solidlayer.json", #"{"passes":[{"shader":"genericimage2","blending":"normal","cullmode":"nocull","depthtest":"disabled","depthwrite":"disabled","textures":["util/white"]}]}"#)
         put("materials/util/solidlayer_instance.json", #"{"passes":[{"shader":"genericimage2","blending":"normal","cullmode":"nocull","depthtest":"disabled","depthwrite":"disabled","textures":["util/white"]}]}"#)
         put("materials/util/fullscreenlayer.json", #"{"passes":[{"shader":"passthrough","blending":"normal","cullmode":"nocull","depthtest":"disabled","depthwrite":"disabled","textures":[null]}]}"#)
-        for (name, rgb) in ["white": [255,255,255], "black": [0,0,0], "normal": [128,128,255]] {
+        for (name, rgb) in ["white": [255,255,255], "black": [0,0,0], "normal": [128,128,255], "noflow": [128,128,0]] {
             files["materials/util/\(name).tex"] = solidTexture(rgb.map(UInt8.init))
         }
-        files["materials/util/noise.tex"] = noiseTexture(size: 128)
+        let noiseTex = noiseTexture(size: 128)
+        files["materials/util/noise.tex"] = noiseTex
+        files["materials/util/clouds_256.tex"] = noiseTex
         let softDot = softParticleTexture(size: 32)
         let haloTex = haloTexture(size: 64)
         let shaftTex = lightShaftTexture(width: 64, height: 128)
@@ -361,9 +363,9 @@ public struct BuiltinAssetsProvider: VFSMount, Sendable {
             for x in 0..<size {
                 let dx = (Double(x) - half) / half, dy = (Double(y) - half) / half
                 let r = min(1.0, (dx * dx + dy * dy).squareRoot())
-                let glow = pow(max(0.0, 1.0 - r), 2.2)
-                let ring = exp(-pow((r - 0.55) * 6.0, 2.0)) * 0.45
-                let a = UInt8(max(0, min(255, Int((min(1.0, glow + ring) * 255.0).rounded()))))
+                let core = exp(-r * r * 14.0) * 0.9
+                let aura = pow(max(0.0, 1.0 - r), 3.5) * 0.35
+                let a = UInt8(max(0, min(255, Int((min(1.0, core + aura) * 255.0).rounded()))))
                 pixels.append(contentsOf: [255, 255, 255, a])
             }
         }

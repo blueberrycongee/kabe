@@ -106,7 +106,8 @@ struct SceneCamera {
         return abs(d.z) < 1e-8 ? start : start - d * (start.z / d.z)
     }
     func localTransform(_ l: SceneLayer) -> simd_float4x4 {
-        let a = SIMD3<Float>(l.angles) * (.pi / 180)
+        // Wallpaper Engine scene.json stores Euler angles in radians (e.g. -3.142 for -180°).
+        let a = SIMD3<Float>(l.angles)
         let rotation =
             simd_quatf(angle: a.z, axis: [0, 0, 1]) * simd_quatf(angle: a.y, axis: [0, 1, 0])
             * simd_quatf(angle: a.x, axis: [1, 0, 0])

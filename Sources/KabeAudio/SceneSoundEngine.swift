@@ -43,21 +43,46 @@ public struct SceneSoundTrackInfo: Equatable, Sendable {
 }
 
 public final class SceneSoundEngine: @unchecked Sendable {
+    private static let maxInMemoryFrames: AVAudioFramePosition = 512_000
+
     private final class Track {
         let id: String
-        let buffer: AVAudioPCMBuffer
+        let buffer: AVAudioPCMBuffer?
+        let file: AVAudioFile?
+        let ownedTemporaryURL: URL?
+        let format: AVAudioFormat
+        let frameCount: Int
         let player: AVAudioPlayerNode
         var mode: SceneSoundPlaybackMode
         var volume: Float
         var randomTimer: DispatchSourceTimer?
         var schedulingGeneration: UInt64 = 0
 
-        init(id: String, buffer: AVAudioPCMBuffer, mode: SceneSoundPlaybackMode, volume: Float) {
+        init(
+            id: String,
+            buffer: AVAudioPCMBuffer?,
+            file: AVAudioFile?,
+            ownedTemporaryURL: URL?,
+            format: AVAudioFormat,
+            frameCount: Int,
+            mode: SceneSoundPlaybackMode,
+            volume: Float
+        ) {
             self.id = id
             self.buffer = buffer
+            self.file = file
+            self.ownedTemporaryURL = ownedTemporaryURL
+            self.format = format
+            self.frameCount = frameCount
             self.mode = mode
             self.volume = volume
             self.player = AVAudioPlayerNode()
+        }
+
+        deinit {
+            if let ownedTemporaryURL {
+                try? FileManager.default.removeItem(at: ownedTemporaryURL)
+            }
         }
     }
 
@@ -130,9 +155,9 @@ public final class SceneSoundEngine: @unchecked Sendable {
                 id: $0.id,
                 mode: $0.mode,
                 volume: $0.volume,
-                sampleRate: $0.buffer.format.sampleRate,
-                channelCount: Int($0.buffer.format.channelCount),
-                frameCount: Int($0.buffer.frameLength)
+                sampleRate: $0.format.sampleRate,
+                channelCount: Int($0.format.channelCount),
+                frameCount: $0.frameCount
             )
         }.sorted { $0.id < $1.id }
     }
@@ -149,11 +174,7 @@ public final class SceneSoundEngine: @unchecked Sendable {
         mode: SceneSoundPlaybackMode = .single,
         volume: Float = 1
     ) throws {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            throw KabeError.fileNotFound(fileURL.path)
-        }
-        let buffer = try SceneSoundEngine.decodeAudioFile(at: fileURL)
-        try installTrack(id: id, buffer: buffer, mode: mode, volume: volume)
+        try loadTrackInternal(id: id, fileURL: fileURL, ownedTemporaryURL: nil, mode: mode, volume: volume)
     }
 
     public func loadTrack(
@@ -169,11 +190,56 @@ public final class SceneSoundEngine: @unchecked Sendable {
             .appendingPathExtension(sanitizedExtension)
         do {
             try data.write(to: temporaryURL, options: .atomic)
-            defer { try? FileManager.default.removeItem(at: temporaryURL) }
-            try loadTrack(id: id, fileURL: temporaryURL, mode: mode, volume: volume)
+            try loadTrackInternal(id: id, fileURL: temporaryURL, ownedTemporaryURL: temporaryURL, mode: mode, volume: volume)
         } catch {
             try? FileManager.default.removeItem(at: temporaryURL)
             throw error
+        }
+    }
+
+    private func loadTrackInternal(
+        id: String,
+        fileURL: URL,
+        ownedTemporaryURL: URL?,
+        mode: SceneSoundPlaybackMode,
+        volume: Float
+    ) throws {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            throw KabeError.fileNotFound(fileURL.path)
+        }
+        let audioFile = try AVAudioFile(forReading: fileURL)
+        guard audioFile.length > 0 else {
+            throw KabeError.invalidFormat("Audio file has no frames: \(fileURL.path)")
+        }
+        guard audioFile.length <= Int64(AVAudioFrameCount.max) else {
+            throw KabeError.resourceLimitExceeded("Audio file is too large: \(fileURL.path)")
+        }
+        if audioFile.length <= Self.maxInMemoryFrames {
+            let buffer = try SceneSoundEngine.decodeAudioFile(audioFile, path: fileURL.path)
+            if let ownedTemporaryURL {
+                try? FileManager.default.removeItem(at: ownedTemporaryURL)
+            }
+            try installTrack(
+                id: id,
+                buffer: buffer,
+                file: nil,
+                ownedTemporaryURL: nil,
+                format: buffer.format,
+                frameCount: Int(buffer.frameLength),
+                mode: mode,
+                volume: volume)
+        } else {
+            // Stream long background music/ambience directly from AVAudioFile instead of decoding
+            // hundreds of megabytes of uncompressed PCM into RAM.
+            try installTrack(
+                id: id,
+                buffer: nil,
+                file: audioFile,
+                ownedTemporaryURL: ownedTemporaryURL,
+                format: audioFile.processingFormat,
+                frameCount: Int(audioFile.length),
+                mode: mode,
+                volume: volume)
         }
     }
 
@@ -256,16 +322,33 @@ public final class SceneSoundEngine: @unchecked Sendable {
         return tracks[id]?.volume
     }
 
-    private func installTrack(id: String, buffer: AVAudioPCMBuffer, mode: SceneSoundPlaybackMode, volume: Float) throws {
+    private func installTrack(
+        id: String,
+        buffer: AVAudioPCMBuffer?,
+        file: AVAudioFile?,
+        ownedTemporaryURL: URL?,
+        format: AVAudioFormat,
+        frameCount: Int,
+        mode: SceneSoundPlaybackMode,
+        volume: Float
+    ) throws {
         lock.lock()
         if let existing = tracks.removeValue(forKey: id) {
             existing.randomTimer?.cancel()
             existing.player.stop()
             engine.detach(existing.player)
         }
-        let track = Track(id: id, buffer: buffer, mode: mode, volume: volume.clamped(to: 0...1))
+        let track = Track(
+            id: id,
+            buffer: buffer,
+            file: file,
+            ownedTemporaryURL: ownedTemporaryURL,
+            format: format,
+            frameCount: frameCount,
+            mode: mode,
+            volume: volume.clamped(to: 0...1))
         engine.attach(track.player)
-        engine.connect(track.player, to: engine.mainMixerNode, format: buffer.format)
+        engine.connect(track.player, to: engine.mainMixerNode, format: format)
         tracks[id] = track
         applyVolumesLocked()
         if state == .playing {
@@ -281,21 +364,14 @@ public final class SceneSoundEngine: @unchecked Sendable {
         lock.unlock()
     }
 
-    private static func decodeAudioFile(at url: URL) throws -> AVAudioPCMBuffer {
-        let audioFile = try AVAudioFile(forReading: url)
-        guard audioFile.length > 0 else {
-            throw KabeError.invalidFormat("Audio file has no frames: \(url.path)")
-        }
-        guard audioFile.length <= Int64(AVAudioFrameCount.max) else {
-            throw KabeError.resourceLimitExceeded("Audio file is too large: \(url.path)")
-        }
+    private static func decodeAudioFile(_ audioFile: AVAudioFile, path: String) throws -> AVAudioPCMBuffer {
         let capacity = AVAudioFrameCount(audioFile.length)
         guard let buffer = AVAudioPCMBuffer(pcmFormat: audioFile.processingFormat, frameCapacity: capacity) else {
-            throw KabeError.invalidFormat("Unable to allocate audio buffer for \(url.path)")
+            throw KabeError.invalidFormat("Unable to allocate audio buffer for \(path)")
         }
         try audioFile.read(into: buffer)
         guard buffer.frameLength > 0 else {
-            throw KabeError.invalidFormat("Audio file decoded to zero frames: \(url.path)")
+            throw KabeError.invalidFormat("Audio file decoded to zero frames: \(path)")
         }
         return buffer
     }
@@ -315,8 +391,12 @@ public final class SceneSoundEngine: @unchecked Sendable {
         track.schedulingGeneration &+= 1
         switch track.mode {
         case .loop:
-            track.player.scheduleBuffer(track.buffer, at: nil, options: .loops)
-            track.player.play()
+            if let buffer = track.buffer {
+                track.player.scheduleBuffer(buffer, at: nil, options: .loops)
+                track.player.play()
+            } else {
+                scheduleOneShotLocked(track, generation: track.schedulingGeneration)
+            }
         case .single:
             scheduleOneShotLocked(track, generation: track.schedulingGeneration)
         case .random:
@@ -326,8 +406,14 @@ public final class SceneSoundEngine: @unchecked Sendable {
 
     private func scheduleOneShotLocked(_ track: Track, generation: UInt64) {
         let id = track.id
-        track.player.scheduleBuffer(track.buffer, at: nil, options: [], completionCallbackType: .dataPlayedBack) { [weak self] _ in
-            self?.trackDidFinish(id: id, generation: generation)
+        if let buffer = track.buffer {
+            track.player.scheduleBuffer(buffer, at: nil, options: [], completionCallbackType: .dataPlayedBack) { [weak self] _ in
+                self?.trackDidFinish(id: id, generation: generation)
+            }
+        } else if let file = track.file {
+            track.player.scheduleFile(file, at: nil, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+                self?.trackDidFinish(id: id, generation: generation)
+            }
         }
         track.player.play()
     }
@@ -336,6 +422,10 @@ public final class SceneSoundEngine: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard state == .playing, let track = tracks[id], track.schedulingGeneration == generation else { return }
+        if case .loop = track.mode, track.file != nil, engine.isRunning {
+            scheduleOneShotLocked(track, generation: generation)
+            return
+        }
         guard case let .random(minimumInterval, maximumInterval) = track.mode else { return }
 
         let lower = max(0, minimumInterval)

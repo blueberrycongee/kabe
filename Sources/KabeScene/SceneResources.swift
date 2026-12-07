@@ -170,7 +170,9 @@ final class SceneResources {
                 fallback = "materials/particle/light_shafts.tex"
             } else if lower.contains("halo") || lower.contains("glow") || lower.contains("flare") || lower.contains("orb") {
                 fallback = "materials/particle/halo.tex"
-            } else if lower.contains("noise") || lower.contains("grain") {
+            } else if lower.contains("noflow") {
+                fallback = "materials/util/noflow.tex"
+            } else if lower.contains("noise") || lower.contains("grain") || lower.contains("cloud") {
                 fallback = "materials/util/noise.tex"
             } else if lower.contains("normal") || lower.contains("bump") {
                 fallback = "materials/util/normal.tex"
@@ -198,8 +200,10 @@ final class SceneResources {
                 let images = try tex.images.indices.map { i -> SceneTexture in
                     var image = try SceneTexture(TexMetalUploader.upload(tex, imageIndex: i, device: device))
                     image.logicalSize = [Float(tex.imageWidth), Float(tex.imageHeight)]
-                    image.uv.columns.0.x = image.logicalSize.x / Float(tex.textureWidth)
-                    image.uv.columns.1.y = image.logicalSize.y / Float(tex.textureHeight)
+                    let uploadedWidth = Float(max(1, image.texture.width))
+                    let uploadedHeight = Float(max(1, image.texture.height))
+                    image.uv.columns.0.x = min(1, image.logicalSize.x / uploadedWidth)
+                    image.uv.columns.1.y = min(1, image.logicalSize.y / uploadedHeight)
                     image.sampler = sampler
                     return image
                 }

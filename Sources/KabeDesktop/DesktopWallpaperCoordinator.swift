@@ -109,6 +109,7 @@ public final class DesktopWallpaperCoordinator {
     private var isUserPaused = false
     private var isUserMuted = false
     private var pendingLoads: [DisplayID: UUID] = [:]
+    private var audioReactiveDisplays: Set<DisplayID> = []
 
     public init(
         windowManager: DesktopWindowManager? = nil,
@@ -241,6 +242,12 @@ public final class DesktopWallpaperCoordinator {
         } else {
             wallpaperIDsByDisplay.removeValue(forKey: displayID)
         }
+        let needsAudio = project.map { $0.general.supportsAudioProcessing || $0.type == .web } ?? true
+        if needsAudio {
+            audioReactiveDisplays.insert(displayID)
+        } else {
+            audioReactiveDisplays.remove(displayID)
+        }
 
         windowManager.setContentView(renderer.view, for: displayID)
         if let wallpaperID, let overrides = configStore?.configuration.propertyOverrides(for: wallpaperID), !overrides.isEmpty {
@@ -267,6 +274,7 @@ public final class DesktopWallpaperCoordinator {
         pendingLoads[displayID] = nil
         renderersByDisplay.removeValue(forKey: displayID)?.teardown()
         wallpaperIDsByDisplay.removeValue(forKey: displayID)
+        audioReactiveDisplays.remove(displayID)
         windowManager.setContentView(nil, for: displayID)
         if persist {
             _ = try? configStore?.update { configuration in
@@ -381,6 +389,7 @@ public final class DesktopWallpaperCoordinator {
         }
         renderersByDisplay.removeAll()
         wallpaperIDsByDisplay.removeAll()
+        audioReactiveDisplays.removeAll()
         windowManager.teardown()
         powerMonitor.teardown()
     }
@@ -405,6 +414,7 @@ public final class DesktopWallpaperCoordinator {
             pendingLoads[removedDisplay] = nil
             renderersByDisplay.removeValue(forKey: removedDisplay)?.teardown()
             wallpaperIDsByDisplay.removeValue(forKey: removedDisplay)
+            audioReactiveDisplays.remove(removedDisplay)
         }
         updateInputAndAudioActivity()
     }
@@ -435,9 +445,13 @@ public final class DesktopWallpaperCoordinator {
         let anyPlaying = renderersByDisplay.keys.contains { displayID in
             powerMonitor.latestDecisions[displayID]?.isPlaying ?? !isUserPaused
         }
+        let anyAudioReactivePlaying = renderersByDisplay.keys.contains { displayID in
+            audioReactiveDisplays.contains(displayID)
+                && (powerMonitor.latestDecisions[displayID]?.isPlaying ?? !isUserPaused)
+        }
         inputTracker.setPaused(!anyPlaying)
-        updateAudioForwardingState(anyPlaying: anyPlaying)
-        setCaptureActive(isRunning && anyPlaying && configStore?.configuration.audioCaptureEnabled == true)
+        updateAudioForwardingState(anyPlaying: anyAudioReactivePlaying)
+        setCaptureActive(isRunning && anyAudioReactivePlaying && configStore?.configuration.audioCaptureEnabled == true)
     }
 
     private func setCaptureActive(_ active: Bool) {

@@ -459,11 +459,23 @@ public final class ScriptInstance: @unchecked Sendable {
 
     @discardableResult
     public func evaluateInit(_ initialValue: ScriptValue = .null) -> ScriptValue {
-        invokeValueTransform(functionName: "init", argument: initialValue)
+        invokeValueTransform(functionName: "init", argument: initialValue) ?? initialValue
     }
 
     @discardableResult
     public func evaluateUpdate(_ currentValue: ScriptValue = .null) -> ScriptValue {
+        invokeValueTransform(functionName: "update", argument: currentValue) ?? currentValue
+    }
+
+    /// Evaluates `init(value)` and returns `nil` if the function returned `undefined` (for example,
+    /// when mutating `thisLayer` properties directly rather than returning a transformed value).
+    public func evaluateInitIfReturned(_ initialValue: ScriptValue = .null) -> ScriptValue? {
+        invokeValueTransform(functionName: "init", argument: initialValue)
+    }
+
+    /// Evaluates `update(value)` and returns `nil` if the function returned `undefined` (for example,
+    /// clock/date scripts that assign `thisLayer.text = ...` directly without returning a value).
+    public func evaluateUpdateIfReturned(_ currentValue: ScriptValue = .null) -> ScriptValue? {
         invokeValueTransform(functionName: "update", argument: currentValue)
     }
 
@@ -576,18 +588,18 @@ public final class ScriptInstance: @unchecked Sendable {
         return fn
     }
 
-    private func invokeValueTransform(functionName: String, argument: ScriptValue) -> ScriptValue {
-        guard let engine else { return argument }
+    private func invokeValueTransform(functionName: String, argument: ScriptValue) -> ScriptValue? {
+        guard let engine else { return nil }
         return engine.withLock {
             guard let fn = resolveFunction(functionName, in: engine) else {
-                return argument
+                return nil
             }
             let jsArg = ScriptValueBridge.jsValue(from: argument, in: engine.context)
             guard let result = callSafely(fn, arguments: [jsArg], functionName: functionName, in: engine) else {
-                return argument
+                return nil
             }
             if result.isUndefined {
-                return argument
+                return nil
             }
             return ScriptValueBridge.scriptValue(from: result, in: engine.context)
         }

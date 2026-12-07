@@ -38,7 +38,7 @@ private final class SceneMetalView: MTKView {
     var resolutionScale: CGFloat = 1
     var displayScale: CGFloat = 1
 
-    private static let maxRenderWidth: CGFloat = 2560
+    private static let maxRenderWidth: CGFloat = 1920
 
     func resizeDrawable() {
         let backing = window?.backingScaleFactor ?? displayScale
@@ -198,6 +198,7 @@ public final class SceneDesktopRenderer: NSObject, DesktopSurfaceRenderer, MTKVi
         surface.delegate = nil
         surface.releaseDrawables()
         audio = nil
+        scene?.teardown()
         scene = nil
         surface.removeFromSuperview()
     }

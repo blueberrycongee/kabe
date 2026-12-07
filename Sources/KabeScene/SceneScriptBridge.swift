@@ -183,6 +183,7 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
         let length: Double
         let mode: PlaybackMode
         let isBool: Bool
+        let isRelative: Bool
         var time: Double = 0
         var baseNumbers: [Double]
         weak var layer: SceneLayer?
@@ -231,12 +232,14 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
                 isBool = false
             }
 
+            let isRelative = animMap.get("relative", false)
             return PropertyKeyframeAnimation(
                 channels: parsedChannels,
                 fps: fps,
                 length: length,
                 mode: mode,
                 isBool: isBool,
+                isRelative: isRelative,
                 time: 0,
                 baseNumbers: baseValue.numbers,
                 layer: layer,
@@ -346,7 +349,7 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
             }
             for (idx, keys) in channels.enumerated() where idx < count && !keys.isEmpty {
                 if let val = evaluateChannel(keys, at: f) {
-                    components[idx] = val
+                    components[idx] = isRelative ? (components[idx] + val) : val
                 }
             }
             if count <= 1 {
@@ -451,7 +454,7 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
                         let v = read()
                         return ["text", "font", "name"].contains(key) ? v.scriptValue : v.scriptVectorOrValue
                     }
-                    if instance.hasInit { set(instance.evaluateInit(get())) }
+                    if instance.hasInit, let result = instance.evaluateInitIfReturned(get()) { set(result) }
                     if instance.hasUpdate { updates.append((instance, get, set)) }
                 }
             } else if case .array(let values) = raw {
@@ -487,7 +490,17 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
             propertyAnimations[i].advanceAndApply(dt)
         }
         engine?.tick(deltaTime: dt)
-        for (instance, get, set) in updates { set(instance.evaluateUpdate(get())) }
+        for (instance, get, set) in updates {
+            if let result = instance.evaluateUpdateIfReturned(get()) {
+                set(result)
+            }
+        }
+    }
+    func teardown() {
+        updates.removeAll()
+        propertyAnimations.removeAll()
+        setters.removeAll()
+        engine = nil
     }
     func updateUsers(_ changes: [String: UserPropertyValue]) {
         users.merge(changes) { _, new in new }

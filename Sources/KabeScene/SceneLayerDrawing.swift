@@ -40,7 +40,7 @@ extension SceneRenderer {
                 return false
             }
             if let tex = definition.texture { image = try sample(tex, layer: l) }
-        case .text: image = try SceneTexture(texts[l.id, default: SceneTextRenderer()].texture(for: l, device: device))
+        case .text: image = try SceneTexture(texts[l.id, default: SceneTextRenderer()].texture(for: l, device: device, vfs: assets.vfs))
         case .particle:
             try drawParticles(l, material: material, world: world, source: &source, blend: &blend, graph: graph)
             return false
@@ -103,6 +103,150 @@ extension SceneRenderer {
         return local
     }
 
+    /// Fast path: renders a simple effect-free image/text/particle layer directly onto `dest`
+    /// with hardware blending, avoiding offscreen FBO allocation, clear, and `#blend` composite pass.
+    /// Returns `true` if drawn directly onto `dest`, or `false` if the caller should use the full offscreen path.
+    func tryDrawLayerDirectly(
+        _ l: SceneLayer, world: simd_float4x4, dest: any MTLTexture, graph: SceneRenderGraph
+    ) throws -> Bool {
+        guard l.kind == .image || l.kind == .text || l.kind == .particle else { return false }
+        guard !l.effects.contains(where: { $0.visible && $0.alpha > 0 }) else { return false }
+        guard l.alpha >= 0.9999 else { return false }
+        if l.kind != .text, l.color != .one { return false }
+
+        let f = l.bag.fields
+        let explicitBlend = f.get("colorBlendMode", f.get("colorblendmode", f.get("blending", ""))).lowercased()
+
+        if l.kind == .particle {
+            return try drawParticlesDirectly(l, world: world, dest: dest, explicitBlend: explicitBlend, graph: graph)
+        }
+
+        var image: SceneTexture?
+        var descriptor: SceneFields = [:], material = f["material"]?.text
+        if l.kind == .image {
+            let definition = try assets.imageSource(l)
+            if definition.model != nil { return false }
+            material = definition.material; descriptor = definition.descriptor
+            if let tex = definition.texture { image = try sample(tex, layer: l) }
+        } else if l.kind == .text {
+            image = try SceneTexture(texts[l.id, default: SceneTextRenderer()].texture(for: l, device: device, vfs: assets.vfs))
+        }
+        var passes = try assets.passes(material: material, defaultShader: "genericimage2", layer: l)
+        guard passes.count == 1 else { return false }
+        for (i, override) in f.entries("passes").enumerated() where passes.indices.contains(i) { passes[i].override(override) }
+        var pass = passes.removeFirst(); pass.override(f)
+        let effectiveBlend = explicitBlend.isEmpty ? pass.blend.lowercased() : explicitBlend
+        let blendPreset: SceneGPU.BlendPreset
+        switch effectiveBlend {
+        case "", "normal", "translucent": blendPreset = .alpha
+        case "additive": blendPreset = .additive
+        default: return false
+        }
+        if image == nil, let tex = pass.textures.first?.text { image = try sample(tex, layer: l) }
+        if image == nil { image = try assets.texture("util/white") }
+        guard let image else { return false }
+        if !pass.textures.isEmpty { pass.textures[0] = .null }
+        let fallback = SIMD2<Float>(descriptor.get("width", image.logicalSize.x), descriptor.get("height", image.logicalSize.y))
+        layerFallbackSizes[l.id] = fallback
+        let size = f.get("size", fallback)
+        var offset = SIMD2<Float>.zero
+        let align = f.get("alignment", "center").lowercased()
+        if align.contains("left") { offset.x = size.x / 2 }
+        if align.contains("right") { offset.x = -size.x / 2 }
+        if align.contains("top") { offset.y = -size.y / 2 }
+        if align.contains("bottom") { offset.y = size.y / 2 }
+        let m = world * translation(SIMD3(offset, 0)) * scaling(SIMD3(size / 2, 1))
+        let projectedUV = try gpu.pipeline(pass, format: dest.pixelFormat, alpha: false, depth: false, blendPreset: blendPreset).reflection.globalUniforms
+        let bakeUV =
+            image.uv != matrix_identity_float3x3
+            && projectedUV.isDisjoint(with: ["g_Texture0Rotation", "g_Texture0Translation"])
+        let uvBuffer = bakeUV ? try buffer(sceneQuad(uv: image.uv), device) : nil
+        try graph.draw(
+            pass, to: dest, inputs: [0: image], vertices: uvBuffer, transform: m,
+            load: true, blendPreset: blendPreset)
+        return true
+    }
+
+    private func drawParticlesDirectly(
+        _ l: SceneLayer, world: simd_float4x4, dest: any MTLTexture, explicitBlend: String, graph: SceneRenderGraph
+    ) throws -> Bool {
+        guard let raw = l.bag["particle"] else { return false }
+        let bag: SceneBag
+        if let path = raw.text {
+            bag = try assets.json(path, layer: l)
+        } else {
+            bag = particles[l.id]?.definition ?? SceneBag(raw.fields)
+            for (key, value) in raw.fields { bag[key] = value }
+        }
+        let material = l.bag["material"]?.text
+        var pass = try assets.passes(material: material ?? bag["material"]?.text, defaultShader: "genericparticle", layer: l)[0]
+        pass.override(l.bag.fields)
+        let effectiveBlend = explicitBlend.isEmpty ? pass.blend.lowercased() : explicitBlend
+        let blendPreset: SceneGPU.BlendPreset
+        switch effectiveBlend {
+        case "", "normal", "translucent": blendPreset = .alpha
+        case "additive": blendPreset = .additive
+        default: return false
+        }
+
+        if particles[l.id] == nil || (raw.text != nil && particles[l.id]?.definition !== bag) {
+            particles[l.id] = .init(definition: bag, seed: UInt64(truncatingIfNeeded: l.id))
+        }
+        let inv = world.inverse
+        let cursor4 = inv * SIMD4(camera.worldPointer(frame.pointer), 1)
+        let cursor = SIMD3(cursor4.x, cursor4.y, cursor4.z)
+        let basis = (camera.view * world).inverse
+        func unit(_ v: SIMD4<Float>) -> SIMD3<Float> {
+            let a = SIMD3(v.x, v.y, v.z)
+            return a / max(0.00001, simd_length(a))
+        }
+        let rightAxis = unit(basis.columns.0), upAxis = unit(basis.columns.1)
+        if l.isPlaying { particles[l.id]!.advance(frame.dt, cursor: cursor, emitter: world, audio: frame.audio) }
+        let sequence = try assets.sequence(pass.textures.first?.text ?? "util/white")
+        if !pass.textures.isEmpty { pass.textures[0] = .null }
+        let batches = particles[l.id]!.batches(right: rightAxis, up: upAxis, sequence: sequence)
+        for batch in batches {
+            let image = sequence.sprite == nil ? sequence.sample(elapsed) : sequence.images[batch.image]
+            try graph.draw(
+                pass, to: dest, inputs: [0: image], vertices: buffer(batch.vertices, device), count: batch.vertices.count,
+                transform: world, load: true, blendPreset: blendPreset)
+        }
+        // Render any child sub-particle systems (e.g. emberglow.json on ember.json).
+        try drawChildParticles(bag: bag, layer: l, world: world, cursor: cursor, rightAxis: rightAxis, upAxis: upAxis, target: dest, load: true, direct: true, graph: graph)
+        return true
+    }
+
+    private func drawChildParticles(
+        bag: SceneBag, layer l: SceneLayer, world: simd_float4x4, cursor: SIMD3<Float>,
+        rightAxis: SIMD3<Float>, upAxis: SIMD3<Float>, target: any MTLTexture,
+        load: Bool, direct: Bool, graph: SceneRenderGraph
+    ) throws {
+        let children = bag.fields.entries("children")
+        guard !children.isEmpty else { return }
+        var hasDrawn = load
+        for (idx, child) in children.enumerated() {
+            guard let childPath = child["name"]?.text, !childPath.isEmpty else { continue }
+            guard let childBag = try? assets.json(childPath, layer: l) else { continue }
+            let key = "\(l.id):\(idx):\(childPath)"
+            if childParticles[key] == nil || childParticles[key]?.definition !== childBag {
+                childParticles[key] = .init(definition: childBag, seed: UInt64(truncatingIfNeeded: l.id &* 31 &+ idx &+ 7))
+            }
+            if l.isPlaying { childParticles[key]!.advance(frame.dt, cursor: cursor, emitter: world, audio: frame.audio) }
+            guard var childPass = try? assets.passes(material: childBag["material"]?.text, defaultShader: "genericparticle", layer: l).first else { continue }
+            guard let childSeq = try? assets.sequence(childPass.textures.first?.text ?? "util/white") else { continue }
+            if !childPass.textures.isEmpty { childPass.textures[0] = .null }
+            let childBlend: SceneGPU.BlendPreset = childPass.blend.lowercased() == "additive" ? .additive : .alpha
+            let childBatches = childParticles[key]!.batches(right: rightAxis, up: upAxis, sequence: childSeq)
+            for batch in childBatches {
+                let image = childSeq.sprite == nil ? childSeq.sample(elapsed) : childSeq.images[batch.image]
+                try graph.draw(
+                    childPass, to: target, inputs: [0: image], vertices: buffer(batch.vertices, device), count: batch.vertices.count,
+                    transform: world, load: hasDrawn, alpha: !direct, blendPreset: direct ? childBlend : nil)
+                hasDrawn = true
+            }
+        }
+    }
+
     private func drawParticles(
         _ l: SceneLayer, material: String?, world: simd_float4x4, source: inout any MTLTexture,
         blend: inout String, graph: SceneRenderGraph
@@ -119,25 +263,31 @@ extension SceneRenderer {
             particles[l.id] = .init(definition: bag, seed: UInt64(truncatingIfNeeded: l.id))
         }
         let inv = world.inverse
-        let cursor = inv * SIMD4(camera.worldPointer(frame.pointer), 1)
+        let cursor4 = inv * SIMD4(camera.worldPointer(frame.pointer), 1)
+        let cursor = SIMD3(cursor4.x, cursor4.y, cursor4.z)
         let basis = (camera.view * world).inverse
         func unit(_ v: SIMD4<Float>) -> SIMD3<Float> {
             let a = SIMD3(v.x, v.y, v.z)
             return a / max(0.00001, simd_length(a))
         }
-        if l.isPlaying { particles[l.id]!.advance(frame.dt, cursor: SIMD3(cursor.x, cursor.y, cursor.z), emitter: world) }
+        let rightAxis = unit(basis.columns.0), upAxis = unit(basis.columns.1)
+        if l.isPlaying { particles[l.id]!.advance(frame.dt, cursor: cursor, emitter: world, audio: frame.audio) }
         var pass = try assets.passes(material: material ?? bag["material"]?.text, defaultShader: "genericparticle", layer: l)[0]
         pass.override(l.bag.fields)
         let sequence = try assets.sequence(pass.textures.first?.text ?? "util/white")
         if !pass.textures.isEmpty { pass.textures[0] = .null }
-        let batches = particles[l.id]!.batches(right: unit(basis.columns.0), up: unit(basis.columns.1), sequence: sequence)
-        guard !batches.isEmpty else { try graph.clear(source); return }
-        for (i, batch) in batches.enumerated() {
-            let image = sequence.sprite == nil ? sequence.sample(elapsed) : sequence.images[batch.image]
-            try graph.draw(
-                pass, to: source, inputs: [0: image], vertices: buffer(batch.vertices, device), count: batch.vertices.count,
-                transform: world, load: i != 0, alpha: true)
+        let batches = particles[l.id]!.batches(right: rightAxis, up: upAxis, sequence: sequence)
+        if batches.isEmpty {
+            try graph.clear(source)
+        } else {
+            for (i, batch) in batches.enumerated() {
+                let image = sequence.sprite == nil ? sequence.sample(elapsed) : sequence.images[batch.image]
+                try graph.draw(
+                    pass, to: source, inputs: [0: image], vertices: buffer(batch.vertices, device), count: batch.vertices.count,
+                    transform: world, load: i != 0, alpha: true)
+            }
         }
+        try drawChildParticles(bag: bag, layer: l, world: world, cursor: cursor, rightAxis: rightAxis, upAxis: upAxis, target: source, load: !batches.isEmpty, direct: false, graph: graph)
         blend = pass.blend
         let next = try graph.take()
         try graph.draw(.init(shader: "#straight"), to: next, inputs: [0: SceneTexture(source)])

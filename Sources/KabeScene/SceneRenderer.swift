@@ -24,6 +24,7 @@ import simd
     var elapsed: Double = 0
     var textureClocks: [Int: (name: String, time: Double, index: Int)] = [:]
     var particles: [Int: SceneParticleSystem] = [:]
+    var childParticles: [String: SceneParticleSystem] = [:]
     var texts: [Int: SceneTextRenderer] = [:]
     private let soundEnabled: Bool
     private(set) var sounds: [Int: SceneSoundEngine] = [:]
@@ -147,6 +148,16 @@ import simd
         isMuted = muted
         for engine in sounds.values { engine.isMuted = muted }
     }
+    public func teardown() {
+        for engine in sounds.values { engine.stop() }
+        sounds.removeAll()
+        soundPlaying.removeAll()
+        bridge.teardown()
+        particles.removeAll()
+        childParticles.removeAll()
+        texts.removeAll()
+    }
+
     public func particleCount(layerID: Int) -> Int { particles[layerID]?.count ?? 0 }
 
     public func render(to drawable: any CAMetalDrawable, commandQueue: any MTLCommandQueue, deltaTime: Double) throws {
@@ -242,6 +253,9 @@ import simd
                     continue
                 }
                 if l.kind == .light || l.kind == .group { continue }
+                if l.kind != .composition, try tryDrawLayerDirectly(l, world: world(l), dest: dest, graph: graph) {
+                    continue
+                }
                 var source = try graph.take(), blend = l.bag.get("blending", "normal")
                 var filtered = false
                 if l.kind == .composition {

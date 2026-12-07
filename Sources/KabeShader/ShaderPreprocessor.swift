@@ -55,6 +55,34 @@ public struct ShaderPreprocessor: Sendable {
         return PreprocessedShader(source: state.output.joined(separator: "\n"), combos: state.combos,
                                   materials: state.materials, requirements: state.requirements)
     }
+
+    /// Scans raw shader lines (including inside `#if` blocks) for `uniform sampler2D g_TextureN; // { ... }`
+    /// annotations to discover texture-bound combo toggles (`"combo":"MASK"`) and default textures (`"default":"util/noflow"`).
+    public static func scanTextureMetadata(source: String) -> (combos: [Int: String], defaults: [Int: String]) {
+        var combos: [Int: String] = [:]
+        var defaults: [Int: String] = [:]
+        let decoder = JSONDecoder()
+        let normalized = source.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        for rawLine in normalized.split(separator: "\n", omittingEmptySubsequences: true) {
+            guard rawLine.contains("g_Texture"), rawLine.contains("sampler2D"),
+                  let commentRange = rawLine.range(of: "//"),
+                  let braceIdx = rawLine[commentRange.upperBound...].firstIndex(of: "{")
+            else { continue }
+            let code = rawLine[..<commentRange.lowerBound]
+            guard let texRange = code.range(of: "g_Texture") else { continue }
+            let digits = code[texRange.upperBound...].prefix(while: \.isNumber)
+            guard let slot = Int(digits), (0..<16).contains(slot) else { continue }
+            let jsonSlice = rawLine[braceIdx...].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let meta = try? decoder.decode([String: ShaderValue].self, from: Data(jsonSlice.utf8)) else { continue }
+            if let combo = meta["combo"]?.string, !combo.isEmpty {
+                combos[slot] = combo
+            }
+            if let def = meta["default"]?.string, !def.isEmpty {
+                defaults[slot] = def
+            }
+        }
+        return (combos, defaults)
+    }
 }
 
 private struct Branch {

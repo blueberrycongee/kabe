@@ -17,9 +17,29 @@ struct SceneTextRenderer {
     private var previous: Style?
     private var cached: (any MTLTexture)?
     private var revision: UInt64?
+    private var fontDescriptorCache: [String: CTFontDescriptor] = [:]
     private(set) var rasterizations = 0
 
-    mutating func texture(for layer: SceneLayer, device: any MTLDevice) throws -> any MTLTexture {
+    private mutating func resolveFont(named fontSpec: String, pointSize: CGFloat, vfs: (any VirtualFileSystem)?) -> CTFont {
+        let trimmed = fontSpec.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty, let vfs {
+            if let desc = fontDescriptorCache[trimmed] {
+                return CTFontCreateWithFontDescriptor(desc, pointSize, nil)
+            }
+            let candidates = [trimmed, "fonts/\(trimmed)"]
+            if let found = candidates.first(where: { vfs.exists($0) }),
+               let fontData = try? vfs.readData(found),
+               let descriptors = CTFontManagerCreateFontDescriptorsFromData(fontData as CFData) as? [CTFontDescriptor],
+               let first = descriptors.first {
+                fontDescriptorCache[trimmed] = first
+                return CTFontCreateWithFontDescriptor(first, pointSize, nil)
+            }
+        }
+        let fallbackName = trimmed.isEmpty ? "Helvetica" : ((trimmed as NSString).lastPathComponent as NSString).deletingPathExtension
+        return CTFontCreateWithName((fallbackName.isEmpty ? "Helvetica" : fallbackName) as CFString, pointSize, nil)
+    }
+
+    mutating func texture(for layer: SceneLayer, device: any MTLDevice, vfs: (any VirtualFileSystem)? = nil) throws -> any MTLTexture {
         let version = layer.bag.revision
         if version == revision, let cached { return cached }
         let f = layer.bag.fields
@@ -27,11 +47,16 @@ struct SceneTextRenderer {
         guard dim.x.isFinite, dim.y.isFinite, dim.max() <= 8192 else {
             throw KabeError.resourceLimitExceeded("Text dimensions")
         }
+        let rawPointSize = min(Float(2048), max(Float(1), f.get("pointsize", Float(24))))
+        let boxWidth = max(1, Int(ceil(dim.x)))
+        let boxHeight = max(1, Int(ceil(dim.y)))
+        // Wallpaper Engine pointsize maps roughly to 3x canvas pixels when the text box is sized for WPE (height ≈ 4.8× pointsize).
+        let effectivePointSize: Float = Float(boxHeight) >= rawPointSize * 3.0 ? min(Float(boxHeight) * 0.85, rawPointSize * 3.0) : rawPointSize
         let s = Style(
             text: layer.text ?? "", font: f.get("font", "Helvetica"),
             horizontal: f.get("horizontalalign", "center"), vertical: f.get("verticalalign", "center"),
-            size: min(2048, max(1, f.get("pointsize", 24))), color: SIMD3(layer.color),
-            shadowColor: f.get("shadowcolor", .zero), width: max(1, Int(ceil(dim.x))), height: max(1, Int(ceil(dim.y))),
+            size: effectivePointSize, color: SIMD3(layer.color),
+            shadowColor: f.get("shadowcolor", .zero), width: boxWidth, height: boxHeight,
             shadow: f.get("shadow", f.get("shadowenabled", false)), offset: f.get("shadowoffset", [2, -2]),
             blur: f.get("shadowblur", 2))
         if s == previous, let cached { revision = version; return cached }
@@ -57,8 +82,9 @@ struct SceneTextRenderer {
             var setting = CTParagraphStyleSetting(spec: .alignment, valueSize: MemoryLayout<CTTextAlignment>.size, value: $0)
             return CTParagraphStyleCreate(&setting, 1)
         }
+        let ctFont = resolveFont(named: s.font, pointSize: CGFloat(s.size), vfs: vfs)
         let attributes: [NSAttributedString.Key: Any] = [
-            .init(kCTFontAttributeName as String): CTFontCreateWithName(s.font as CFString, CGFloat(s.size), nil),
+            .init(kCTFontAttributeName as String): ctFont,
             .init(kCTForegroundColorAttributeName as String): color(s.color),
             .init(kCTParagraphStyleAttributeName as String): paragraph
         ]

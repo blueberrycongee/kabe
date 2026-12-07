@@ -10,85 +10,151 @@ struct SceneFrameUniforms {
     var audio = AudioSpectrumSnapshot.silent
     var model = matrix_identity_float4x4, view = matrix_identity_float4x4, projection = matrix_identity_float4x4
 
-    func bytes(_ textures: [Int: SceneTexture]) -> Data {
+    private enum FieldKind {
+        case model, view, projection, mvp, mvpInverse, time, dt, daytime, screen, pointer, last
+        case texResolution(Int), texRotation(Int), texTranslation(Int)
+        case audio(count: Int, left: Bool, size: Int)
+    }
+
+    private struct FieldSlot {
+        let offset: Int
+        let kind: FieldKind
+    }
+
+    private static let compiledFields: [FieldSlot] = ShaderABI.globalFields.compactMap { f in
+        let kind: FieldKind?
+        switch f.name {
+        case "g_ModelMatrix": kind = .model
+        case "g_ViewMatrix": kind = .view
+        case "g_ProjectionMatrix": kind = .projection
+        case "g_ModelViewProjectionMatrix", "g_EffectTextureProjectionMatrix": kind = .mvp
+        case "g_ModelViewProjectionMatrixInverse", "g_EffectTextureProjectionMatrixInverse": kind = .mvpInverse
+        case "g_Time": kind = .time
+        case "g_FrameTime": kind = .dt
+        case "g_Daytime": kind = .daytime
+        case "g_Screen": kind = .screen
+        case "g_PointerPosition": kind = .pointer
+        case "g_PointerPositionLast": kind = .last
+        default:
+            if f.name.hasPrefix("g_Texture"), let i = f.name.dropFirst(9).first?.wholeNumberValue {
+                if f.name.hasSuffix("Resolution") { kind = .texResolution(i) }
+                else if f.name.hasSuffix("Rotation") { kind = .texRotation(i) }
+                else { kind = .texTranslation(i) }
+            } else if let count = f.arrayCount {
+                kind = .audio(count: count, left: f.name.hasSuffix("Left"), size: f.size)
+            } else {
+                kind = nil
+            }
+        }
+        return kind.map { FieldSlot(offset: f.offset, kind: $0) }
+    }
+
+    func write(into dst: UnsafeMutableRawBufferPointer, textures: [Int: SceneTexture]) {
+        guard let base = dst.baseAddress else { return }
         let mvp = projection * view * model
-        var data = Data(count: ShaderABI.globalBufferSize)
-        data.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) in
-            for f in ShaderABI.globalFields {
-                let p = dst.baseAddress!.advanced(by: f.offset)
-                func put<T>(_ value: T) {
-                    withUnsafeBytes(of: value) { p.copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        let mvpInv = mvp.inverse
+        @inline(__always) func put<T>(_ value: T, at offset: Int) {
+            withUnsafeBytes(of: value) { base.advanced(by: offset).copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        }
+        for slot in Self.compiledFields {
+            switch slot.kind {
+            case .model: put(model, at: slot.offset)
+            case .view: put(view, at: slot.offset)
+            case .projection: put(projection, at: slot.offset)
+            case .mvp: put(mvp, at: slot.offset)
+            case .mvpInverse: put(mvpInv, at: slot.offset)
+            case .time: put(time, at: slot.offset)
+            case .dt: put(dt, at: slot.offset)
+            case .daytime: put(daytime, at: slot.offset)
+            case .screen: put(SIMD3(screen, 1 / screen.x), at: slot.offset)
+            case .pointer: put(pointer, at: slot.offset)
+            case .last: put(last, at: slot.offset)
+            case .texResolution(let i):
+                put(textures[i]?.resolution ?? .one, at: slot.offset)
+            case .texRotation(let i):
+                let uv = textures[i]?.uv ?? matrix_identity_float3x3
+                put(SIMD4(uv[0].x, uv[1].x, uv[0].y, uv[1].y), at: slot.offset)
+            case .texTranslation(let i):
+                let uv = textures[i]?.uv ?? matrix_identity_float3x3
+                put(SIMD2(uv[2].x, uv[2].y), at: slot.offset)
+            case .audio(let count, let left, let size):
+                let samples: [Float]
+                switch count {
+                case 16: samples = left ? audio.left16 : audio.right16
+                case 32: samples = left ? audio.left32 : audio.right32
+                default: samples = left ? audio.left64 : audio.right64
                 }
-                switch f.name {
-                case "g_ModelMatrix": put(model)
-                case "g_ViewMatrix": put(view)
-                case "g_ProjectionMatrix": put(projection)
-                case "g_ModelViewProjectionMatrix", "g_EffectTextureProjectionMatrix": put(mvp)
-                case "g_ModelViewProjectionMatrixInverse", "g_EffectTextureProjectionMatrixInverse": put(mvp.inverse)
-                case "g_Time": put(time)
-                case "g_FrameTime": put(dt)
-                case "g_Daytime": put(daytime)
-                case "g_Screen": put(SIMD3(screen, 1 / screen.x))
-                case "g_PointerPosition": put(pointer)
-                case "g_PointerPositionLast": put(last)
-                default:
-                    if f.name.hasPrefix("g_Texture"), let i = f.name.dropFirst(9).first?.wholeNumberValue {
-                        let t = textures[i], uv = t?.uv ?? matrix_identity_float3x3
-                        if f.name.hasSuffix("Resolution") {
-                            put(t?.resolution ?? .one)
-                        } else if f.name.hasSuffix("Rotation") {
-                            put(SIMD4(uv[0].x, uv[1].x, uv[0].y, uv[1].y))
-                        } else {
-                            put(SIMD2(uv[2].x, uv[2].y))
-                        }
-                    } else if let count = f.arrayCount {
-                        let left = f.name.hasSuffix("Left"), samples: [Float]
-                        switch count {
-                        case 16: samples = left ? audio.left16 : audio.right16
-                        case 32: samples = left ? audio.left32 : audio.right32
-                        default: samples = left ? audio.left64 : audio.right64
-                        }
-                        samples.withUnsafeBytes {
-                            if let base = $0.baseAddress { p.copyMemory(from: base, byteCount: min($0.count, f.size)) }
-                        }
+                samples.withUnsafeBytes {
+                    if let src = $0.baseAddress {
+                        base.advanced(by: slot.offset).copyMemory(from: src, byteCount: min($0.count, size))
                     }
                 }
             }
         }
+    }
+
+    func bytes(_ textures: [Int: SceneTexture]) -> Data {
+        var data = Data(count: ShaderABI.globalBufferSize)
+        data.withUnsafeMutableBytes { write(into: $0, textures: textures) }
         return data
+    }
+}
+
+func writeMaterialBytes(_ reflection: ShaderReflection, _ constants: SceneFields, into dst: UnsafeMutableRawBufferPointer) {
+    guard let base = dst.baseAddress else { return }
+    memset(base, 0, min(dst.count, reflection.materialBufferSize))
+    for f in reflection.materialUniforms {
+        let alias = f.metadata["material"]?.text ?? f.name
+        guard let raw = constants[f.name] ?? constants[alias] ?? f.defaultValue else { continue }
+        let type = f.type.rawValue
+        let lanes = type.last?.wholeNumberValue ?? 1, matrix = type.hasPrefix("mat")
+        let columns = matrix ? lanes : 1, count = f.arrayCount ?? 1
+        // Fast path for single scalar uniform (avoids array allocation + string split)
+        if count == 1, columns == 1, lanes == 1 {
+            let val: Double?
+            switch raw.base {
+            case .number(let x): val = x.isFinite ? x : nil
+            case .bool(let b): val = b ? 1 : 0
+            default: val = raw.numbers.first
+            }
+            guard let v = val else { continue }
+            let bits: UInt32
+            if type.hasPrefix("i") || type.hasPrefix("b") {
+                bits = UInt32(bitPattern: Int32(min(Double(Int32.max), max(Double(Int32.min), v))))
+            } else if type.hasPrefix("u") {
+                bits = UInt32(min(Double(UInt32.max), max(0, v)))
+            } else {
+                bits = Float(v).bitPattern
+            }
+            dst.storeBytes(of: bits, toByteOffset: f.offset, as: UInt32.self)
+            continue
+        }
+        let n = raw.numbers
+        let stride = f.size / count
+        for i in 0..<count {
+            for col in 0..<columns {
+                for row in 0..<lanes {
+                    let j = (i * columns + col) * lanes + row
+                    guard j < n.count, n[j].isFinite else { continue }
+                    let offset = f.offset + i * stride + col * 16 + row * 4
+                    let bits: UInt32
+                    if type.hasPrefix("i") || type.hasPrefix("b") {
+                        bits = UInt32(bitPattern: Int32(min(Double(Int32.max), max(Double(Int32.min), n[j]))))
+                    } else if type.hasPrefix("u") {
+                        bits = UInt32(min(Double(UInt32.max), max(0, n[j])))
+                    } else {
+                        bits = Float(n[j]).bitPattern
+                    }
+                    dst.storeBytes(of: bits, toByteOffset: offset, as: UInt32.self)
+                }
+            }
+        }
     }
 }
 
 func materialBytes(_ reflection: ShaderReflection, _ constants: SceneFields) -> Data {
     var data = Data(count: reflection.materialBufferSize)
-    data.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) in
-        for f in reflection.materialUniforms {
-            let alias = f.metadata["material"]?.text ?? f.name
-            guard let raw = constants[f.name] ?? constants[alias] ?? f.defaultValue else { continue }
-            let n = raw.numbers, type = f.type.rawValue
-            let lanes = type.last?.wholeNumberValue ?? 1, matrix = type.hasPrefix("mat")
-            let columns = matrix ? lanes : 1, count = f.arrayCount ?? 1
-            let stride = f.size / count
-            for i in 0..<count {
-                for col in 0..<columns {
-                    for row in 0..<lanes {
-                        let j = (i * columns + col) * lanes + row
-                        guard j < n.count, n[j].isFinite else { continue }
-                        let offset = f.offset + i * stride + col * 16 + row * 4
-                        let bits: UInt32
-                        if type.hasPrefix("i") || type.hasPrefix("b") {
-                            bits = UInt32(bitPattern: Int32(min(Double(Int32.max), max(Double(Int32.min), n[j]))))
-                        } else if type.hasPrefix("u") {
-                            bits = UInt32(min(Double(UInt32.max), max(0, n[j])))
-                        } else {
-                            bits = Float(n[j]).bitPattern
-                        }
-                        dst.storeBytes(of: bits, toByteOffset: offset, as: UInt32.self)
-                    }
-                }
-            }
-        }
-    }
+    data.withUnsafeMutableBytes { writeMaterialBytes(reflection, constants, into: $0) }
     return data
 }
 
@@ -96,29 +162,44 @@ struct SceneProgramKey: Hashable {
     let shader: String
     let combos: [String: Int]
     init(_ p: ScenePass) { shader = p.shader; combos = p.combos }
+    init(shader: String, combos: [String: Int]) { self.shader = shader; self.combos = combos }
 }
 
 final class SceneGPU {
+    enum BlendPreset: UInt8, Hashable {
+        case none = 0
+        case alpha = 1
+        case additive = 2
+    }
     struct Pipeline {
         let state: any MTLRenderPipelineState
         let reflection: ShaderReflection
+        let textureDefaults: [Int: String]
     }
     private struct Functions {
         let vertex, fragment: any MTLFunction
         let reflection: ShaderReflection
+        let textureDefaults: [Int: String]
     }
-    private struct Key: Hashable { let program: SceneProgramKey; let format: UInt; let alpha, depth: Bool }
+    private struct TextureMeta {
+        let combos: [Int: String]
+        let defaults: [Int: String]
+    }
+    private struct Key: Hashable { let program: SceneProgramKey; let format: UInt; let blend: BlendPreset; let depth: Bool }
     let device: any MTLDevice
     let sampler: any MTLSamplerState
     let depthState: any MTLDepthStencilState
     let clip: any MTLBuffer
+    private let vfs: any VirtualFileSystem
     private let transpiler: ShaderTranspiler
     private let preprocessor: ShaderPreprocessor
     private var functions: [SceneProgramKey: Functions] = [:], pipelines: [Key: Pipeline] = [:]
+    private var textureMetaCache: [String: TextureMeta] = [:]
     private let compiler: ShaderCompiler
 
     init(device: any MTLDevice, vfs: any VirtualFileSystem) throws {
         self.device = device
+        self.vfs = vfs
         compiler = ShaderCompiler(device: device, persistLibraries: false)
         transpiler = ShaderTranspiler(vfs: vfs)
         preprocessor = ShaderPreprocessor(vfs: vfs)
@@ -131,6 +212,48 @@ final class SceneGPU {
         }
         self.sampler = sampler; depthState = depth
         clip = try buffer(sceneQuad(), device)
+    }
+
+    private func textureMetadata(for shader: String) -> TextureMeta {
+        if let cached = textureMetaCache[shader] { return cached }
+        guard !shader.hasPrefix("#") else {
+            let empty = TextureMeta(combos: [:], defaults: [:])
+            textureMetaCache[shader] = empty
+            return empty
+        }
+        var combos: [Int: String] = [:]
+        var defaults: [Int: String] = [:]
+        for path in ["shaders/\(shader).vert", "shaders/\(shader).frag"] {
+            if let text = try? vfs.readString(path) {
+                let meta = ShaderPreprocessor.scanTextureMetadata(source: text)
+                combos.merge(meta.combos) { _, new in new }
+                defaults.merge(meta.defaults) { _, new in new }
+            }
+        }
+        let result = TextureMeta(combos: combos, defaults: defaults)
+        textureMetaCache[shader] = result
+        return result
+    }
+
+    private func resolvedProgramKey(for pass: ScenePass) -> SceneProgramKey {
+        let meta = textureMetadata(for: pass.shader)
+        guard !meta.combos.isEmpty else { return SceneProgramKey(pass) }
+        var effectiveCombos = pass.combos
+        for (slot, comboName) in meta.combos {
+            guard effectiveCombos[comboName] == nil else { continue }
+            let hasTexture: Bool
+            if pass.bindings[slot] != nil {
+                hasTexture = true
+            } else if pass.textures.indices.contains(slot), let name = pass.textures[slot].text, !name.isEmpty {
+                hasTexture = true
+            } else {
+                hasTexture = false
+            }
+            if hasTexture {
+                effectiveCombos[comboName] = 1
+            }
+        }
+        return SceneProgramKey(shader: pass.shader, combos: effectiveCombos)
     }
 
     private func source(_ key: SceneProgramKey) throws -> TranspiledShaderProgram {
@@ -164,38 +287,47 @@ final class SceneGPU {
             fragmentPath: "shaders/\(key.shader).frag", combos: key.combos)
     }
     @MainActor func prepare(_ pass: ScenePass) async throws {
-        let key = SceneProgramKey(pass)
+        let key = resolvedProgramKey(for: pass)
         guard functions[key] == nil else { return }
+        let meta = textureMetadata(for: pass.shader)
         let p = try await compiler.compile(source(key))
-        functions[key] = Functions(vertex: p.vertexFunction, fragment: p.fragmentFunction, reflection: p.reflection)
-        let id = Key(program: key, format: MTLPixelFormat.rgba16Float.rawValue, alpha: false, depth: false)
+        functions[key] = Functions(vertex: p.vertexFunction, fragment: p.fragmentFunction, reflection: p.reflection, textureDefaults: meta.defaults)
+        let id = Key(program: key, format: MTLPixelFormat.rgba16Float.rawValue, blend: .none, depth: false)
         pipelines[id] = try await Pipeline(
             state: compiler.makeRenderPipeline(for: p, colorPixelFormat: .rgba16Float),
-            reflection: p.reflection)
+            reflection: p.reflection, textureDefaults: meta.defaults)
     }
-    func pipeline(_ pass: ScenePass, format: MTLPixelFormat, alpha: Bool, depth: Bool) throws -> Pipeline {
-        let program = SceneProgramKey(pass), key = Key(program: program, format: format.rawValue, alpha: alpha, depth: depth)
+    func pipeline(_ pass: ScenePass, format: MTLPixelFormat, alpha: Bool, depth: Bool, blendPreset: BlendPreset? = nil) throws -> Pipeline {
+        let blend = blendPreset ?? (alpha ? .alpha : .none)
+        let program = resolvedProgramKey(for: pass), key = Key(program: program, format: format.rawValue, blend: blend, depth: depth)
         if let cached = pipelines[key] { return cached }
         // A user/script may select a previously unseen COMBO during synchronous drawable encoding.
         if functions[program] == nil {
+            let meta = textureMetadata(for: pass.shader)
             let s = try source(program)
             guard let v = try device.makeLibrary(source: s.vertexMSL, options: nil).makeFunction(name: s.vertexFunctionName),
                 let f = try device.makeLibrary(source: s.fragmentMSL, options: nil).makeFunction(name: s.fragmentFunctionName)
             else {
                 throw KabeError.shaderCompilationFailed(pass.shader)
             }
-            functions[program] = Functions(vertex: v, fragment: f, reflection: s.reflection)
+            functions[program] = Functions(vertex: v, fragment: f, reflection: s.reflection, textureDefaults: meta.defaults)
         }
         let f = functions[program]!, d = MTLRenderPipelineDescriptor()
         d.vertexFunction = f.vertex; d.fragmentFunction = f.fragment
         if depth { d.depthAttachmentPixelFormat = .depth32Float }
         let c = d.colorAttachments[0]!
         c.pixelFormat = format
-        if alpha {
+        switch blend {
+        case .none:
+            break
+        case .alpha:
             c.isBlendingEnabled = true; c.sourceRGBBlendFactor = .sourceAlpha; c.sourceAlphaBlendFactor = .one
             c.destinationRGBBlendFactor = .oneMinusSourceAlpha; c.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        case .additive:
+            c.isBlendingEnabled = true; c.sourceRGBBlendFactor = .sourceAlpha; c.sourceAlphaBlendFactor = .zero
+            c.destinationRGBBlendFactor = .one; c.destinationAlphaBlendFactor = .one
         }
-        let pipeline = try Pipeline(state: device.makeRenderPipelineState(descriptor: d), reflection: f.reflection)
+        let pipeline = try Pipeline(state: device.makeRenderPipelineState(descriptor: d), reflection: f.reflection, textureDefaults: f.textureDefaults)
         pipelines[key] = pipeline
         return pipeline
     }

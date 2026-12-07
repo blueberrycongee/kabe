@@ -243,7 +243,7 @@ import Testing
             ],
             [
                 "id": 3, "name": "rotatedButton", "image": "util/white", "size": "24 8", "origin": "76 32 0",
-                "angles": "0 0 90",
+                "angles": "0 0 1.5707963",
                 "color": ["value": "0 0 1", "script": rotatedScript]
             ],
             [

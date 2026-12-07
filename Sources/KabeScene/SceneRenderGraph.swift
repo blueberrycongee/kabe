@@ -32,6 +32,8 @@ final class SceneRenderGraph {
     private var free: SceneTargetPool.List
     private var used = Set<ObjectIdentifier>()
     private var videoFrames: [ObjectIdentifier: VideoFrame] = [:]
+    private var frameScratch = [UInt8](repeating: 0, count: ShaderABI.globalBufferSize)
+    private var materialScratch = [UInt8](repeating: 0, count: 4096)
     init(
         commands: any MTLCommandBuffer, gpu: SceneGPU, assets: SceneResources, pool: SceneTargetPool,
         width: Int, height: Int, colorFormat: MTLPixelFormat = .rgba16Float, globals: SceneFrameUniforms
@@ -80,15 +82,22 @@ final class SceneRenderGraph {
         _ pass: ScenePass, to target: any MTLTexture, inputs: [Int: SceneTexture] = [:],
         vertices: (any MTLBuffer)? = nil, indices: (any MTLBuffer)? = nil, count: Int = 6,
         transform: simd_float4x4? = nil, palette: (any MTLBuffer)? = nil, load: Bool = false,
-        alpha: Bool = false, depth: (any MTLTexture)? = nil
+        alpha: Bool = false, blendPreset: SceneGPU.BlendPreset? = nil, depth: (any MTLTexture)? = nil
     ) throws {
-        let pipeline = try gpu.pipeline(pass, format: target.pixelFormat, alpha: alpha, depth: depth != nil)
+        let pipeline = try gpu.pipeline(pass, format: target.pixelFormat, alpha: alpha, depth: depth != nil, blendPreset: blendPreset)
         var bindings = inputs
         for i in pipeline.reflection.textureSlots {
             if pass.textures.indices.contains(i), let path = pass.textures[i].text, !path.isEmpty, !path.hasPrefix("_rt_") {
                 bindings[i] = try assets.texture(path, at: Double(globals.time))
             }
-            if bindings[i] == nil { bindings[i] = try assets.texture("util/white") }
+            if bindings[i] == nil {
+                let defaultName = pipeline.textureDefaults[i] ?? "util/white"
+                if let fallbackTex = try? assets.texture(defaultName) {
+                    bindings[i] = fallbackTex
+                } else {
+                    bindings[i] = try assets.texture("util/white")
+                }
+            }
         }
         var frame = globals
         if let transform {
@@ -106,23 +115,29 @@ final class SceneRenderGraph {
         e.label = pass.shader; e.setRenderPipelineState(pipeline.state)
         if depth != nil { e.setDepthStencilState(gpu.depthState) }
         e.setVertexBuffer(vertices ?? gpu.clip, offset: 0, index: 0)
-        func bind(_ data: Data, _ index: Int) throws {
-            try data.withUnsafeBytes { bytes in
-                if bytes.count <= 4096 {
-                    e.setVertexBytes(bytes.baseAddress!, length: bytes.count, index: index)
-                    e.setFragmentBytes(bytes.baseAddress!, length: bytes.count, index: index)
-                } else {
-                    guard
-                        let b = gpu.device.makeBuffer(
-                            bytes: bytes.baseAddress!, length: bytes.count, options: .storageModeShared)
-                    else {
-                        throw KabeError.resourceLimitExceeded("Material buffer")
-                    }
-                    e.setVertexBuffer(b, offset: 0, index: index); e.setFragmentBuffer(b, offset: 0, index: index)
+        func bindBuffer(_ bytes: UnsafeRawPointer, _ length: Int, _ index: Int) throws {
+            if length <= 4096 {
+                e.setVertexBytes(bytes, length: length, index: index)
+                e.setFragmentBytes(bytes, length: length, index: index)
+            } else {
+                guard let b = gpu.device.makeBuffer(bytes: bytes, length: length, options: .storageModeShared) else {
+                    throw KabeError.resourceLimitExceeded("Material buffer")
                 }
+                e.setVertexBuffer(b, offset: 0, index: index); e.setFragmentBuffer(b, offset: 0, index: index)
             }
         }
-        try bind(frame.bytes(bindings), 1); try bind(materialBytes(pipeline.reflection, pass.constants), 2)
+        let frameSize = ShaderABI.globalBufferSize
+        if frameScratch.count < frameSize { frameScratch = [UInt8](repeating: 0, count: frameSize) }
+        try frameScratch.withUnsafeMutableBytes { buf in
+            frame.write(into: buf, textures: bindings)
+            try bindBuffer(buf.baseAddress!, frameSize, 1)
+        }
+        let matSize = pipeline.reflection.materialBufferSize
+        if materialScratch.count < matSize { materialScratch = [UInt8](repeating: 0, count: matSize) }
+        try materialScratch.withUnsafeMutableBytes { buf in
+            writeMaterialBytes(pipeline.reflection, pass.constants, into: buf)
+            try bindBuffer(buf.baseAddress!, matSize, 2)
+        }
         if pipeline.reflection.usesBones {
             guard let palette else { throw KabeError.invalidFormat("Missing skinning palette for \(pass.shader)") }
             e.setVertexBuffer(palette, offset: 0, index: 3); e.setFragmentBuffer(palette, offset: 0, index: 3)
