@@ -300,7 +300,7 @@ public struct ScriptMediaState: Sendable, Equatable {
     }
 }
 
-/// Cursor event payload passed to `cursorMove`, `cursorDown`, `cursorUp`, `cursorEnter`, and `cursorLeave`.
+/// Cursor event payload passed to `cursorMove`, `cursorDown`, `cursorUp`, `cursorClick`, `cursorEnter`, and `cursorLeave`.
 public struct ScriptCursorEvent: Sendable, Equatable {
     public var worldPosition: SIMD3<Double>
     public var screenPosition: SIMD2<Double>

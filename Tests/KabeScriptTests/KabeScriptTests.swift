@@ -1021,4 +1021,99 @@ final class KabeScriptTests: XCTestCase {
             XCTAssertEqual(results.count, 20)
         }
     }
+
+    func testTargetedLayerCursorEventsAndCursorClick() {
+        let layerA = MockLayerProxy(id: 101, name: "ButtonA")
+        let layerB = MockLayerProxy(id: 102, name: "ButtonB")
+        let layerC = MockLayerProxy(id: 103, name: "StaticLayer")
+        let host = MockSceneHost(layers: [layerA, layerB, layerC])
+
+        let engine = SceneScriptEngine(host: host)
+
+        let scriptA = engine.loadScript("""
+        'use strict';
+        let log = [];
+        export function cursorEnter(e) { log.push('A:enter'); }
+        export function cursorLeave(e) { log.push('A:leave'); }
+        export function cursorDown(e) { log.push('A:down:' + e.button); }
+        export function cursorUp(e) { log.push('A:up:' + e.button); }
+        export function cursorClick(e) { log.push('A:click:' + e.screenPosition.x); }
+        export function cursorMove(e) { log.push('A:move'); }
+        export function update() { return log.slice(); }
+        """, id: "scriptA", layer: layerA)
+
+        let scriptB = engine.loadScript("""
+        'use strict';
+        let log = [];
+        export function cursorEnter(e) { log.push('B:enter'); }
+        export function cursorClick(e) { log.push('B:click'); }
+        export function update() { return log.slice(); }
+        """, id: "scriptB", layer: layerB)
+
+        let scriptStatic = engine.loadScript("""
+        'use strict';
+        export function update(v) { return v; }
+        """, id: "scriptStatic", layer: layerC)
+
+        let scriptGlobal = engine.loadScript("""
+        'use strict';
+        let log = [];
+        export function cursorDown(e) { log.push('G:down'); }
+        export function cursorUp(e) { log.push('G:up'); }
+        export function cursorClick(e) { log.push('G:click'); }
+        export function update() { return log.slice(); }
+        """, id: "scriptGlobal")
+
+        XCTAssertTrue(scriptA.isValid)
+        XCTAssertTrue(scriptB.isValid)
+        XCTAssertTrue(scriptStatic.isValid)
+        XCTAssertTrue(scriptGlobal.isValid)
+        XCTAssertTrue(engine.hasCursorHandlers(forLayerID: 101))
+        XCTAssertTrue(engine.hasCursorHandlers(forLayerID: 102))
+        XCTAssertFalse(engine.hasCursorHandlers(forLayerID: 103))
+        XCTAssertFalse(engine.hasCursorHandlers(forLayerID: 999))
+
+        let evtA = ScriptCursorEvent(worldPosition: SIMD3(10, 20, 0), screenPosition: SIMD2(42, 64), button: 0)
+        engine.dispatchCursorEnter(evtA, layerID: 101)
+        engine.dispatchCursorDown(evtA, layerID: 101)
+        engine.dispatchCursorUp(evtA, layerID: 101)
+        engine.dispatchCursorClick(evtA, layerID: 101)
+        engine.dispatchCursorLeave(evtA, layerID: 101)
+
+        let evtB = ScriptCursorEvent(worldPosition: SIMD3(80, 20, 0), screenPosition: SIMD2(120, 64), button: 0)
+        engine.dispatchCursorEnter(evtB, layerName: "ButtonB")
+        engine.dispatchCursorClick(evtB, layerName: "ButtonB")
+
+        // Unbound scene cursor dispatch only hits unbound scripts (scriptGlobal).
+        engine.dispatchSceneCursorDown(evtA)
+        engine.dispatchSceneCursorUp(evtA)
+
+        // Global move still reaches scripts that export cursorMove.
+        engine.dispatchCursorMove(evtA)
+
+        XCTAssertEqual(scriptA.evaluateUpdate(.null), .array([
+            .string("A:enter"),
+            .string("A:down:0"),
+            .string("A:up:0"),
+            .string("A:click:42"),
+            .string("A:leave"),
+            .string("A:move"),
+        ]))
+        XCTAssertEqual(scriptB.evaluateUpdate(.null), .array([
+            .string("B:enter"),
+            .string("B:click"),
+        ]))
+        XCTAssertEqual(scriptGlobal.evaluateUpdate(.null), .array([
+            .string("G:down"),
+            .string("G:up"),
+        ]))
+
+        // Calling cursorClick directly on an instance works too.
+        scriptGlobal.cursorClick(evtA)
+        XCTAssertEqual(scriptGlobal.evaluateUpdate(.null), .array([
+            .string("G:down"),
+            .string("G:up"),
+            .string("G:click"),
+        ]))
+    }
 }

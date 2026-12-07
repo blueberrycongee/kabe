@@ -13,6 +13,7 @@ public struct WindowSnapshot: Sendable, Equatable {
     public var layer: Int
     public var alpha: Double
     public var isOnScreen: Bool
+    public var isRegularApplication: Bool
 
     public init(
         windowID: UInt32 = 0,
@@ -22,7 +23,8 @@ public struct WindowSnapshot: Sendable, Equatable {
         bounds: CGRect,
         layer: Int = 0,
         alpha: Double = 1,
-        isOnScreen: Bool = true
+        isOnScreen: Bool = true,
+        isRegularApplication: Bool = true
     ) {
         self.windowID = windowID
         self.ownerName = ownerName
@@ -32,6 +34,7 @@ public struct WindowSnapshot: Sendable, Equatable {
         self.layer = layer
         self.alpha = alpha
         self.isOnScreen = isOnScreen
+        self.isRegularApplication = isRegularApplication
     }
 }
 
@@ -84,7 +87,8 @@ public struct CGWindowSnapshotProvider: WindowSnapshotProvider {
                 bounds: convertedBounds,
                 layer: Int(numericValue(raw[kCGWindowLayer as String]) ?? 0),
                 alpha: numericValue(raw[kCGWindowAlpha as String]) ?? 1,
-                isOnScreen: (raw[kCGWindowIsOnscreen as String] as? Bool) ?? true
+                isOnScreen: (raw[kCGWindowIsOnscreen as String] as? Bool) ?? true,
+                isRegularApplication: runningApp.map { $0.activationPolicy == .regular } ?? true
             )
         }
     }
@@ -582,7 +586,7 @@ public final class PowerAndOcclusionMonitor {
     public var onDecisionsChanged: (@MainActor ([DisplayID: DisplayPowerDecision]) -> Void)?
     public var onOcclusionChanged: (@MainActor ([DisplayID: DisplayOcclusionState]) -> Void)?
 
-    private let windowSnapshotProvider: any WindowSnapshotProvider
+    public let windowSnapshotProvider: any WindowSnapshotProvider
     private let systemPowerProvider: any SystemPowerProvider
     private let occlusionAnalyzer: DisplayOcclusionAnalyzer
     private var timerToken: MonitorTimerToken?

@@ -77,15 +77,22 @@ private final class GlobalEventMonitorToken: @unchecked Sendable {
 public final class GlobalInputTracker {
     public private(set) var displays: [DisplayDescriptor]
     public private(set) var isTracking = false
+    public var windowSnapshotProvider: (any WindowSnapshotProvider)?
     public var onPointerEvent: (@MainActor @Sendable (NormalizedPointerEvent) -> Void)?
 
     private var monitorTokens: [GlobalEventMonitorToken] = []
     private var wantsTracking = false
     private var isPaused = false
     private var leftButtonDown = false
+    private var rightButtonDown = false
+    private var otherButtonDown = false
 
-    public init(displays: [DisplayDescriptor] = []) {
+    public init(
+        displays: [DisplayDescriptor] = [],
+        windowSnapshotProvider: (any WindowSnapshotProvider)? = nil
+    ) {
         self.displays = displays.sorted { $0.id < $1.id }
+        self.windowSnapshotProvider = windowSnapshotProvider
     }
 
     public func updateDisplays(_ displays: [DisplayDescriptor]) {
@@ -137,6 +144,57 @@ public final class GlobalInputTracker {
         return nil
     }
 
+    /// Returns the topmost eligible regular application window covering `globalPoint`,
+    /// excluding Kabe itself and non-`.regular` system chrome/overlays.
+    public static func occludingWindow(
+        at globalPoint: CGPoint,
+        windows: [WindowSnapshot],
+        configuration: OcclusionConfiguration = OcclusionConfiguration(),
+        currentProcessID: Int32 = ProcessInfo.processInfo.processIdentifier
+    ) -> WindowSnapshot? {
+        windows.first { window in
+            guard window.isOnScreen,
+                  window.isRegularApplication,
+                  window.alpha > 0.01,
+                  window.bounds.width > 0,
+                  window.bounds.height > 0,
+                  window.layer >= 0,
+                  window.ownerPID <= 0 || window.ownerPID != currentProcessID,
+                  !configuration.ignoredOwnerNames.contains(where: {
+                      $0.caseInsensitiveCompare(window.ownerName) == .orderedSame
+                  }),
+                  !(window.bundleIdentifier.map { bid in
+                      OcclusionConfiguration.defaultIgnoredBundleIdentifiers.contains(where: {
+                          $0.caseInsensitiveCompare(bid) == .orderedSame
+                      })
+                  } ?? false)
+            else {
+                return false
+            }
+            return window.bounds.contains(globalPoint)
+        }
+    }
+
+    /// Returns `true` when `globalPoint` hits the unobstructed desktop (no regular app window covers it).
+    public static func isDesktopPoint(
+        _ globalPoint: CGPoint,
+        windows: [WindowSnapshot],
+        configuration: OcclusionConfiguration = OcclusionConfiguration(),
+        currentProcessID: Int32 = ProcessInfo.processInfo.processIdentifier
+    ) -> Bool {
+        occludingWindow(
+            at: globalPoint,
+            windows: windows,
+            configuration: configuration,
+            currentProcessID: currentProcessID
+        ) == nil
+    }
+
+    public func isPointOnEmptyDesktop(_ globalPoint: CGPoint) -> Bool {
+        guard let windowSnapshotProvider else { return true }
+        return Self.isDesktopPoint(globalPoint, windows: windowSnapshotProvider.snapshotWindows())
+    }
+
     /// Test seam and shared implementation for native NSEvent input. Unlike `start()`, this
     /// method does not require accessibility/event-tapping permission and is deterministic.
     public func processEvent(
@@ -145,17 +203,94 @@ public final class GlobalInputTracker {
         scrollDeltaX: Double = 0,
         scrollDeltaY: Double = 0
     ) {
+        let resolvedKind: GlobalPointerEventKind
+        var resolvedScrollX = scrollDeltaX
+        var resolvedScrollY = scrollDeltaY
+
         switch kind {
-        case .leftMouseDown: leftButtonDown = true
-        case .leftMouseUp: leftButtonDown = false
-        default: break
+        case .mouseMoved:
+            resolvedKind = .mouseMoved
+        case .leftMouseDown:
+            if isPointOnEmptyDesktop(globalPoint) {
+                leftButtonDown = true
+                resolvedKind = .leftMouseDown
+            } else {
+                resolvedKind = .mouseMoved
+                resolvedScrollX = 0
+                resolvedScrollY = 0
+            }
+        case .leftMouseUp:
+            if leftButtonDown {
+                leftButtonDown = false
+                resolvedKind = .leftMouseUp
+            } else if isPointOnEmptyDesktop(globalPoint) {
+                leftButtonDown = false
+                resolvedKind = .leftMouseUp
+            } else {
+                resolvedKind = .mouseMoved
+                resolvedScrollX = 0
+                resolvedScrollY = 0
+            }
+        case .mouseDragged:
+            if leftButtonDown || rightButtonDown || otherButtonDown || isPointOnEmptyDesktop(globalPoint) {
+                resolvedKind = .mouseDragged
+            } else {
+                resolvedKind = .mouseMoved
+                resolvedScrollX = 0
+                resolvedScrollY = 0
+            }
+        case .rightMouseDown:
+            if isPointOnEmptyDesktop(globalPoint) {
+                rightButtonDown = true
+                resolvedKind = .rightMouseDown
+            } else {
+                resolvedKind = .mouseMoved
+                resolvedScrollX = 0
+                resolvedScrollY = 0
+            }
+        case .rightMouseUp:
+            if rightButtonDown || isPointOnEmptyDesktop(globalPoint) {
+                rightButtonDown = false
+                resolvedKind = .rightMouseUp
+            } else {
+                resolvedKind = .mouseMoved
+                resolvedScrollX = 0
+                resolvedScrollY = 0
+            }
+        case .otherMouseDown:
+            if isPointOnEmptyDesktop(globalPoint) {
+                otherButtonDown = true
+                resolvedKind = .otherMouseDown
+            } else {
+                resolvedKind = .mouseMoved
+                resolvedScrollX = 0
+                resolvedScrollY = 0
+            }
+        case .otherMouseUp:
+            if otherButtonDown || isPointOnEmptyDesktop(globalPoint) {
+                otherButtonDown = false
+                resolvedKind = .otherMouseUp
+            } else {
+                resolvedKind = .mouseMoved
+                resolvedScrollX = 0
+                resolvedScrollY = 0
+            }
+        case .scrollWheel:
+            if isPointOnEmptyDesktop(globalPoint) {
+                resolvedKind = .scrollWheel
+            } else {
+                resolvedKind = .mouseMoved
+                resolvedScrollX = 0
+                resolvedScrollY = 0
+            }
         }
+
         guard let event = Self.normalizedEvent(
             globalPoint: globalPoint,
-            kind: kind,
+            kind: resolvedKind,
             leftDown: leftButtonDown,
-            scrollDeltaX: scrollDeltaX,
-            scrollDeltaY: scrollDeltaY,
+            scrollDeltaX: resolvedScrollX,
+            scrollDeltaY: resolvedScrollY,
             displays: displays
         ) else { return }
         onPointerEvent?(event)

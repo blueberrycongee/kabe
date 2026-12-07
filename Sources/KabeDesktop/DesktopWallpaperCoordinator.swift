@@ -124,7 +124,13 @@ public final class DesktopWallpaperCoordinator {
         let windowManager = windowManager ?? DesktopWindowManager()
         self.windowManager = windowManager
         self.powerMonitor = powerMonitor ?? PowerAndOcclusionMonitor(displays: windowManager.displays)
-        self.inputTracker = inputTracker ?? GlobalInputTracker(displays: windowManager.displays)
+        self.inputTracker = inputTracker ?? GlobalInputTracker(
+            displays: windowManager.displays,
+            windowSnapshotProvider: self.powerMonitor.windowSnapshotProvider
+        )
+        if self.inputTracker.windowSnapshotProvider == nil {
+            self.inputTracker.windowSnapshotProvider = self.powerMonitor.windowSnapshotProvider
+        }
         self.audioMonitoringService = audioMonitoringService
         self.telemetryCollector = telemetryCollector
         self.configStore = configStore

@@ -36,8 +36,13 @@ public struct SceneBoundValue<T: SceneValueDecodable>: Decodable, Sendable {
 extension ShaderValue: SceneValueDecodable {
     public static func decodeSceneValue(_ raw: ShaderValue) -> ShaderValue? { raw }
     var envelope: SceneFields? {
-        guard case .object(let map) = self, map["value"] != nil else { return nil }
-        return map
+        guard case .object(let map) = self else { return nil }
+        if map["value"] != nil { return map }
+        if case .object(let anim) = map["animation"],
+           anim["c0"] != nil || anim["c1"] != nil || anim["c2"] != nil || anim["c3"] != nil || anim["options"] != nil {
+            return map
+        }
+        return nil
     }
     var base: ShaderValue { envelope?["value"] ?? self }
     var fields: SceneFields { if case .object(let map) = base { map } else { [:] } }

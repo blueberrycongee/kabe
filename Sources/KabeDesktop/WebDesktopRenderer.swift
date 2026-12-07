@@ -49,6 +49,14 @@ public final class WebDesktopRenderer: DesktopSurfaceRenderer {
         engine.updatePointer(normalized: normalized, leftDown: leftDown)
     }
 
+    public func updatePointer(event: NormalizedPointerEvent) {
+        if event.kind == .scrollWheel {
+            engine.sendWheelEvent(normalized: event.normalizedPoint, deltaX: event.scrollDeltaX, deltaY: event.scrollDeltaY)
+        } else {
+            engine.updatePointer(normalized: event.normalizedPoint, leftDown: event.leftDown)
+        }
+    }
+
     public func updateAudioSpectrum(_ spectrum: AudioSpectrumSnapshot) {
         engine.pushAudioSpectrum(spectrum)
     }

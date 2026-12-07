@@ -71,6 +71,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
     private var animationIDMap: [ObjectIdentifier: Int] = [:]
 
     private var activeInstances: [String: ScriptInstance] = [:]
+    private var activeInstanceOrder: [String] = []
     private var capturedLogs: [ScriptLogMessage] = []
 
     public init(
@@ -154,16 +155,16 @@ public final class SceneScriptEngine: @unchecked Sendable {
                 withSourceURL: URL(string: "kabe://scripts/\(id).js")
             )
             if let compileError = consumeException(scriptID: id, contextLabel: "compile") {
-                let instance = ScriptInstance(id: id, engine: self, exportsValue: nil, initialError: compileError)
-                activeInstances[id] = instance
+                let instance = ScriptInstance(id: id, engine: self, exportsValue: nil, initialError: compileError, layer: layer)
+                registerActiveInstance(instance)
                 return instance
             }
 
             guard let factory, !factory.isUndefined, !factory.isNull else {
                 let err = "Failed to compile SceneScript factory for '\(id)'"
                 appendLog(level: .error, message: err, scriptID: id)
-                let instance = ScriptInstance(id: id, engine: self, exportsValue: nil, initialError: err)
-                activeInstances[id] = instance
+                let instance = ScriptInstance(id: id, engine: self, exportsValue: nil, initialError: err, layer: layer)
+                registerActiveInstance(instance)
                 return instance
             }
 
@@ -187,13 +188,13 @@ public final class SceneScriptEngine: @unchecked Sendable {
             ])
 
             if let runtimeError = consumeException(scriptID: id, contextLabel: "load") {
-                let instance = ScriptInstance(id: id, engine: self, exportsValue: nil, initialError: runtimeError)
-                activeInstances[id] = instance
+                let instance = ScriptInstance(id: id, engine: self, exportsValue: nil, initialError: runtimeError, layer: layer)
+                registerActiveInstance(instance)
                 return instance
             }
 
-            let instance = ScriptInstance(id: id, engine: self, exportsValue: exports, initialError: nil)
-            activeInstances[id] = instance
+            let instance = ScriptInstance(id: id, engine: self, exportsValue: exports, initialError: nil, layer: layer)
+            registerActiveInstance(instance)
             return instance
         }
     }
@@ -201,7 +202,19 @@ public final class SceneScriptEngine: @unchecked Sendable {
     public func unloadScript(id: String) {
         withLock {
             _ = activeInstances.removeValue(forKey: id)
+            activeInstanceOrder.removeAll { $0 == id }
         }
+    }
+
+    private func registerActiveInstance(_ instance: ScriptInstance) {
+        if activeInstances[instance.id] == nil {
+            activeInstanceOrder.append(instance.id)
+        }
+        activeInstances[instance.id] = instance
+    }
+
+    private var orderedInstances: [ScriptInstance] {
+        activeInstanceOrder.compactMap { activeInstances[$0] }
     }
 
     public func script(withID id: String) -> ScriptInstance? {
@@ -293,7 +306,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
             }
 
             let notifyPayload = changed.isEmpty ? properties : changed
-            for instance in activeInstances.values {
+            for instance in orderedInstances {
                 instance.applyUserProperties(notifyPayload)
             }
         }
@@ -317,9 +330,31 @@ public final class SceneScriptEngine: @unchecked Sendable {
         }
     }
 
+    public func hasCursorHandlers(forLayerID layerID: Int) -> Bool {
+        withLock {
+            orderedInstances.contains { $0.layerID == layerID && $0.hasCursorEventHandlers }
+        }
+    }
+
     public func dispatchCursorMove(_ event: ScriptCursorEvent) {
         withLock {
-            for instance in activeInstances.values {
+            for instance in orderedInstances {
+                instance.cursorMove(event)
+            }
+        }
+    }
+
+    public func dispatchCursorMove(_ event: ScriptCursorEvent, layerID: Int) {
+        withLock {
+            for instance in orderedInstances where instance.layerID == layerID {
+                instance.cursorMove(event)
+            }
+        }
+    }
+
+    public func dispatchCursorMove(_ event: ScriptCursorEvent, layerName: String) {
+        withLock {
+            for instance in orderedInstances where instance.layerName == layerName {
                 instance.cursorMove(event)
             }
         }
@@ -327,7 +362,31 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchCursorDown(_ event: ScriptCursorEvent) {
         withLock {
-            for instance in activeInstances.values {
+            for instance in orderedInstances {
+                instance.cursorDown(event)
+            }
+        }
+    }
+
+    public func dispatchCursorDown(_ event: ScriptCursorEvent, layerID: Int) {
+        withLock {
+            for instance in orderedInstances where instance.layerID == layerID {
+                instance.cursorDown(event)
+            }
+        }
+    }
+
+    public func dispatchCursorDown(_ event: ScriptCursorEvent, layerName: String) {
+        withLock {
+            for instance in orderedInstances where instance.layerName == layerName {
+                instance.cursorDown(event)
+            }
+        }
+    }
+
+    public func dispatchSceneCursorDown(_ event: ScriptCursorEvent) {
+        withLock {
+            for instance in orderedInstances where instance.layerID == nil {
                 instance.cursorDown(event)
             }
         }
@@ -335,15 +394,79 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchCursorUp(_ event: ScriptCursorEvent) {
         withLock {
-            for instance in activeInstances.values {
+            for instance in orderedInstances {
                 instance.cursorUp(event)
+            }
+        }
+    }
+
+    public func dispatchCursorUp(_ event: ScriptCursorEvent, layerID: Int) {
+        withLock {
+            for instance in orderedInstances where instance.layerID == layerID {
+                instance.cursorUp(event)
+            }
+        }
+    }
+
+    public func dispatchCursorUp(_ event: ScriptCursorEvent, layerName: String) {
+        withLock {
+            for instance in orderedInstances where instance.layerName == layerName {
+                instance.cursorUp(event)
+            }
+        }
+    }
+
+    public func dispatchSceneCursorUp(_ event: ScriptCursorEvent) {
+        withLock {
+            for instance in orderedInstances where instance.layerID == nil {
+                instance.cursorUp(event)
+            }
+        }
+    }
+
+    public func dispatchCursorClick(_ event: ScriptCursorEvent) {
+        withLock {
+            for instance in orderedInstances {
+                instance.cursorClick(event)
+            }
+        }
+    }
+
+    public func dispatchCursorClick(_ event: ScriptCursorEvent, layerID: Int) {
+        withLock {
+            for instance in orderedInstances where instance.layerID == layerID {
+                instance.cursorClick(event)
+            }
+        }
+    }
+
+    public func dispatchCursorClick(_ event: ScriptCursorEvent, layerName: String) {
+        withLock {
+            for instance in orderedInstances where instance.layerName == layerName {
+                instance.cursorClick(event)
             }
         }
     }
 
     public func dispatchCursorEnter(_ event: ScriptCursorEvent) {
         withLock {
-            for instance in activeInstances.values {
+            for instance in orderedInstances {
+                instance.cursorEnter(event)
+            }
+        }
+    }
+
+    public func dispatchCursorEnter(_ event: ScriptCursorEvent, layerID: Int) {
+        withLock {
+            for instance in orderedInstances where instance.layerID == layerID {
+                instance.cursorEnter(event)
+            }
+        }
+    }
+
+    public func dispatchCursorEnter(_ event: ScriptCursorEvent, layerName: String) {
+        withLock {
+            for instance in orderedInstances where instance.layerName == layerName {
                 instance.cursorEnter(event)
             }
         }
@@ -351,7 +474,23 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchCursorLeave(_ event: ScriptCursorEvent) {
         withLock {
-            for instance in activeInstances.values {
+            for instance in orderedInstances {
+                instance.cursorLeave(event)
+            }
+        }
+    }
+
+    public func dispatchCursorLeave(_ event: ScriptCursorEvent, layerID: Int) {
+        withLock {
+            for instance in orderedInstances where instance.layerID == layerID {
+                instance.cursorLeave(event)
+            }
+        }
+    }
+
+    public func dispatchCursorLeave(_ event: ScriptCursorEvent, layerName: String) {
+        withLock {
+            for instance in orderedInstances where instance.layerName == layerName {
                 instance.cursorLeave(event)
             }
         }
@@ -359,7 +498,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchMediaStatusChanged(_ event: ScriptMediaStatusEvent) {
         withLock {
-            for instance in activeInstances.values {
+            for instance in orderedInstances {
                 instance.mediaStatusChanged(event)
             }
         }
@@ -367,7 +506,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchMediaPropertiesChanged(_ event: ScriptMediaPropertiesEvent) {
         withLock {
-            for instance in activeInstances.values {
+            for instance in orderedInstances {
                 instance.mediaPropertiesChanged(event)
             }
         }
@@ -375,7 +514,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public func dispatchMediaThumbnailChanged(_ event: ScriptMediaThumbnailEvent) {
         withLock {
-            for instance in activeInstances.values {
+            for instance in orderedInstances {
                 instance.mediaThumbnailChanged(event)
             }
         }

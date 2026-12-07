@@ -56,6 +56,7 @@ extension SceneRenderer {
         // The first input may be a sampled atlas frame or a video frame. Do not re-resolve its path in draw().
         if !pass.textures.isEmpty { pass.textures[0] = .null }
         let fallback = SIMD2<Float>(descriptor.get("width", image.logicalSize.x), descriptor.get("height", image.logicalSize.y))
+        layerFallbackSizes[l.id] = fallback
         let size = f.get("size", fallback)
         var offset = SIMD2<Float>.zero
         let align = f.get("alignment", "center").lowercased()
