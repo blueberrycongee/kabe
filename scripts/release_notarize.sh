@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build, Developer-ID sign, notarize, staple, verify, and install Kabe.app.
+# Build, Developer-ID sign (inside-out, SHA-1 pinned), notarize, staple, verify, and install Kabe.app.
 # Secrets are NEVER stored in this repo; pass credentials via environment variables
 # or a preconfigured `xcrun notarytool` keychain profile.
 #
 # Usage:
-#   KABE_SIGN_IDENTITY="Developer ID Application: ..." \
-#   KABE_NOTARY_PROFILE="your-keychain-profile" \
+#   KABE_SIGN_SHA1="<40-char Developer ID SHA-1>" \
+#   APPLE_NOTARY_PROFILE="kabe-notary" \
 #   ./scripts/release_notarize.sh [--install] [--skip-notarize]
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -28,13 +28,13 @@ done
 
 cd "$REPO_ROOT"
 
-if [[ -z "${KABE_SIGN_IDENTITY:-}" ]]; then
-  KABE_SIGN_IDENTITY="$(security find-identity -v -p codesigning | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n 1 || true)"
+if [[ -z "${KABE_SIGN_SHA1:-}" ]]; then
+  KABE_SIGN_SHA1="$(security find-identity -v -p codesigning | awk '/Developer ID Application:/ { print $2; exit }' || true)"
 fi
 
-if [[ -z "${KABE_SIGN_IDENTITY:-}" ]]; then
+if [[ -z "${KABE_SIGN_SHA1:-}" ]]; then
   echo "No Developer ID Application certificate found; falling back to ad-hoc signing (-)."
-  KABE_SIGN_IDENTITY="-"
+  KABE_SIGN_SHA1="-"
   SKIP_NOTARIZE=1
 fi
 
@@ -51,36 +51,51 @@ xcodebuild \
   CODE_SIGN_IDENTITY="-" \
   CODE_SIGNING_REQUIRED=NO
 
-echo "==> Signing Kabe.app with: ${KABE_SIGN_IDENTITY}"
-SIGN_ARGS=(
-  --force
-  --deep
-  --options runtime
-  --entitlements "$ENTITLEMENTS"
-  --sign "$KABE_SIGN_IDENTITY"
-)
-if [[ "$KABE_SIGN_IDENTITY" != "-" ]]; then
-  SIGN_ARGS+=(--timestamp)
+echo "==> Signing Kabe.app inside-out with pinned identity: ${KABE_SIGN_SHA1}"
+COMMON_SIGN_ARGS=(--force --options runtime --sign "$KABE_SIGN_SHA1")
+if [[ "$KABE_SIGN_SHA1" != "-" ]]; then
+  COMMON_SIGN_ARGS+=(--timestamp)
 fi
-codesign "${SIGN_ARGS[@]}" "$OUT_APP"
 
-echo "==> Verifying code signature"
+# 1. Sign any nested Mach-O libraries/frameworks first (never rely on --deep for final .app)
+if [[ -d "${OUT_APP}/Contents/Frameworks" ]]; then
+  find "${OUT_APP}/Contents/Frameworks" -type f \( -name "*.dylib" -o -perm -111 \) -print0 | while IFS= read -r -d '' bin; do
+    codesign "${COMMON_SIGN_ARGS[@]}" "$bin"
+  done
+fi
+
+# 2. Sign outer app bundle with Hardened Runtime entitlements
+codesign "${COMMON_SIGN_ARGS[@]}" --entitlements "$ENTITLEMENTS" "$OUT_APP"
+
+echo "==> Verifying code signature & Hardened Runtime invariants"
 codesign --verify --deep --strict --verbose=2 "$OUT_APP"
+SIGN_INFO="$(codesign -dv --verbose=2 "$OUT_APP" 2>&1)"
+echo "$SIGN_INFO" | grep -E "Identifier=|TeamIdentifier=|Authority=|flags=" || true
+
+ENT_DUMP="$(codesign -d --entitlements - "$OUT_APP" 2>&1 || true)"
+if echo "$ENT_DUMP" | grep -q "com.apple.security.get-task-allow"; then
+  echo "ERROR: get-task-allow must not be present in release entitlements (Apple notarization rejects it)." >&2
+  exit 1
+fi
 
 if [[ "$SKIP_NOTARIZE" -eq 0 ]]; then
   rm -f "$NOTARY_ZIP"
   echo "==> Archiving Kabe.app for Apple notarization"
-  ditto -c -k --keepParent "$OUT_APP" "$NOTARY_ZIP"
+  ditto -c -k --sequesterRsrc --keepParent "$OUT_APP" "$NOTARY_ZIP"
 
   NOTARY_CMD=(xcrun notarytool submit "$NOTARY_ZIP" --wait)
-  if [[ -n "${KABE_NOTARY_PROFILE:-}" ]]; then
-    NOTARY_CMD+=(--keychain-profile "$KABE_NOTARY_PROFILE")
-  elif [[ -n "${KABE_API_KEY_PATH:-}" && -n "${KABE_API_KEY_ID:-}" && -n "${KABE_API_ISSUER:-}" ]]; then
-    NOTARY_CMD+=(--key "$KABE_API_KEY_PATH" --key-id "$KABE_API_KEY_ID" --issuer "$KABE_API_ISSUER")
+  if [[ -n "${APPLE_NOTARY_PROFILE:-${KABE_NOTARY_PROFILE:-}}" ]]; then
+    NOTARY_CMD+=(--keychain-profile "${APPLE_NOTARY_PROFILE:-${KABE_NOTARY_PROFILE}}")
+  elif [[ -n "${APPLE_API_KEY:-${KABE_API_KEY_PATH:-}}" && -n "${APPLE_API_KEY_ID:-${KABE_API_KEY_ID:-}}" && -n "${APPLE_API_ISSUER:-${KABE_API_ISSUER:-}}" ]]; then
+    NOTARY_CMD+=(
+      --key "${APPLE_API_KEY:-${KABE_API_KEY_PATH}}"
+      --key-id "${APPLE_API_KEY_ID:-${KABE_API_KEY_ID}}"
+      --issuer "${APPLE_API_ISSUER:-${KABE_API_ISSUER}}"
+    )
   elif [[ -n "${KABE_APPLE_ID:-}" && -n "${KABE_TEAM_ID:-}" && -n "${KABE_APP_PASSWORD:-}" ]]; then
     NOTARY_CMD+=(--apple-id "$KABE_APPLE_ID" --team-id "$KABE_TEAM_ID" --password "$KABE_APP_PASSWORD")
   else
-    echo "ERROR: Set KABE_NOTARY_PROFILE or KABE_API_KEY_PATH/ID/ISSUER or KABE_APPLE_ID/TEAM_ID/APP_PASSWORD (or pass --skip-notarize)." >&2
+    echo "ERROR: Set APPLE_NOTARY_PROFILE or APPLE_API_KEY/APPLE_API_KEY_ID/APPLE_API_ISSUER (or pass --skip-notarize)." >&2
     rm -f "$NOTARY_ZIP"
     exit 1
   fi
@@ -89,12 +104,21 @@ if [[ "$SKIP_NOTARIZE" -eq 0 ]]; then
   "${NOTARY_CMD[@]}"
   rm -f "$NOTARY_ZIP"
 
-  echo "==> Stapling notarization ticket"
-  xcrun stapler staple "$OUT_APP"
+  echo "==> Stapling notarization ticket (with retry)"
+  for attempt in 1 2 3; do
+    if xcrun stapler staple "$OUT_APP"; then
+      break
+    fi
+    if [[ "$attempt" -eq 3 ]]; then
+      echo "ERROR: stapler failed after 3 attempts" >&2
+      exit 1
+    fi
+    sleep 5
+  done
   xcrun stapler validate "$OUT_APP"
 
   echo "==> Assessing Gatekeeper acceptance"
-  spctl --assess --type execute -vv "$OUT_APP"
+  spctl -a -vvv -t exec "$OUT_APP"
 fi
 
 if [[ "$INSTALL_APP" -eq 1 ]]; then
