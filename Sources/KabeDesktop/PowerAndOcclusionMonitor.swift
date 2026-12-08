@@ -189,13 +189,11 @@ public final class DefaultSystemPowerProvider: SystemPowerProvider, @unchecked S
     private var screenLocked = false
     private var displaySleeping = false
     private var systemSleeping = false
+    private var lastSleepEventTime: Date?
     private var observerTokens: [PowerNotificationObserverToken] = []
 
     public init() {
-        if let session = CGSessionCopyCurrentDictionary() as? [String: Any],
-           (session["CGSSessionScreenIsLocked"] as? Bool) == true {
-            screenLocked = true
-        }
+        screenLocked = Self.liveScreenLockedState() ?? false
         let distributedCenter = DistributedNotificationCenter.default()
         let lockedObserver = distributedCenter.addObserver(
             forName: Notification.Name("com.apple.screenIsLocked"),
@@ -210,6 +208,7 @@ public final class DefaultSystemPowerProvider: SystemPowerProvider, @unchecked S
             queue: nil
         ) { [weak self] _ in
             self?.setScreenLocked(false)
+            self?.setSleepState(displayAsleep: false, systemAsleep: false)
         }
         observerTokens = [
             PowerNotificationObserverToken(observer: lockedObserver, distributedCenter: distributedCenter),
@@ -221,7 +220,7 @@ public final class DefaultSystemPowerProvider: SystemPowerProvider, @unchecked S
             (NSWorkspace.screensDidSleepNotification, true, nil),
             (NSWorkspace.screensDidWakeNotification, false, nil),
             (NSWorkspace.willSleepNotification, nil, true),
-            (NSWorkspace.didWakeNotification, nil, false),
+            (NSWorkspace.didWakeNotification, false, false),
         ]
         for (name, displayAsleep, systemAsleep) in sleepStates {
             let observer = workspaceCenter.addObserver(
@@ -239,12 +238,49 @@ public final class DefaultSystemPowerProvider: SystemPowerProvider, @unchecked S
         for token in observerTokens { token.remove() }
     }
 
+    public static func liveScreenLockedState() -> Bool? {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else {
+            return nil
+        }
+        return (session["CGSSessionScreenIsLocked"] as? Bool) == true
+    }
+
+    public static func isMainDisplayAsleep() -> Bool {
+        CGDisplayIsAsleep(CGMainDisplayID()) != 0
+    }
+
     public func currentPowerState() -> SystemPowerState {
-        SystemPowerState(
+        let liveLocked = Self.liveScreenLockedState()
+        let liveDisplayAsleep = Self.isMainDisplayAsleep()
+        let effectiveLocked: Bool
+        let effectiveAsleep: Bool
+        lock.lock()
+        if let liveLocked {
+            screenLocked = liveLocked
+            effectiveLocked = liveLocked
+        } else {
+            effectiveLocked = screenLocked
+        }
+        if liveDisplayAsleep {
+            effectiveAsleep = true
+        } else {
+            // Reconcile cached sleep notifications with live hardware state so a missed
+            // screensDidWake/didWake notification can never leave wallpapers permanently paused.
+            if (displaySleeping || systemSleeping),
+               let lastSleep = lastSleepEventTime,
+               Date().timeIntervalSince(lastSleep) > 3.0 {
+                displaySleeping = false
+                systemSleeping = false
+                lastSleepEventTime = nil
+            }
+            effectiveAsleep = displaySleeping || systemSleeping
+        }
+        lock.unlock()
+        return SystemPowerState(
             isLowPowerModeEnabled: ProcessInfo.processInfo.isLowPowerModeEnabled,
             isOnBattery: Self.isRunningOnBattery(),
-            isScreenLocked: isScreenLocked(),
-            isDisplayAsleep: isDisplayAsleep()
+            isScreenLocked: effectiveLocked,
+            isDisplayAsleep: effectiveAsleep
         )
     }
 
@@ -269,10 +305,15 @@ public final class DefaultSystemPowerProvider: SystemPowerProvider, @unchecked S
         lock.unlock()
     }
 
-    private func setSleepState(displayAsleep: Bool?, systemAsleep: Bool?) {
+    func setSleepState(displayAsleep: Bool?, systemAsleep: Bool?, now: Date = Date()) {
         lock.lock()
         if let displayAsleep { displaySleeping = displayAsleep }
         if let systemAsleep { systemSleeping = systemAsleep }
+        if displaySleeping || systemSleeping {
+            lastSleepEventTime = now
+        } else {
+            lastSleepEventTime = nil
+        }
         lock.unlock()
     }
 
@@ -776,6 +817,17 @@ public final class PowerAndOcclusionMonitor {
         eventEvaluationTimerToken?.invalidate()
         eventEvaluationTimerToken = nil
         evaluateNow()
+        // Follow up briefly after sleep/wake/unlock notifications in case WindowServer or
+        // display sleep state settles asynchronously on the next runloop turn.
+        let followUp = Timer(timeInterval: 0.5, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isMonitoring else { return }
+                self.eventEvaluationTimerToken = nil
+                self.evaluateNow()
+            }
+        }
+        RunLoop.main.add(followUp, forMode: .common)
+        eventEvaluationTimerToken = MonitorTimerToken(timer: followUp)
     }
 
     private func scheduleEventDrivenEvaluation() {

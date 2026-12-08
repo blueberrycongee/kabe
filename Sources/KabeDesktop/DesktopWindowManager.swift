@@ -100,6 +100,9 @@ public final class DesktopWindowManager: NSObject {
                     updated.append(display.id)
                 }
                 configure(window: window, for: display)
+                if ordersWindowsVisible, window.contentView != nil {
+                    window.orderFrontRegardless()
+                }
             } else {
                 let window = makeWindow(for: display)
                 windowsByDisplay[display.id] = window

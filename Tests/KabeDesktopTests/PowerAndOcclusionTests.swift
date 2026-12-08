@@ -272,6 +272,19 @@ final class PowerAndOcclusionMonitorTests: XCTestCase {
         XCTAssertTrue(provider.currentPowerState().isDisplayAsleep, "screen wake must not clear an active system-sleep state")
         workspaceCenter.post(name: NSWorkspace.didWakeNotification, object: NSWorkspace.shared)
         XCTAssertFalse(provider.currentPowerState().isDisplayAsleep)
+
+        // System wake without a matching screensDidWakeNotification must clear stale display sleep.
+        workspaceCenter.post(name: NSWorkspace.screensDidSleepNotification, object: NSWorkspace.shared)
+        XCTAssertTrue(provider.currentPowerState().isDisplayAsleep)
+        workspaceCenter.post(name: NSWorkspace.didWakeNotification, object: NSWorkspace.shared)
+        XCTAssertFalse(provider.currentPowerState().isDisplayAsleep, "didWake must clear stale display-sleep state")
+
+        // Even if macOS drops wake notifications entirely, stale sleep flags older than the transition
+        // window reconcile against live CGDisplayIsAsleep so wallpapers never stay frozen permanently.
+        provider.setSleepState(displayAsleep: true, systemAsleep: true, now: Date().addingTimeInterval(-10))
+        if !DefaultSystemPowerProvider.isMainDisplayAsleep() {
+            XCTAssertFalse(provider.currentPowerState().isDisplayAsleep)
+        }
     }
 
     func testWorkspaceEvaluationBurstsAreDebounced() async {

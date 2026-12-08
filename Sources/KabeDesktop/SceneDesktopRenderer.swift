@@ -176,7 +176,13 @@ public final class SceneDesktopRenderer: NSObject, DesktopSurfaceRenderer, MTKVi
     public func setPaused(_ paused: Bool) {
         guard scene != nil, renderingPaused != paused else { return }
         renderingPaused = paused
-        displayLink?.isPaused = paused
+        if !paused, surface.window != nil {
+            // Re-attach the CADisplayLink on resume so display sleep/wake or display-mode
+            // resets can never leave the previous display link silently stalled.
+            installDisplayLink()
+        } else {
+            displayLink?.isPaused = paused
+        }
         surface.isPaused = true
         lastFrameTime = nil
         scene?.setPaused(paused)
