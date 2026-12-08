@@ -5,7 +5,8 @@ import KabeCore
 public struct BuiltinAssetsProvider: VFSMount, Sendable {
     public let mountName = "kabe-builtin"
     public static let effectNames = BuiltinEffect.bodies.keys.sorted()
-    public static let baseShaders = ["genericimage2", "genericimage4", "genericparticle", "generic3d", "passthrough",
+    public static let baseShaders = ["genericimage", "genericimage1", "genericimage2", "genericimage3", "genericimage4",
+                                     "genericparticle", "generic3d", "passthrough",
                                      "effects/downsample_quarter_bloom", "effects/blur_gaussian", "effects/combine", "text"]
     public init() {}
     public func exists(_ normalizedPath: String) -> Bool { Self.mount.exists(VFSPath.normalize(normalizedPath)) }
@@ -90,17 +91,6 @@ public struct BuiltinAssetsProvider: VFSMount, Sendable {
         put("shaders/common_color.h", """
         #pragma once
         #include "common.h"
-        """)
-        put("shaders/common_particles.h", """
-        #pragma once
-        #include "common.h"
-        vec2 ComputeParticleUV(vec2 uv, vec4 rotation, vec2 translation) {
-            return vec2(uv.x * rotation.x + uv.y * rotation.z,
-                        uv.x * rotation.y + uv.y * rotation.w) + translation;
-        }
-        vec3 ApplyParticleLighting(vec3 color, vec3 ambient) {
-            return color * max(ambient, vec3(0.0));
-        }
         """)
         put("shaders/common_lighting.h", """
         #pragma once
@@ -406,9 +396,18 @@ public struct BuiltinAssetsProvider: VFSMount, Sendable {
         #pragma once
         #include "common_vertex.h"
         vec2 ParticleCorner(vec2 corner, vec2 size, float rotation) { return rotate2D((corner-0.5)*size,rotation); }
+        vec2 ComputeParticleUV(vec2 uv, vec4 rotation, vec2 translation) {
+            return ApplyUVTransform(uv, rotation, translation);
+        }
+        vec3 ApplyParticleLighting(vec3 color, vec3 ambient) {
+            return color * max(ambient, vec3(0.0));
+        }
         """)
         shader("passthrough", clipVertex, sampleFragment)
+        shader("genericimage", image4Vertex, image4Fragment)
+        shader("genericimage1", image4Vertex, image4Fragment)
         shader("genericimage2", imageVertex, sampleFragment)
+        shader("genericimage3", image4Vertex, image4Fragment)
         shader("genericimage4", image4Vertex, image4Fragment)
         shader("genericparticle", """
         #include "common_particles.h"

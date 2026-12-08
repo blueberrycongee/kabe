@@ -98,7 +98,8 @@ enum Dialect {
         "short", "long", "char", "signed", "auto", "this", "main", "public", "private", "new", "delete", "using",
     ]
     static let names: [String: String] = {
-        var map = ["frac": "fract", "lerp": "mix", "ddx": "dfdx", "ddy": "dfdy", "dFdx": "dfdx", "dFdy": "dfdy",
+        var map = ["frac": "fract", "lerp": "kabeMix", "mix": "kabeMix", "min": "kabeMin", "max": "kabeMax", "step": "kabeStep",
+                   "ddx": "dfdx", "ddy": "dfdy", "dFdx": "dfdx", "dFdy": "dfdy",
                    "inversesqrt": "rsqrt", "mod": "kabeMod", "fmod": "kabeMod", "rcp": "kabeRcp", "mad": "fma",
                    "sampler2D": "KabeSampler2D", "discard": "discard_fragment()",
                    "M_PI": "3.14159265359f", "M_PI_HALF": "1.57079632679f", "M_PI_2": "6.28318530718f",
@@ -278,6 +279,39 @@ enum Dialect {
             let components = (0..<type.lanes).map { "kabeGet<\(type.scalar)>(\($0),a...)" }.joined(separator: ",")
             s += "\ntemplate<typename... A> constexpr \(type.msl) kabe_\(type.msl)(A... a) { static_assert(KabeTotal<A...>::value >= \(type.lanes) || KabeTotal<A...>::value == 1, \"vector width\"); return \(type.msl)(\(components)); }"
         }
+        // HLSL-compatible vector truncation & scalar broadcast for mix/lerp, min, max, step.
+        s += """
+        \ntemplate<int N> struct KabeCast;
+        template<> struct KabeCast<1> { template<typename T> static inline float apply(T x) { return kabeGet<float>(0, x); } };
+        template<> struct KabeCast<2> { template<typename T> static inline float2 apply(T x) { return kabe_float2(x); } };
+        template<> struct KabeCast<3> { template<typename T> static inline float3 apply(T x) { return kabe_float3(x); } };
+        template<> struct KabeCast<4> { template<typename T> static inline float4 apply(T x) { return kabe_float4(x); } };
+        template<int A, int B> struct KabeTargetWidth { enum { value = (A == 1) ? B : ((B == 1) ? A : (A < B ? A : B)) }; };
+        template<typename T> inline T kabeMin(T a, T b) { return metal::min(a, b); }
+        template<typename A, typename B>
+        inline auto kabeMin(A a, B b) -> decltype(metal::min(KabeCast<KabeTargetWidth<KabeWidth<A>::value, KabeWidth<B>::value>::value>::apply(a), KabeCast<KabeTargetWidth<KabeWidth<A>::value, KabeWidth<B>::value>::value>::apply(b))) {
+            constexpr int N = KabeTargetWidth<KabeWidth<A>::value, KabeWidth<B>::value>::value;
+            return metal::min(KabeCast<N>::apply(a), KabeCast<N>::apply(b));
+        }
+        template<typename T> inline T kabeMax(T a, T b) { return metal::max(a, b); }
+        template<typename A, typename B>
+        inline auto kabeMax(A a, B b) -> decltype(metal::max(KabeCast<KabeTargetWidth<KabeWidth<A>::value, KabeWidth<B>::value>::value>::apply(a), KabeCast<KabeTargetWidth<KabeWidth<A>::value, KabeWidth<B>::value>::value>::apply(b))) {
+            constexpr int N = KabeTargetWidth<KabeWidth<A>::value, KabeWidth<B>::value>::value;
+            return metal::max(KabeCast<N>::apply(a), KabeCast<N>::apply(b));
+        }
+        template<typename T> inline T kabeStep(T e, T x) { return metal::step(e, x); }
+        template<typename A, typename B>
+        inline auto kabeStep(A e, B x) -> decltype(metal::step(KabeCast<KabeTargetWidth<KabeWidth<A>::value, KabeWidth<B>::value>::value>::apply(e), KabeCast<KabeTargetWidth<KabeWidth<A>::value, KabeWidth<B>::value>::value>::apply(x))) {
+            constexpr int N = KabeTargetWidth<KabeWidth<A>::value, KabeWidth<B>::value>::value;
+            return metal::step(KabeCast<N>::apply(e), KabeCast<N>::apply(x));
+        }
+        template<typename T> inline T kabeMix(T a, T b, T t) { return metal::mix(a, b, t); }
+        template<typename A, typename B, typename U>
+        inline auto kabeMix(A a, B b, U t) -> decltype(metal::mix(KabeCast<KabeTargetWidth<KabeWidth<A>::value, KabeWidth<B>::value>::value>::apply(a), KabeCast<KabeTargetWidth<KabeWidth<A>::value, KabeWidth<B>::value>::value>::apply(b), KabeCast<KabeTargetWidth<KabeWidth<A>::value, KabeWidth<B>::value>::value>::apply(t))) {
+            constexpr int N = KabeTargetWidth<KabeWidth<A>::value, KabeWidth<B>::value>::value;
+            return metal::mix(KabeCast<N>::apply(a), KabeCast<N>::apply(b), KabeCast<N>::apply(t));
+        }
+        """
         // GLSL matrix resize keeps the overlapping square and extends with identity.
         for n in 2...4 {
             let to = "float\(n)x\(n)"

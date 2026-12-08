@@ -433,7 +433,7 @@ extension SceneResources {
             if mesh.skinned {
                 pass.combos["SKINNING"] = 1
                 if (pass.shader == "genericimage2" && builtinImageVertex)
-                    || (pass.shader == "genericimage4" && builtinImage4Vertex) {
+                    || (["genericimage", "genericimage1", "genericimage3", "genericimage4"].contains(pass.shader) && builtinImage4Vertex) {
                     pass.shader = "#puppet"
                 }
             }

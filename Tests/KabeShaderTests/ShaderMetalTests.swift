@@ -246,6 +246,10 @@ struct ShaderMetalTests {
             float r = rcp(1.0 + m);
             float k = mad(r, 0.5, 0.5);
             vec4 c = texSample2D(g_Texture0, v_TexCoord + off);
+            vec3 shifted = rgb2hsv(c.rgb);
+            shifted.x = frac(shifted.x + 0.1);
+            c.rgb = lerp(c, hsv2rgb(shifted), 0.5);
+            c.rgb = min(c, vec3(1.0));
             clip(c.a - 0.01);
             gl_FragColor = vec4(srgb2linear(c.rgb) * k, c.a);
         }

@@ -517,9 +517,18 @@ final class SceneGPU {
                     void main(){gl_Position=vec4(a_Position,1.0);uv=a_TexCoord;}
                     """, fragmentSource: body)
         }
+        func resolveShaderPath(_ name: String, ext: String) -> String {
+            let direct = "shaders/\(name).\(ext)"
+            if let resolved = preprocessor.vfs.resolveWorkshopAsset(direct) { return resolved }
+            let lower = name.lowercased()
+            if lower.hasPrefix("genericimage") { return "shaders/genericimage4.\(ext)" }
+            if lower.hasPrefix("genericparticle") { return "shaders/genericparticle.\(ext)" }
+            if lower.hasPrefix("generic3d") { return "shaders/generic3d.\(ext)" }
+            return direct
+        }
         return try transpiler.transpile(
-            vertexPath: "shaders/\(key.shader).vert",
-            fragmentPath: "shaders/\(key.shader).frag", combos: key.combos)
+            vertexPath: resolveShaderPath(key.shader, ext: "vert"),
+            fragmentPath: resolveShaderPath(key.shader, ext: "frag"), combos: key.combos)
     }
 
     private func source(_ key: SceneProgramKey) throws -> TranspiledShaderProgram {
