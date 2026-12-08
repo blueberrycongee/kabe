@@ -98,8 +98,8 @@ public final class SteamWorkshopStore: @unchecked Sendable {
     public var hasCachedSteamSession: Bool = false
     public var isInstallingEngine: Bool = false
     public var engineInstallError: String?
-    public var showingSteamAccountSheet: Bool = false
     public var pendingDownloadAfterAuth: SteamWorkshopCatalogItem?
+    public var lastLoginLaunchMessage: String?
 
     // MARK: - Active Downloads
     public var downloadsByID: [String: WorkshopDownloadPhase] = [:]
@@ -262,16 +262,9 @@ public final class SteamWorkshopStore: @unchecked Sendable {
 
     // MARK: - Interactive Terminal Login (Zero Password Storage)
 
-    public func openTerminalForSteamLogin(useQRCode: Bool = false) {
-        guard let executable = depotDownloaderURL else {
-            showingSteamAccountSheet = true
-            return
-        }
-
-        try? FileManager.default.createDirectory(at: Self.toolsDirectory, withIntermediateDirectories: true)
+    public func terminalLoginCommand(useQRCode: Bool = false) -> String {
+        let binPath = Self.shellEscaped((depotDownloaderURL ?? Self.managedDepotDownloaderURL).path(percentEncoded: false))
         let dirPath = Self.shellEscaped(Self.toolsDirectory.path(percentEncoded: false))
-        let binPath = Self.shellEscaped(executable.path(percentEncoded: false))
-
         let loginArgs: String
         if useQRCode {
             loginArgs = "-qr -remember-password"
@@ -280,25 +273,60 @@ public final class SteamWorkshopStore: @unchecked Sendable {
         } else {
             loginArgs = "-qr -remember-password"
         }
+        return "cd \(dirPath) && \(binPath) -app 431960 -os windows -manifest-only \(loginArgs)"
+    }
 
-        // `-manifest-only` verifies Steam login & Wallpaper Engine ownership and caches the official refresh token
-        // without downloading gigabytes of Windows game files.
-        let shellCommand = "clear && echo '=== Kabe Steam 创意工坊登录认证（仅缓存官方令牌，不保存密码） ===' && cd \(dirPath) && \(binPath) -app 431960 -os windows -manifest-only \(loginArgs) && echo '' && echo '登录成功！可以回到 Kabe 一键下载创意工坊壁纸了。'"
-        let escapedForAppleScript = shellCommand
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
+    public func openTerminalForSteamLogin(useQRCode: Bool = false) {
+        guard depotDownloaderURL != nil else {
+            lastLoginLaunchMessage = "请先点击上方「一键安装」获取下载引擎"
+            return
+        }
 
-        let appleScript = """
-        tell application "Terminal"
-            activate
-            do script "\(escapedForAppleScript)"
-        end tell
-        """
+        do {
+            try FileManager.default.createDirectory(at: Self.toolsDirectory, withIntermediateDirectories: true)
+            let scriptURL = Self.toolsDirectory.appendingPathComponent("steam-login.command", isDirectory: false)
+            let cmd = terminalLoginCommand(useQRCode: useQRCode)
+            let scriptContent = """
+            #!/bin/zsh
+            clear
+            echo "============================================================"
+            echo "  Kabe Steam 创意工坊登录授权（仅缓存官方令牌，不保存密码）"
+            echo "============================================================"
+            echo ""
+            \(cmd)
+            RC=$?
+            echo ""
+            if [ $RC -eq 0 ]; then
+              echo "✅ 登录授权成功！请回到 Kabe 点击「刷新状态」或直接下载壁纸。"
+            else
+              echo "⚠️ 登录未完成（退出码 $RC），可以按回车重新运行或检查账号/令牌。"
+            fi
+            echo ""
+            read -k 1 "?按任意键关闭此终端窗口..."
+            """
+            try scriptContent.write(to: scriptURL, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path(percentEncoded: false))
 
-        let scriptProcess = Process()
-        scriptProcess.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        scriptProcess.arguments = ["-e", appleScript]
-        try? scriptProcess.run()
+            let terminalURL = URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app")
+            if FileManager.default.fileExists(atPath: terminalURL.path(percentEncoded: false)) {
+                let config = NSWorkspace.OpenConfiguration()
+                config.activates = true
+                NSWorkspace.shared.open([scriptURL], withApplicationAt: terminalURL, configuration: config) { [weak self] _, error in
+                    Task { @MainActor [weak self] in
+                        if let error {
+                            self?.lastLoginLaunchMessage = "打开终端失败：\(error.localizedDescription)，请点右侧复制命令手动运行"
+                        } else {
+                            self?.lastLoginLaunchMessage = "已打开「终端」，完成登录后点下方「刷新状态」即可"
+                        }
+                    }
+                }
+            } else {
+                NSWorkspace.shared.open(scriptURL)
+                lastLoginLaunchMessage = "已打开「终端」，完成登录后点下方「刷新状态」即可"
+            }
+        } catch {
+            lastLoginLaunchMessage = "无法创建登录脚本：\(error.localizedDescription)"
+        }
     }
 
     // MARK: - Download & Auto-Apply
@@ -314,13 +342,13 @@ public final class SteamWorkshopStore: @unchecked Sendable {
         refreshEngineAndSessionState()
         guard let executableURL = depotDownloaderURL else {
             pendingDownloadAfterAuth = item
-            showingSteamAccountSheet = true
+            appState.presentSteamAccountSheet()
             return
         }
 
         guard !trimmedUsername.isEmpty else {
             pendingDownloadAfterAuth = item
-            showingSteamAccountSheet = true
+            appState.presentSteamAccountSheet()
             return
         }
 
@@ -358,7 +386,7 @@ public final class SteamWorkshopStore: @unchecked Sendable {
             case .failure(let error):
                 if error.needsAuth {
                     self.pendingDownloadAfterAuth = item
-                    self.showingSteamAccountSheet = true
+                    appState.presentSteamAccountSheet()
                 }
                 self.downloadsByID[item.id] = .failed(
                     message: error.message,

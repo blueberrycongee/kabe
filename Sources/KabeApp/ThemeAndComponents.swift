@@ -166,27 +166,34 @@ public struct PreviewThumbnailView: View {
     }
 
     public var body: some View {
-        ZStack {
-            if let image {
-                Image(nsImage: image)
-                    .resizable()
-                    .scaledToFill()
-                    .transition(.opacity.animation(.easeOut(duration: 0.18)))
-            } else {
-                LinearGradient(
-                    colors: [
-                        type.accentColor.opacity(0.24),
-                        type.accentColor.opacity(0.08),
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-                Image(systemName: type.symbolName)
-                    .font(.system(size: 26, weight: .light))
-                    .foregroundStyle(type.accentColor.opacity(didAttemptLoad ? 0.78 : 0.45))
+        GeometryReader { proxy in
+            ZStack {
+                if let image {
+                    Image(nsImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: proxy.size.width, height: proxy.size.height)
+                        .clipped()
+                        .transition(.opacity.animation(.easeOut(duration: 0.18)))
+                } else {
+                    LinearGradient(
+                        colors: [
+                            type.accentColor.opacity(0.24),
+                            type.accentColor.opacity(0.08),
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    Image(systemName: type.symbolName)
+                        .font(.system(size: 26, weight: .light))
+                        .foregroundStyle(type.accentColor.opacity(didAttemptLoad ? 0.78 : 0.45))
+                }
             }
+            .frame(width: proxy.size.width, height: proxy.size.height)
+            .clipped()
         }
-        .clipped()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
         .task(id: url) {
             image = nil
             didAttemptLoad = false
@@ -481,8 +488,17 @@ public struct SteamCMDAssistantSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @Bindable var state: KabeAppState
+    private let onClose: (() -> Void)?
     @State private var mode: AssistantMode = .workshop
     @State private var model = SteamCMDAssistantModel()
+
+    private func closeModal() {
+        if let onClose {
+            onClose()
+        } else {
+            dismiss()
+        }
+    }
 
     private var extractedID: String? {
         KabeAppState.extractWorkshopID(from: state.steamCMDInput)
@@ -500,8 +516,9 @@ public struct SteamCMDAssistantSheet: View {
         FileManager.default.fileExists(atPath: preferredImportURL.path(percentEncoded: false))
     }
 
-    public init(state: KabeAppState) {
+    public init(state: KabeAppState, onClose: (() -> Void)? = nil) {
         self.state = state
+        self.onClose = onClose
     }
 
     public var body: some View {
@@ -559,7 +576,7 @@ public struct SteamCMDAssistantSheet: View {
             Spacer()
 
             Button {
-                dismiss()
+                closeModal()
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 10, weight: .bold))
@@ -596,7 +613,7 @@ public struct SteamCMDAssistantSheet: View {
             Spacer()
 
             Button("完成") {
-                dismiss()
+                closeModal()
             }
             .keyboardShortcut(.defaultAction)
         }

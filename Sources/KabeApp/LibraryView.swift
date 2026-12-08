@@ -247,6 +247,7 @@ private struct WallpaperCardView: View {
             .aspectRatio(16.0 / 10.0, contentMode: .fit)
             .overlay {
                 PreviewThumbnailView(url: item.previewURL, type: item.project.type)
+                    .allowsHitTesting(false)
             }
             .overlay(alignment: .bottom) {
                 LinearGradient(
@@ -255,6 +256,7 @@ private struct WallpaperCardView: View {
                     endPoint: .bottom
                 )
                 .frame(height: 62)
+                .allowsHitTesting(false)
             }
             .overlay(alignment: .bottomLeading) {
                 HStack(spacing: 6) {
@@ -327,11 +329,13 @@ private struct WallpaperCardView: View {
                 .padding(10)
             }
             .clipShape(cardShape)
+            .contentShape(cardShape)
             .overlay {
                 cardShape.strokeBorder(
                     isActive ? Color.accentColor.opacity(0.95) : isSelected ? Color.accentColor : Color.white.opacity(isHovered ? 0.28 : 0.10),
                     lineWidth: isActive || isSelected ? 2 : 0.75
                 )
+                .allowsHitTesting(false)
             }
             .shadow(color: isActive ? Color.accentColor.opacity(0.24) : .clear, radius: 14, y: 0)
             .shadow(color: .black.opacity(isHovered ? 0.20 : 0.08), radius: isHovered ? 12 : 4, y: isHovered ? 6 : 2)

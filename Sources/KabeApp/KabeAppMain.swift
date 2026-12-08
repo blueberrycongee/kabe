@@ -258,16 +258,53 @@ private struct ControlCenterRootView: View {
                 }
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
+
+            if let sheet = state.activeSheet {
+                modalOverlay(for: sheet)
+                    .transition(.opacity)
+                    .zIndex(100)
+            }
         }
         .animation(.spring(response: 0.28, dampingFraction: 0.88), value: showInspector)
-        .sheet(isPresented: $state.showingSteamCMDSheet) {
-            SteamCMDAssistantSheet(state: state)
-        }
+        .animation(.spring(response: 0.24, dampingFraction: 0.9), value: state.activeSheet)
         .onAppear {
             state.setMainWindowVisible(true)
         }
         .onDisappear {
             state.setMainWindowVisible(false)
+        }
+    }
+
+    @ViewBuilder
+    private func modalOverlay(for sheet: KabeActiveSheet) -> some View {
+        ZStack {
+            Color.black.opacity(0.32)
+                .ignoresSafeArea()
+                .onTapGesture {
+                    state.activeSheet = nil
+                }
+
+            Group {
+                switch sheet {
+                case .steamCMD:
+                    SteamCMDAssistantSheet(state: state) {
+                        state.activeSheet = nil
+                    }
+                case .steamAccount:
+                    SteamAccountSetupSheet(state: state, store: state.workshopStore) {
+                        state.activeSheet = nil
+                    }
+                }
+            }
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(.white.opacity(0.22), lineWidth: 1)
+                    .allowsHitTesting(false)
+            )
+            .shadow(color: .black.opacity(0.32), radius: 28, y: 12)
+            .padding(24)
         }
     }
 
@@ -497,7 +534,7 @@ private struct ControlCenterRootView: View {
         case .library:
             LibraryView(state: state)
         case .workshop:
-            SteamWorkshopView(state: state)
+            SteamWorkshopView(state: state, store: state.workshopStore)
         case .displays:
             DisplaySettingsView(state: state)
         case .performance:

@@ -4,27 +4,26 @@ import SwiftUI
 
 public struct SteamWorkshopView: View {
     @Bindable var state: KabeAppState
+    @Bindable var store: SteamWorkshopStore
 
     private let columns = [
         GridItem(.adaptive(minimum: 248, maximum: 310), spacing: 16, alignment: .top),
     ]
 
-    private var store: SteamWorkshopStore {
-        state.workshopStore
-    }
-
     private var installedByID: [String: WorkshopItem] {
         Dictionary(state.items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     }
 
-    public init(state: KabeAppState) {
+    public init(state: KabeAppState, store: SteamWorkshopStore) {
         self.state = state
+        self.store = store
     }
 
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 filterAndAccountBar
+                    .zIndex(10)
 
                 if let error = store.loadError, store.items.isEmpty {
                     errorState(error)
@@ -54,7 +53,7 @@ public struct SteamWorkshopView: View {
                                 },
                                 onOpenAccountSetup: {
                                     store.pendingDownloadAfterAuth = item
-                                    store.showingSteamAccountSheet = true
+                                    state.presentSteamAccountSheet()
                                 }
                             )
                         }
@@ -72,9 +71,6 @@ public struct SteamWorkshopView: View {
         .onAppear {
             store.refreshEngineAndSessionState()
             store.ensureInitialLoad()
-        }
-        .sheet(isPresented: Bindable(store).showingSteamAccountSheet) {
-            SteamAccountSetupSheet(state: state, store: store)
         }
     }
 
@@ -98,9 +94,10 @@ public struct SteamWorkshopView: View {
                                     Capsule().fill(Color.accentColor.opacity(0.18))
                                 }
                             }
+                            .kabeGlass(in: Capsule(), interactive: true)
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
-                    .kabeGlass(in: Capsule(), interactive: true)
                 }
 
                 if !store.submittedSearchText.isEmpty {
@@ -164,8 +161,7 @@ public struct SteamWorkshopView: View {
 
     private var steamAccountStatusButton: some View {
         Button {
-            store.refreshEngineAndSessionState()
-            store.showingSteamAccountSheet = true
+            state.presentSteamAccountSheet()
         } label: {
             HStack(spacing: 6) {
                 Circle()
@@ -177,9 +173,10 @@ public struct SteamWorkshopView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
+            .kabeGlass(in: Capsule(), interactive: true)
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .kabeGlass(in: Capsule(), interactive: true)
         .help("配置 Steam 账号与原生下载引擎")
     }
 
@@ -333,6 +330,7 @@ private struct WorkshopCatalogCardView: View {
             .aspectRatio(16.0 / 10.0, contentMode: .fit)
             .overlay {
                 RemotePreviewThumbnailView(url: item.previewURL, type: item.wallpaperType)
+                    .allowsHitTesting(false)
             }
             .overlay(alignment: .topLeading) {
                 HStack(spacing: 5) {
@@ -347,10 +345,12 @@ private struct WorkshopCatalogCardView: View {
                 .padding(.vertical, 4)
                 .background(.black.opacity(0.54), in: Capsule())
                 .padding(10)
+                .allowsHitTesting(false)
             }
             .overlay(alignment: .topTrailing) {
                 topRightBadge
                     .padding(10)
+                    .allowsHitTesting(false)
             }
             .overlay(alignment: .bottom) {
                 LinearGradient(
@@ -359,6 +359,7 @@ private struct WorkshopCatalogCardView: View {
                     endPoint: .bottom
                 )
                 .frame(height: 92)
+                .allowsHitTesting(false)
             }
             .overlay(alignment: .bottomLeading) {
                 VStack(alignment: .leading, spacing: 6) {
@@ -378,11 +379,13 @@ private struct WorkshopCatalogCardView: View {
                 .padding(.bottom, 10)
             }
             .clipShape(cardShape)
+            .contentShape(cardShape)
             .overlay(
                 cardShape.strokeBorder(
                     isActive ? Color.green.opacity(0.85) : Color.white.opacity(isHovered ? 0.34 : 0.12),
                     lineWidth: isActive ? 2 : 1
                 )
+                .allowsHitTesting(false)
             )
             .shadow(color: .black.opacity(isHovered ? 0.28 : 0.14), radius: isHovered ? 14 : 6, y: isHovered ? 6 : 3)
             .scaleEffect(isHovered ? 1.012 : 1.0)
@@ -532,6 +535,7 @@ private struct WorkshopCatalogCardView: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
                     .background(Color.accentColor.opacity(isHovered ? 0.96 : 0.78), in: Capsule())
+                    .contentShape(Capsule())
             }
             .buttonStyle(.plain)
         }
@@ -564,27 +568,34 @@ private struct RemotePreviewThumbnailView: View {
     @State private var image: NSImage?
 
     var body: some View {
-        ZStack {
-            if let image {
-                Image(nsImage: image)
-                    .resizable()
-                    .scaledToFill()
-                    .transition(.opacity.animation(.easeOut(duration: 0.18)))
-            } else {
-                LinearGradient(
-                    colors: [
-                        type.accentColor.opacity(0.24),
-                        type.accentColor.opacity(0.08),
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-                Image(systemName: type.symbolName)
-                    .font(.system(size: 26, weight: .light))
-                    .foregroundStyle(type.accentColor.opacity(0.5))
+        GeometryReader { proxy in
+            ZStack {
+                if let image {
+                    Image(nsImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: proxy.size.width, height: proxy.size.height)
+                        .clipped()
+                        .transition(.opacity.animation(.easeOut(duration: 0.18)))
+                } else {
+                    LinearGradient(
+                        colors: [
+                            type.accentColor.opacity(0.24),
+                            type.accentColor.opacity(0.08),
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    Image(systemName: type.symbolName)
+                        .font(.system(size: 26, weight: .light))
+                        .foregroundStyle(type.accentColor.opacity(0.5))
+                }
             }
+            .frame(width: proxy.size.width, height: proxy.size.height)
+            .clipped()
         }
-        .clipped()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
         .task(id: url) {
             image = nil
             guard let url else { return }
@@ -597,10 +608,20 @@ private struct RemotePreviewThumbnailView: View {
 
 // MARK: - Steam Account Setup Sheet
 
-private struct SteamAccountSetupSheet: View {
+struct SteamAccountSetupSheet: View {
     @Bindable var state: KabeAppState
     @Bindable var store: SteamWorkshopStore
+    var onClose: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
+    @State private var copiedCommand = false
+
+    private func closeModal() {
+        if let onClose {
+            onClose()
+        } else {
+            dismiss()
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -611,11 +632,30 @@ private struct SteamAccountSetupSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Steam 创意工坊一键下载设置")
                         .font(.headline)
-                    Text("使用原生 Apple Silicon DepotDownloader 与你已购买 Wallpaper Engine 的 Steam 账号")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    if let pending = store.pendingDownloadAfterAuth {
+                        Text("完成授权后即可自动下载「\(pending.title)」")
+                            .font(.caption)
+                            .foregroundStyle(Color.accentColor)
+                    } else {
+                        Text("使用原生 Apple Silicon DepotDownloader 与你已购买 Wallpaper Engine 的 Steam 账号")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 Spacer()
+
+                Button {
+                    closeModal()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .frame(width: 24, height: 24)
+                        .kabeGlass(in: Circle(), interactive: true)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.cancelAction)
+                .help("关闭")
             }
 
             Divider()
@@ -655,13 +695,13 @@ private struct SteamAccountSetupSheet: View {
 
             // Step 2: Steam Username
             VStack(alignment: .leading, spacing: 8) {
-                Label("2. Steam 登录用户名", systemImage: "person.crop.circle")
+                Label("2. Steam 登录账号名", systemImage: "person.crop.circle")
                     .font(.subheadline.weight(.semibold))
 
                 TextField("输入你的 Steam 登录账号名（非个人昵称）", text: $store.steamUsername)
                     .textFieldStyle(.roundedBorder)
 
-                Text("Kabe 仅保存用户名，绝不读取或保存你的 Steam 密码。登录令牌由官方 DepotDownloader 本地安全缓存。")
+                Text("Kabe 仅保存账号名，绝不读取或保存你的 Steam 密码。登录令牌由官方 DepotDownloader 本地安全缓存。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -687,7 +727,7 @@ private struct SteamAccountSetupSheet: View {
                     Button {
                         store.openTerminalForSteamLogin(useQRCode: false)
                     } label: {
-                        Label("在终端密码 + 令牌登录", systemImage: "terminal")
+                        Label("终端密码 + 令牌登录", systemImage: "terminal")
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(store.depotDownloaderURL == nil || store.trimmedUsername.isEmpty)
@@ -695,15 +735,36 @@ private struct SteamAccountSetupSheet: View {
                     Button {
                         store.openTerminalForSteamLogin(useQRCode: true)
                     } label: {
-                        Label("Steam 手机扫码登录", systemImage: "qrcode")
+                        Label("终端手机扫码登录", systemImage: "qrcode")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(store.depotDownloaderURL == nil)
+
+                    Button {
+                        let cmd = store.terminalLoginCommand(useQRCode: store.trimmedUsername.isEmpty)
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(cmd, forType: .string)
+                        copiedCommand = true
+                        Task {
+                            try? await Task.sleep(for: .seconds(1.6))
+                            copiedCommand = false
+                        }
+                    } label: {
+                        Label(copiedCommand ? "已复制" : "复制命令", systemImage: copiedCommand ? "checkmark" : "doc.on.doc")
                     }
                     .buttonStyle(.bordered)
                     .disabled(store.depotDownloaderURL == nil)
                 }
 
-                Text("首次在终端完成一次登录后，之后回到 Kabe 点击任意壁纸的「下载并应用」即可全自动下载、导入并应用到桌面。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                if let launchMsg = store.lastLoginLaunchMessage {
+                    Text(launchMsg)
+                        .font(.caption)
+                        .foregroundStyle(Color.accentColor)
+                } else {
+                    Text("首次在终端完成一次登录后，回到 Kabe 点「刷新状态」即可一键下载并自动应用任意创意工坊壁纸。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             Divider()
@@ -719,7 +780,7 @@ private struct SteamAccountSetupSheet: View {
                 if let pending = store.pendingDownloadAfterAuth, store.isReadyForOneClickDownload {
                     Button("继续下载「\(pending.title)」") {
                         store.pendingDownloadAfterAuth = nil
-                        dismiss()
+                        closeModal()
                         store.downloadAndApply(item: pending, appState: state)
                     }
                     .buttonStyle(.borderedProminent)
@@ -727,15 +788,16 @@ private struct SteamAccountSetupSheet: View {
 
                 Button("完成") {
                     store.refreshEngineAndSessionState()
-                    dismiss()
+                    closeModal()
                 }
                 .buttonStyle(.bordered)
                 .keyboardShortcut(.defaultAction)
             }
         }
         .padding(22)
-        .frame(width: 520)
+        .frame(width: 560)
         .onAppear {
+            store.lastLoginLaunchMessage = nil
             store.refreshEngineAndSessionState()
         }
     }

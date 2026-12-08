@@ -142,6 +142,13 @@ public actor PreviewImageCache {
     }
 }
 
+public enum KabeActiveSheet: String, Identifiable, Sendable {
+    case steamCMD
+    case steamAccount
+
+    public var id: String { rawValue }
+}
+
 @MainActor
 @Observable
 public final class KabeAppState {
@@ -186,9 +193,24 @@ public final class KabeAppState {
     public var statusMessage: String?
     public var errorMessage: String?
 
-    public var showingSteamCMDSheet: Bool = false
+    public var activeSheet: KabeActiveSheet?
+    public var showingSteamCMDSheet: Bool {
+        get { activeSheet == .steamCMD }
+        set {
+            if newValue {
+                activeSheet = .steamCMD
+            } else if activeSheet == .steamCMD {
+                activeSheet = nil
+            }
+        }
+    }
     public var steamCMDInput: String = ""
     public let workshopStore = SteamWorkshopStore()
+
+    public func presentSteamAccountSheet() {
+        workshopStore.refreshEngineAndSessionState()
+        activeSheet = .steamAccount
+    }
 
     public let builtinEffectCount: Int = BuiltinAssetsProvider.effectNames.count
 
