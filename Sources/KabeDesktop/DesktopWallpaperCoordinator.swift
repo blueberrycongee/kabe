@@ -111,6 +111,7 @@ public final class DesktopWallpaperCoordinator {
     private var isUserMuted = false
     private var pendingLoads: [DisplayID: UUID] = [:]
     private var audioReactiveDisplays: Set<DisplayID> = []
+    private var playbackActivity: (any NSObjectProtocol)?
 
     public init(
         windowManager: DesktopWindowManager? = nil,
@@ -168,6 +169,7 @@ public final class DesktopWallpaperCoordinator {
         inputTracker.stop()
         stopAudioForwarding()
         setCaptureActive(false)
+        setPlaybackActivityActive(false)
     }
 
     /// Hot-loads or hot-swaps a wallpaper on one display. The replacement renderer is fully
@@ -452,8 +454,25 @@ public final class DesktopWallpaperCoordinator {
                 && (powerMonitor.latestDecisions[displayID]?.isPlaying ?? !isUserPaused)
         }
         inputTracker.setPaused(!anyPlaying)
+        setPlaybackActivityActive(isRunning && anyPlaying)
         updateAudioForwardingState(anyPlaying: anyAudioReactivePlaying)
         setCaptureActive(isRunning && anyAudioReactivePlaying && configStore?.configuration.audioCaptureEnabled == true)
+    }
+
+    private func setPlaybackActivityActive(_ active: Bool) {
+        if active {
+            guard playbackActivity == nil else { return }
+            // Prevent macOS App Nap from suspending live desktop rendering when Kabe runs as a
+            // menu-bar-only (.accessory) process with no normal foreground window, while still
+            // allowing normal idle display/system sleep.
+            playbackActivity = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiatedAllowingIdleSystemSleep],
+                reason: "Rendering active desktop wallpaper"
+            )
+        } else if let activity = playbackActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            playbackActivity = nil
+        }
     }
 
     private func setCaptureActive(_ active: Bool) {

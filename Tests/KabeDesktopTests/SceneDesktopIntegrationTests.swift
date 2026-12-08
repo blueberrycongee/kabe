@@ -36,12 +36,20 @@ final class SceneDesktopIntegrationTests: XCTestCase {
         XCTAssertFalse(renderer.isRenderingPaused)
         XCTAssertTrue(renderer.hasDisplayLink)
         XCTAssertFalse(renderer.displayLinkIsPaused)
-        view.draw()
+        var presentedDrawables: [ObjectIdentifier] = []
+        renderer.onDrawablePresented = { presentedDrawables.append($0) }
+        renderer.draw(in: view)
+        try await Task.sleep(for: .milliseconds(50))
+        renderer.draw(in: view)
         let deadline = ContinuousClock.now + .seconds(3)
         while coordinator.currentMetrics().frameTimeMsP50 == 0 && ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertGreaterThan(coordinator.currentMetrics().frameTimeMsP50, 0, "No completed MTKView drawable")
+        XCTAssertGreaterThanOrEqual(
+            Set(presentedDrawables).count, 2,
+            "Consecutive frames must acquire distinct CAMetalDrawable instances instead of reusing a cached MTKView.currentDrawable"
+        )
 
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: 8, height: 8, mipmapped: false)
         descriptor.storageMode = .shared

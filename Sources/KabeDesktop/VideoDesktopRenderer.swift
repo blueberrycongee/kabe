@@ -120,51 +120,66 @@ private final class VideoMetalView: MTKView {
     override func draw(_ dirtyRect: NSRect) {
         redrawPending = false
         guard inFlightSemaphore.wait(timeout: .now()) == .success else { return }
-        guard let commandQueue,
-              let pipelineState,
-              let renderPassDescriptor = currentRenderPassDescriptor,
-              let drawable = currentDrawable,
-              let commandBuffer = commandQueue.makeCommandBuffer(),
-              let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
-            inFlightSemaphore.signal()
-            super.draw(dirtyRect)
-            return
+        autoreleasepool {
+            guard let commandQueue,
+                  let pipelineState,
+                  let metalLayer = layer as? CAMetalLayer else {
+                inFlightSemaphore.signal()
+                return
+            }
+            if drawableSize.width >= 1, drawableSize.height >= 1, metalLayer.drawableSize != drawableSize {
+                metalLayer.drawableSize = drawableSize
+            }
+            guard let drawable = metalLayer.nextDrawable(),
+                  let commandBuffer = commandQueue.makeCommandBuffer() else {
+                inFlightSemaphore.signal()
+                return
+            }
+            let renderPassDescriptor = MTLRenderPassDescriptor()
+            renderPassDescriptor.colorAttachments[0].texture = drawable.texture
+            renderPassDescriptor.colorAttachments[0].loadAction = .clear
+            renderPassDescriptor.colorAttachments[0].storeAction = .store
+            renderPassDescriptor.colorAttachments[0].clearColor = clearColor
+            guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
+                inFlightSemaphore.signal()
+                return
+            }
+            let semaphore = inFlightSemaphore
+            commandBuffer.addCompletedHandler { _ in
+                semaphore.signal()
+            }
+
+            encoder.setRenderPipelineState(pipelineState)
+            let frame = currentFrame
+            let planes = frame?.texturePlanes
+            let bgraTexture = planes?.bgra ?? frame?.metalTexture ?? dummyTexture
+            let yTexture = planes?.y ?? dummyTexture
+            let cbcrTexture = planes?.cbcr ?? dummyTexture
+            let usesYCbCr = planes?.y != nil && planes?.cbcr != nil
+            let hasBGRA = bgraTexture !== dummyTexture
+
+            var uniforms = VideoRenderUniforms(
+                scaleX: 1,
+                scaleY: 1,
+                useYCbCr: usesYCbCr ? 1 : 0,
+                isFullRange: planes?.isFullRange == true ? 1 : 0,
+                hasBGRA: hasBGRA ? 1 : 0,
+                padding0: 0,
+                padding1: 0,
+                padding2: 0
+            )
+            applyAspectScale(frame: frame, uniforms: &uniforms)
+
+            encoder.setVertexBytes(&uniforms, length: MemoryLayout<VideoRenderUniforms>.stride, index: 0)
+            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<VideoRenderUniforms>.stride, index: 0)
+            encoder.setFragmentTexture(bgraTexture, index: 0)
+            encoder.setFragmentTexture(yTexture, index: 1)
+            encoder.setFragmentTexture(cbcrTexture, index: 2)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            encoder.endEncoding()
+            commandBuffer.present(drawable)
+            commandBuffer.commit()
         }
-        let semaphore = inFlightSemaphore
-        commandBuffer.addCompletedHandler { _ in
-            semaphore.signal()
-        }
-
-        encoder.setRenderPipelineState(pipelineState)
-        let frame = currentFrame
-        let planes = frame?.texturePlanes
-        let bgraTexture = planes?.bgra ?? frame?.metalTexture ?? dummyTexture
-        let yTexture = planes?.y ?? dummyTexture
-        let cbcrTexture = planes?.cbcr ?? dummyTexture
-        let usesYCbCr = planes?.y != nil && planes?.cbcr != nil
-        let hasBGRA = bgraTexture !== dummyTexture
-
-        var uniforms = VideoRenderUniforms(
-            scaleX: 1,
-            scaleY: 1,
-            useYCbCr: usesYCbCr ? 1 : 0,
-            isFullRange: planes?.isFullRange == true ? 1 : 0,
-            hasBGRA: hasBGRA ? 1 : 0,
-            padding0: 0,
-            padding1: 0,
-            padding2: 0
-        )
-        applyAspectScale(frame: frame, uniforms: &uniforms)
-
-        encoder.setVertexBytes(&uniforms, length: MemoryLayout<VideoRenderUniforms>.stride, index: 0)
-        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<VideoRenderUniforms>.stride, index: 0)
-        encoder.setFragmentTexture(bgraTexture, index: 0)
-        encoder.setFragmentTexture(yTexture, index: 1)
-        encoder.setFragmentTexture(cbcrTexture, index: 2)
-        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-        encoder.endEncoding()
-        commandBuffer.present(drawable)
-        commandBuffer.commit()
     }
 
     private func applyAspectScale(frame: VideoFrame?, uniforms: inout VideoRenderUniforms) {

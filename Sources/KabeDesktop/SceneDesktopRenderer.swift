@@ -48,6 +48,17 @@ private final class SceneMetalView: MTKView {
         let size = CGSize(width: max(1, (bounds.width * scale).rounded()),
                           height: max(1, (bounds.height * scale).rounded()))
         if drawableSize != size { drawableSize = size }
+        if let metalLayer = layer as? CAMetalLayer, metalLayer.drawableSize != size {
+            metalLayer.drawableSize = size
+        }
+    }
+
+    func nextLayerDrawable() -> (any CAMetalDrawable)? {
+        guard let metalLayer = layer as? CAMetalLayer else { return nil }
+        if metalLayer.drawableSize != drawableSize, drawableSize.width >= 1, drawableSize.height >= 1 {
+            metalLayer.drawableSize = drawableSize
+        }
+        return metalLayer.nextDrawable()
     }
 
     var onWindowAttached: (() -> Void)?
@@ -226,20 +237,24 @@ public final class SceneDesktopRenderer: NSObject, DesktopSurfaceRenderer, MTKVi
     }
 
     private var hasPresentedFrame = false
+    var onDrawablePresented: ((ObjectIdentifier) -> Void)?
 
     private func presentInitialFrameIfNeeded() {
         guard !hasPresentedFrame, scene != nil, surface.window != nil else { return }
         surface.resizeDrawable()
-        guard let drawable = surface.currentDrawable else { return }
-        do {
-            let wasPaused = renderingPaused
-            renderingPaused = false
-            defer { renderingPaused = wasPaused }
-            if try renderFrame(to: drawable.texture, presenting: drawable, signalOnComplete: false) != nil {
-                hasPresentedFrame = true
+        autoreleasepool {
+            guard let drawable = surface.nextLayerDrawable() else { return }
+            do {
+                let wasPaused = renderingPaused
+                renderingPaused = false
+                defer { renderingPaused = wasPaused }
+                if try renderFrame(to: drawable.texture, presenting: drawable, signalOnComplete: false) != nil {
+                    hasPresentedFrame = true
+                    onDrawablePresented?(ObjectIdentifier(drawable))
+                }
+            } catch {
+                Self.log.error("Initial scene frame failed: \(error.localizedDescription, privacy: .public)")
             }
-        } catch {
-            Self.log.error("Initial scene frame failed: \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -250,18 +265,22 @@ public final class SceneDesktopRenderer: NSObject, DesktopSurfaceRenderer, MTKVi
             if CACurrentMediaTime() - last < minInterval { return }
         }
         guard inFlightSemaphore.wait(timeout: .now()) == .success else { return }
-        guard let drawable = view.currentDrawable else {
-            inFlightSemaphore.signal()
-            return
-        }
-        do {
-            if try renderFrame(to: drawable.texture, presenting: drawable, signalOnComplete: true) == nil {
+        autoreleasepool {
+            guard let drawable = surface.nextLayerDrawable() else {
                 inFlightSemaphore.signal()
+                return
             }
-        } catch {
-            inFlightSemaphore.signal()
-            Self.log.error("Scene render failed: \(error.localizedDescription, privacy: .public)")
-            setPaused(true)
+            do {
+                if try renderFrame(to: drawable.texture, presenting: drawable, signalOnComplete: true) == nil {
+                    inFlightSemaphore.signal()
+                } else {
+                    onDrawablePresented?(ObjectIdentifier(drawable))
+                }
+            } catch {
+                inFlightSemaphore.signal()
+                Self.log.error("Scene render failed: \(error.localizedDescription, privacy: .public)")
+                setPaused(true)
+            }
         }
     }
 
