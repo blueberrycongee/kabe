@@ -175,6 +175,50 @@ public final class FFmpegVideoDecoder: VideoFrameSource, @unchecked Sendable {
         return latestFrameStorage
     }
 
+    public var duration: TimeInterval {
+        lock.lock()
+        defer { lock.unlock() }
+        return streamInfoStorage?.duration ?? 0
+    }
+
+    public var currentTime: TimeInterval {
+        lock.lock()
+        defer { lock.unlock() }
+        return latestFrameStorage?.presentationTime ?? resumeTime
+    }
+
+    public var isPlaying: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return stateStorage == .playing
+    }
+
+    public var playbackRate: Float {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return configurationStorage.playbackRate
+        }
+        set {
+            lock.lock()
+            configurationStorage.playbackRate = newValue
+            lock.unlock()
+        }
+    }
+
+    public var volume: Float {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return configurationStorage.volume
+        }
+        set {
+            lock.lock()
+            configurationStorage.volume = min(max(newValue, 0), 1)
+            lock.unlock()
+        }
+    }
+
     public var streamInfo: FFmpegVideoStreamInfo? {
         lock.lock()
         defer { lock.unlock() }

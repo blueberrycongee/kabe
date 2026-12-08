@@ -348,6 +348,50 @@ enum BuiltinParticleTextures {
         return encodeTex(width: width, height: height, flags: 2, pixels: pixels)
     }
 
+    /// 256x256 sparse fine rain-streak sheet (`particle/nature/rain1`) for large raindownpour sprites.
+    /// Keeps fill factor very low (~2%) so dozens of overlapping 800-1600px additive sheets look like crisp pouring rain.
+    static func rainSheetTexture(size: Int = 256) -> Data {
+        var pixels = [UInt8](repeating: 0, count: size * size * 4)
+        let streakCount = 26
+        struct Streak { let cx, cy, len, width, brightness: Double }
+        var streaks: [Streak] = []
+        streaks.reserveCapacity(streakCount)
+        for i in 0..<streakCount {
+            let cx = 0.08 + 0.84 * hash2D(i, 1, 913)
+            let cy = 0.14 + 0.72 * hash2D(i, 2, 913)
+            let len = 0.08 + 0.16 * hash2D(i, 3, 913)
+            let width = 0.0022 + 0.0024 * hash2D(i, 4, 913)
+            let brightness = 0.25 + 0.55 * hash2D(i, 5, 913)
+            streaks.append(Streak(cx: cx, cy: cy, len: len, width: width, brightness: brightness))
+        }
+        for y in 0..<size {
+            let v = (Double(y) + 0.5) / Double(size)
+            let edgeY = smoothstep(0.0, 0.12, v) * smoothstep(1.0, 0.88, v)
+            for x in 0..<size {
+                let u = (Double(x) + 0.5) / Double(size)
+                let edgeX = smoothstep(0.0, 0.10, u) * smoothstep(1.0, 0.90, u)
+                var a = 0.0
+                for s in streaks {
+                    let dx = abs(u - s.cx)
+                    guard dx < s.width * 3.0 else { continue }
+                    let dy = (v - s.cy) / s.len
+                    guard abs(dy) < 0.5 else { continue }
+                    let profileX = exp(-(dx * dx) / (s.width * s.width))
+                    let profileY = sin((dy + 0.5) * .pi)
+                    a = max(a, profileX * profileY * s.brightness)
+                }
+                let alpha = min(1.0, a * edgeX * edgeY)
+                guard alpha > 0.003 else { continue }
+                let idx = (y * size + x) * 4
+                pixels[idx] = 220
+                pixels[idx + 1] = 235
+                pixels[idx + 2] = 255
+                pixels[idx + 3] = u8(alpha)
+            }
+        }
+        return encodeTex(width: size, height: size, flags: 2, pixels: pixels)
+    }
+
     /// 128x128 luminous halo orb (`sharpCore == false` for atmospheric bokeh `halo`,
     /// `sharpCore == true` for incandescent ember/firefly/spark `halo_2`).
     static func haloTexture(size: Int = 128, sharpCore: Bool) -> Data {

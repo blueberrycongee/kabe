@@ -70,6 +70,34 @@ private final class MockEffectProxy: ScriptEffectProxy, @unchecked Sendable {
     }
 }
 
+private final class MockVideoTextureProxy: ScriptVideoTextureProxy, @unchecked Sendable {
+    private let lock = NSLock()
+    let duration: Double
+    private var _rate: Double = 1.0
+    private var _volume: Double = 1.0
+    private var _currentTime: Double = 0.0
+    private var _playing: Bool = false
+
+    init(duration: Double = 12.0) {
+        self.duration = duration
+    }
+
+    var rate: Double {
+        get { lock.withLock { _rate } }
+        set { lock.withLock { _rate = newValue } }
+    }
+    var volume: Double {
+        get { lock.withLock { _volume } }
+        set { lock.withLock { _volume = newValue } }
+    }
+    func getCurrentTime() -> Double { lock.withLock { _currentTime } }
+    func setCurrentTime(_ seconds: Double) { lock.withLock { _currentTime = seconds } }
+    func isPlaying() -> Bool { lock.withLock { _playing } }
+    func play() { lock.withLock { _playing = true } }
+    func pause() { lock.withLock { _playing = false } }
+    func stop() { lock.withLock { _playing = false; _currentTime = 0 } }
+}
+
 private final class MockLayerProxy: ScriptLayerProxy, @unchecked Sendable {
     private let lock = NSLock()
     let id: Int
@@ -89,6 +117,7 @@ private final class MockLayerProxy: ScriptLayerProxy, @unchecked Sendable {
     private var effects: [MockEffectProxy]
     private var animations: [MockAnimationProxy]
     private var textureAnimation: MockAnimationProxy?
+    private var videoTexture: MockVideoTextureProxy?
     private var properties: [String: ScriptValue] = [:]
 
     init(
@@ -106,7 +135,8 @@ private final class MockLayerProxy: ScriptLayerProxy, @unchecked Sendable {
         parent: MockLayerProxy? = nil,
         effects: [MockEffectProxy] = [],
         animations: [MockAnimationProxy] = [],
-        textureAnimation: MockAnimationProxy? = nil
+        textureAnimation: MockAnimationProxy? = nil,
+        videoTexture: MockVideoTextureProxy? = nil
     ) {
         self.id = id
         self.name = name
@@ -123,6 +153,7 @@ private final class MockLayerProxy: ScriptLayerProxy, @unchecked Sendable {
         self.effects = effects
         self.animations = animations
         self.textureAnimation = textureAnimation
+        self.videoTexture = videoTexture
     }
 
     var origin: SIMD3<Double> {
@@ -193,6 +224,9 @@ private final class MockLayerProxy: ScriptLayerProxy, @unchecked Sendable {
     func getTextureAnimation() -> (any ScriptAnimationProxy)? {
         textureAnimation
     }
+    func getVideoTexture() -> (any ScriptVideoTextureProxy)? {
+        videoTexture
+    }
 
     func getProperty(_ key: String) -> ScriptValue {
         lock.withLock { properties[key] ?? .null }
@@ -209,14 +243,21 @@ private final class MockSceneHost: SceneScriptHost, @unchecked Sendable {
     private var _mediaState = ScriptMediaState.empty
     private var _layers: [MockLayerProxy]
     private var _userProperties: [String: UserPropertyValue]
+    private var _initialConfigs: [String: ScriptValue] = [:]
+    private var _registeredAssets: [String] = []
+    private var _nextID: Int = 100
 
     init(
         layers: [MockLayerProxy] = [],
-        userProperties: [String: UserPropertyValue] = [:]
+        userProperties: [String: UserPropertyValue] = [:],
+        initialConfigs: [String: ScriptValue] = [:]
     ) {
         self._layers = layers
         self._userProperties = userProperties
+        self._initialConfigs = initialConfigs
     }
+
+    var registeredAssets: [String] { lock.withLock { _registeredAssets } }
 
     func sceneState() -> ScriptSceneState { lock.withLock { _sceneState } }
     func updateSceneState(_ state: ScriptSceneState) { lock.withLock { _sceneState = state } }
@@ -239,6 +280,37 @@ private final class MockSceneHost: SceneScriptHost, @unchecked Sendable {
     }
     func userPropertiesSnapshot() -> [String: UserPropertyValue] {
         lock.withLock { _userProperties }
+    }
+    func registerAsset(_ path: String) {
+        lock.withLock { _registeredAssets.append(path) }
+    }
+    func initialLayerConfig(named name: String) -> ScriptValue {
+        lock.withLock { _initialConfigs[name] ?? .null }
+    }
+    func initialLayerConfig(at index: Int) -> ScriptValue {
+        lock.withLock {
+            guard _layers.indices.contains(index) else { return .null }
+            return _initialConfigs[_layers[index].name] ?? .null
+        }
+    }
+    func createLayer(config: [String: ScriptValue]) -> (any ScriptLayerProxy)? {
+        lock.withLock {
+            let id = _nextID
+            _nextID += 1
+            let name = config["name"]?.stringValue ?? "Layer \(id)"
+            let visible = config["visible"]?.boolValue ?? true
+            let layer = MockLayerProxy(id: id, name: name, visible: visible)
+            _layers.append(layer)
+            return layer
+        }
+    }
+    func sortLayer(_ layer: any ScriptLayerProxy, index: Int) {
+        lock.withLock {
+            guard let from = _layers.firstIndex(where: { $0.id == layer.id }) else { return }
+            let moved = _layers.remove(at: from)
+            let clamped = max(0, min(index, _layers.count))
+            _layers.insert(moved, at: clamped)
+        }
     }
 }
 
@@ -1243,6 +1315,87 @@ final class KabeScriptTests: XCTestCase {
         XCTAssertEqual(result["texture"], .string("Texture"))
         XCTAssertEqual(result["animation"], .string("Idle"))
         XCTAssertEqual(result["effect"], .string("Blur"))
+    }
+
+    func testEngineRegisterAssetTimeOfDayLayerConfigAndVideoTexture() {
+        let video = MockVideoTextureProxy(duration: 24.5)
+        let dayLayer = MockLayerProxy(id: 1, name: "day", videoTexture: video)
+        let nightLayer = MockLayerProxy(id: 2, name: "night")
+        let host = MockSceneHost(
+            layers: [dayLayer, nightLayer],
+            initialConfigs: [
+                "day": .object([
+                    "id": .number(1),
+                    "name": .string("day"),
+                    "image": .string("models/day.json"),
+                    "visible": .bool(true),
+                ]),
+            ]
+        )
+        let engine = SceneScriptEngine(host: host)
+        engine.timeOfDayOverride = 0.5 // noon
+
+        let script = engine.loadScript("""
+        'use strict';
+        const reg = engine.registerAsset('models/day h264.json');
+        export function update() {
+            const cfg1 = thisScene.getInitialLayerConfig('day');
+            cfg1.name = 'day [H.264]';
+            cfg1.visible = false;
+            const cfg2 = thisScene.getInitialLayerConfig(0);
+            const created = thisScene.createLayer(cfg1);
+            thisScene.sortLayer(created, thisScene.getLayerIndex('day') + 1);
+
+            const v = thisScene.getLayer('day').getVideoTexture();
+            v.play();
+            v.rate = 1.25;
+            v.volume = 0.4;
+            v.setCurrentTime(3.5);
+            const playingAfterPlay = v.isPlaying();
+            const timeAfterSeek = v.getCurrentTime();
+            v.pause();
+            const playingAfterPause = v.isPlaying();
+            v.stop();
+
+            return {
+                reg: reg,
+                tod: engine.timeOfDay,
+                cfg2Name: cfg2.name,
+                createdName: created.name,
+                createdVisible: created.visible,
+                createdIndexByProxy: thisScene.getLayerIndex(created),
+                createdIndexByName: thisScene.getLayerIndex('day [H.264]'),
+                duration: v.duration,
+                rate: v.rate,
+                volume: v.volume,
+                playingAfterPlay: playingAfterPlay,
+                timeAfterSeek: timeAfterSeek,
+                playingAfterPause: playingAfterPause,
+                timeAfterStop: v.getCurrentTime()
+            };
+        }
+        """, id: "v2apis")
+        XCTAssertTrue(script.isValid)
+
+        guard case .object(let result) = script.evaluateUpdate(.null) else {
+            return XCTFail("Expected object")
+        }
+        XCTAssertEqual(result["reg"], .string("models/day h264.json"))
+        XCTAssertTrue(engine.registeredAssets.contains("models/day h264.json"))
+        XCTAssertEqual(host.registeredAssets, ["models/day h264.json"])
+        XCTAssertEqual(result["tod"]?.numberValue ?? -1, 0.5, accuracy: 1e-6)
+        XCTAssertEqual(result["cfg2Name"], .string("day"))
+        XCTAssertEqual(result["createdName"], .string("day [H.264]"))
+        XCTAssertEqual(result["createdVisible"], .bool(false))
+        XCTAssertEqual(result["createdIndexByProxy"], .number(1))
+        XCTAssertEqual(result["createdIndexByName"], .number(1))
+        XCTAssertEqual(result["duration"]?.numberValue ?? -1, 24.5, accuracy: 1e-6)
+        XCTAssertEqual(result["rate"]?.numberValue ?? -1, 1.25, accuracy: 1e-6)
+        XCTAssertEqual(result["volume"]?.numberValue ?? -1, 0.4, accuracy: 1e-6)
+        XCTAssertEqual(result["playingAfterPlay"], .bool(true))
+        XCTAssertEqual(result["timeAfterSeek"]?.numberValue ?? -1, 3.5, accuracy: 1e-6)
+        XCTAssertEqual(result["playingAfterPause"], .bool(false))
+        XCTAssertEqual(result["timeAfterStop"]?.numberValue ?? -1, 0.0, accuracy: 1e-6)
     }
 
 }

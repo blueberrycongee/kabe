@@ -15,6 +15,7 @@ public final class AVVideoWallpaperPlayer: VideoFrameSource, @unchecked Sendable
     private var stateStorage: VideoPlayerState = .idle
     private var frameHandler: (@Sendable (VideoFrame) -> Void)?
     private var latestFrameStorage: VideoFrame?
+    private var cachedDurationStorage: TimeInterval = 0
 
     private var player: AVQueuePlayer?
     private var playerLooper: AVPlayerLooper?
@@ -25,6 +26,7 @@ public final class AVVideoWallpaperPlayer: VideoFrameSource, @unchecked Sendable
     private var itemEndObserver: NSObjectProtocol?
     private var resourceLoaderDelegate: InMemoryAssetResourceLoaderDelegate?
     private var resourceLoaderQueue: DispatchQueue?
+    private var temporaryAssetURL: URL?
 
     public init(
         configuration: VideoPlaybackConfig = VideoPlaybackConfig(),
@@ -46,6 +48,9 @@ public final class AVVideoWallpaperPlayer: VideoFrameSource, @unchecked Sendable
         currentItemObservation?.invalidate()
         loopingItemsObservation?.invalidate()
         player?.pause()
+        if let temporaryAssetURL {
+            try? FileManager.default.removeItem(at: temporaryAssetURL)
+        }
     }
 
     public var configuration: VideoPlaybackConfig {
@@ -64,6 +69,67 @@ public final class AVVideoWallpaperPlayer: VideoFrameSource, @unchecked Sendable
         lock.lock()
         defer { lock.unlock() }
         return latestFrameStorage
+    }
+
+    public var duration: TimeInterval {
+        lock.lock()
+        let item = player?.currentItem
+        let cached = cachedDurationStorage
+        lock.unlock()
+        if let item {
+            let d = CMTimeGetSeconds(item.duration)
+            if d.isFinite && d > 0 { return d }
+        }
+        return cached
+    }
+
+    public var currentTime: TimeInterval {
+        lock.lock()
+        let currentPlayer = player
+        let latest = latestFrameStorage?.presentationTime
+        lock.unlock()
+        if let currentPlayer {
+            let t = CMTimeGetSeconds(currentPlayer.currentTime())
+            if t.isFinite && t >= 0 { return t }
+        }
+        return latest ?? 0
+    }
+
+    public var isPlaying: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return stateStorage == .playing
+    }
+
+    public var playbackRate: Float {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return configurationStorage.playbackRate
+        }
+        set {
+            lock.lock()
+            configurationStorage.playbackRate = newValue
+            if let player, stateStorage == .playing {
+                player.rate = effectivePlaybackRate(configurationStorage)
+            }
+            lock.unlock()
+        }
+    }
+
+    public var volume: Float {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return configurationStorage.volume
+        }
+        set {
+            let clamped = newValue.clamped(to: 0...1)
+            lock.lock()
+            configurationStorage.volume = clamped
+            player?.volume = clamped
+            lock.unlock()
+        }
     }
 
     var debugPlaybackDescription: String {
@@ -125,9 +191,23 @@ public final class AVVideoWallpaperPlayer: VideoFrameSource, @unchecked Sendable
             throw KabeError.invalidFormat("Video data is empty")
         }
         teardownPlayback(finalState: .idle)
-        let delegate = InMemoryAssetResourceLoaderDelegate(data: data, fileExtension: fileExtension)
+        let ext = fileExtension.isEmpty ? "mp4" : fileExtension.lowercased()
+        // For large embedded video textures (e.g. 100 MB+ 4K HEVC inside .tex), spill to a temporary
+        // file so AVFoundation can memory-map it for hardware VideoToolbox decoding without pinning
+        // a full duplicate copy of the MP4 payload in Swift heap memory.
+        if data.count > 4 * 1024 * 1024 {
+            let tempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("kabe-video-\(UUID().uuidString).\(ext)")
+            try data.write(to: tempURL, options: .atomic)
+            lock.lock()
+            temporaryAssetURL = tempURL
+            lock.unlock()
+            try prepare(asset: AVURLAsset(url: tempURL))
+            return
+        }
+        let delegate = InMemoryAssetResourceLoaderDelegate(data: data, fileExtension: ext)
         let loaderQueue = DispatchQueue(label: "dev.kabe.video.memory-loader.\(UUID().uuidString)")
-        let schemeURL = URL(string: "kabe-memory://asset/video.\(fileExtension.isEmpty ? "mp4" : fileExtension)")!
+        let schemeURL = URL(string: "kabe-memory://asset/video.\(ext)")!
         let asset = AVURLAsset(url: schemeURL)
         asset.resourceLoader.setDelegate(delegate, queue: loaderQueue)
         resourceLoaderDelegate = delegate
@@ -172,7 +252,6 @@ public final class AVVideoWallpaperPlayer: VideoFrameSource, @unchecked Sendable
     public func seek(to seconds: TimeInterval) {
         lock.lock()
         let seekTime = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
-        latestFrameStorage = nil
         player?.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero)
         lock.unlock()
     }
@@ -191,8 +270,18 @@ public final class AVVideoWallpaperPlayer: VideoFrameSource, @unchecked Sendable
         player = queuePlayer
         outputsByItem = [ObjectIdentifier(templateItem): (templateItem, templateOutput)]
         latestFrameStorage = nil
+        cachedDurationStorage = 0
         stateStorage = .ready
         applyPlaybackPropertiesLocked()
+
+        Task { [weak self, asset] in
+            if let loadedDuration = try? await asset.load(.duration) {
+                let seconds = CMTimeGetSeconds(loadedDuration)
+                if seconds.isFinite && seconds > 0 {
+                    self?.setCachedDuration(seconds)
+                }
+            }
+        }
 
         if configurationStorage.loop {
             let looper = AVPlayerLooper(player: queuePlayer, templateItem: templateItem)
@@ -215,6 +304,12 @@ public final class AVVideoWallpaperPlayer: VideoFrameSource, @unchecked Sendable
         currentItemObservation = queuePlayer.observe(\.currentItem, options: [.new]) { [weak self] _, _ in
             self?.handleCurrentItemDidChange()
         }
+        lock.unlock()
+    }
+
+    private func setCachedDuration(_ seconds: TimeInterval) {
+        lock.lock()
+        cachedDurationStorage = seconds
         lock.unlock()
     }
 
@@ -352,10 +447,16 @@ public final class AVVideoWallpaperPlayer: VideoFrameSource, @unchecked Sendable
         playerLooper = nil
         player = nil
         latestFrameStorage = nil
+        cachedDurationStorage = 0
         resourceLoaderDelegate = nil
         resourceLoaderQueue = nil
+        let tempURL = temporaryAssetURL
+        temporaryAssetURL = nil
         stateStorage = finalState
         lock.unlock()
+        if let tempURL {
+            try? FileManager.default.removeItem(at: tempURL)
+        }
     }
 
     private static func makeVideoOutput() -> AVPlayerItemVideoOutput {

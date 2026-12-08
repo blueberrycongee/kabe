@@ -9,6 +9,9 @@ import simd
 extension SceneRenderer {
     private func sample(_ name: String, layer l: SceneLayer) throws -> SceneTexture {
         let sequence = try assets.sequence(name)
+        if let video = sequence.video {
+            l.attachVideo(video)
+        }
         guard let sprite = sequence.sprite else { return sequence.sample(elapsed) }
         let proxy = l.textureAnimation
         var clock = textureClocks[l.id] ?? (name: name, time: 0.0, index: 0)
@@ -49,7 +52,17 @@ extension SceneRenderer {
             material: material, defaultShader: l.kind == .fullscreen ? "passthrough" : "genericimage2", layer: l)
         var pass = passes[0]
         if image == nil, let tex = pass.textures.first?.text { image = try sample(tex, layer: l) }
-        if image == nil { image = try l.kind == .fullscreen ? SceneTexture(background) : assets.texture("util/white") }
+        let isComposeLayer = image == nil && l.kind != .fullscreen && (
+            (f["image"]?.text?.lowercased().contains("composelayer") ?? false)
+            || f.get("copybackground", false)
+        )
+        if image == nil {
+            if l.kind == .fullscreen || isComposeLayer {
+                image = SceneTexture(background)
+            } else {
+                image = try assets.texture("util/white")
+            }
+        }
         guard let image else { throw KabeError.invalidFormat("Missing layer texture") }
         // The first input may be a sampled atlas frame or a video frame. Do not re-resolve its path in draw().
         if !pass.textures.isEmpty { pass.textures[0] = .null }
@@ -68,7 +81,21 @@ extension SceneRenderer {
         let bakeUV =
             image.uv != matrix_identity_float3x3
             && projectedUV.isDisjoint(with: ["g_Texture0Rotation", "g_Texture0Translation"])
-        let uvVertices = bakeUV ? sceneQuad(uv: image.uv) : nil
+        let uvVertices: [KabeShaderVertex]?
+        if isComposeLayer {
+            // Sample the exact screen-space sub-rectangle of `background` covered by this compose quad.
+            let vp = camera.projection * camera.view * m
+            let corners: [SIMD3<Float>] = [[-1, -1, 0], [1, -1, 0], [1, 1, 0], [-1, 1, 0]]
+            uvVertices = [0, 1, 2, 0, 2, 3].map { idx in
+                let p = corners[idx]
+                let clip = vp * SIMD4<Float>(p.x, p.y, 0, 1)
+                let w = abs(clip.w) > 1e-6 ? clip.w : 1
+                let ndc = SIMD2<Float>(clip.x / w, clip.y / w)
+                return KabeShaderVertex(position: p, texCoord: [(ndc.x + 1) * 0.5, (1 - ndc.y) * 0.5])
+            }
+        } else {
+            uvVertices = bakeUV ? sceneQuad(uv: image.uv) : nil
+        }
         // Image effects address layer UVs, not the viewport. Moving the camera must
         // not move a mask or change the wavelength of an authored effect.
         let local = l.kind != .fullscreen && (!passes.isEmpty || l.effects.contains { $0.visible })
@@ -121,6 +148,7 @@ extension SceneRenderer {
         }
 
         if l.kind == .image {
+            if let img = l.bag["image"]?.text?.lowercased(), img.contains("composelayer") { return false }
             let assetRev = l.bag.assetRevision
             let destFmt = dest.pixelFormat.rawValue
             if let cached = directImageCache[l.id], cached.assetRevision == assetRev, cached.format == destFmt {

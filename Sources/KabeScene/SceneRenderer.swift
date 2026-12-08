@@ -4,6 +4,7 @@ import KabeAudio
 import KabeCore
 import KabeScript
 import KabeShader
+import KabeVideo
 import Metal
 import QuartzCore
 import simd
@@ -153,7 +154,7 @@ import simd
                 roots.append(l)
             }
         }
-        topologyRevision = bridge.layers.reduce(0) { $0 &+ $1.bag.topologyRevision }
+        topologyRevision = bridge.layerOrderRevision &+ bridge.layers.reduce(0) { $0 &+ $1.bag.topologyRevision }
     }
 
     public func updateUserProperties(_ values: [String: UserPropertyValue]) { bridge.updateUsers(values) }
@@ -171,7 +172,25 @@ import simd
     public func setPaused(_ paused: Bool) {
         guard isPaused != paused else { return }
         isPaused = paused
-        assets.setVideosPaused(paused)
+        if paused {
+            assets.setVideosPaused(true)
+        } else {
+            let attachedControllers = bridge.layers.compactMap { layer -> (SceneLayer, VideoWallpaperController)? in
+                guard let controller = layer.videoTexture.withLock({ $0?.controller }) else { return nil }
+                return (layer, controller)
+            }
+            if attachedControllers.isEmpty {
+                assets.setVideosPaused(false)
+            } else {
+                for (layer, controller) in attachedControllers {
+                    if layer.visible {
+                        try? controller.play()
+                    } else {
+                        controller.pause()
+                    }
+                }
+            }
+        }
         for engine in sounds.values {
             if paused { engine.pause() } else if soundPlaying.contains(where: { sounds[$0] === engine }) { try? engine.play() }
         }
@@ -181,6 +200,7 @@ import simd
         for engine in sounds.values { engine.isMuted = muted }
     }
     public func teardown() {
+        assets.stopVideos()
         for engine in sounds.values { engine.stop() }
         sounds.removeAll()
         soundPlaying.removeAll()
@@ -259,7 +279,7 @@ import simd
             pointerDirty = false
         }
         bridge.tick(deltaTime)
-        if topologyRevision != bridge.layers.reduce(0, { $0 &+ $1.bag.topologyRevision }) { try organizeLayers() }
+        if topologyRevision != (bridge.layerOrderRevision &+ bridge.layers.reduce(0, { $0 &+ $1.bag.topologyRevision })) { try organizeLayers() }
         if bridge.engine != nil { updateCamera(0) }
         frame.view = camera.view; frame.projection = camera.projection
         let state = bridge.sceneState(), c = state.clearColor
@@ -320,7 +340,7 @@ import simd
                     filtered = try drawLayer(l, world: world(l), source: &source, background: dest, blend: &blend, graph: graph)
                 }
                 if !filtered { source = try graph.effects(l, source: source, background: dest) }
-                blend = l.bag.get("colorBlendMode", l.bag.get("colorblendmode", blend))
+                blend = Self.resolveColorBlendMode(l.bag["colorBlendMode"] ?? l.bag["colorblendmode"], fallback: blend)
                 dest = try graph.composite(l, over: dest, source: source, blend: blend)
             }
         }
@@ -451,6 +471,34 @@ import simd
             return nil
         }
         return search(roots)
+    }
+
+    nonisolated static func resolveColorBlendMode(_ raw: ShaderValue?, fallback: String) -> String {
+        guard let raw else { return fallback }
+        if let text = raw.text, !text.isEmpty {
+            if let code = Int(text) {
+                return blendName(forWPECode: code) ?? fallback
+            }
+            return text
+        }
+        if let code = Int.decodeSceneValue(raw) {
+            return blendName(forWPECode: code) ?? fallback
+        }
+        return fallback
+    }
+
+    nonisolated private static func blendName(forWPECode code: Int) -> String? {
+        switch code {
+        case 0: return nil
+        case 1, 5: return "darken"
+        case 2, 3, 4: return "multiply"
+        case 6, 10: return "lighten"
+        case 7, 8: return "screen"
+        case 9, 31: return "additive"
+        case 11, 12, 13, 14, 15, 16, 17: return "overlay"
+        case 18, 19, 20: return "subtract"
+        default: return nil
+        }
     }
 
     private func sound(_ layer: SceneLayer) throws {

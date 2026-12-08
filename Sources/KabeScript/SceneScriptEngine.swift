@@ -52,6 +52,8 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     private var frametimeSeconds: Double = 0
     private var runtimeSeconds: Double = 0
+    private var timeOfDayOverrideStorage: Double?
+    private var registeredAssetsStorage: [String] = []
     private var userProperties: [String: ScriptValue] = [:]
     private var userPropertiesJSObject: JSValue
     private var latestAudioSnapshot: AudioSpectrumSnapshot = .silent
@@ -69,6 +71,8 @@ public final class SceneScriptEngine: @unchecked Sendable {
     private var effectIDMap: [ObjectIdentifier: Int] = [:]
     private var animationHandles: [Int: any ScriptAnimationProxy] = [:]
     private var animationIDMap: [ObjectIdentifier: Int] = [:]
+    private var videoTextureHandles: [Int: any ScriptVideoTextureProxy] = [:]
+    private var videoTextureIDMap: [ObjectIdentifier: Int] = [:]
 
     private var activeInstances: [String: ScriptInstance] = [:]
     private var orderedInstances: [ScriptInstance] = []
@@ -131,6 +135,15 @@ public final class SceneScriptEngine: @unchecked Sendable {
 
     public var frametime: Double {
         withLock { frametimeSeconds }
+    }
+
+    public var timeOfDayOverride: Double? {
+        get { withLock { timeOfDayOverrideStorage } }
+        set { withLock { timeOfDayOverrideStorage = newValue } }
+    }
+
+    public var registeredAssets: [String] {
+        withLock { registeredAssetsStorage }
     }
 
     public var logs: [ScriptLogMessage] {
@@ -770,6 +783,19 @@ public final class SceneScriptEngine: @unchecked Sendable {
         return handle
     }
 
+    private func registerVideoTextureHandle(_ video: (any ScriptVideoTextureProxy)?) -> Int {
+        guard let video else { return 0 }
+        let oid = ObjectIdentifier(video)
+        if let existing = videoTextureIDMap[oid] {
+            return existing
+        }
+        let handle = nextHandleID
+        nextHandleID += 1
+        videoTextureIDMap[oid] = handle
+        videoTextureHandles[handle] = video
+        return handle
+    }
+
     private func wrapLayerIfPresent(_ layer: (any ScriptLayerProxy)?) -> JSValue {
         let handle = registerLayerHandle(layer)
         guard handle != 0,
@@ -832,6 +858,26 @@ public final class SceneScriptEngine: @unchecked Sendable {
         let isEditor: @convention(block) () -> Bool = { [weak self] in
             self?.configuration.isRunningInEditor ?? false
         }
+        let getTimeOfDay: @convention(block) () -> Double = { [weak self] in
+            if let override = self?.timeOfDayOverrideStorage, override.isFinite {
+                var frac = override.truncatingRemainder(dividingBy: 1.0)
+                if frac < 0 { frac += 1.0 }
+                return frac
+            }
+            let now = Date().timeIntervalSince1970 + Double(TimeZone.current.secondsFromGMT())
+            var sec = now.truncatingRemainder(dividingBy: 86400.0)
+            if sec < 0 { sec += 86400.0 }
+            return sec / 86400.0
+        }
+        let registerAsset: @convention(block) (String) -> String = { [weak self] path in
+            if let self {
+                if !self.registeredAssetsStorage.contains(path) {
+                    self.registeredAssetsStorage.append(path)
+                }
+                self.host?.registerAsset(path)
+            }
+            return path
+        }
         let syncAudioBuffer: @convention(block) (JSValue) -> Void = { [weak self] buffer in
             self?.syncAudioBufferInPlace(buffer)
         }
@@ -882,6 +928,8 @@ public final class SceneScriptEngine: @unchecked Sendable {
         bridge.setObject(unsafeBitCast(isWallpaper, to: AnyObject.self), forKeyedSubscript: "engineIsWallpaper" as NSString)
         bridge.setObject(unsafeBitCast(isDesktop, to: AnyObject.self), forKeyedSubscript: "engineIsDesktopDevice" as NSString)
         bridge.setObject(unsafeBitCast(isEditor, to: AnyObject.self), forKeyedSubscript: "engineIsRunningInEditor" as NSString)
+        bridge.setObject(unsafeBitCast(getTimeOfDay, to: AnyObject.self), forKeyedSubscript: "engineGetTimeOfDay" as NSString)
+        bridge.setObject(unsafeBitCast(registerAsset, to: AnyObject.self), forKeyedSubscript: "engineRegisterAsset" as NSString)
         bridge.setObject(unsafeBitCast(syncAudioBuffer, to: AnyObject.self), forKeyedSubscript: "syncAudioBuffer" as NSString)
         bridge.setObject(unsafeBitCast(setTimeoutBlock, to: AnyObject.self), forKeyedSubscript: "setTimeout" as NSString)
         bridge.setObject(unsafeBitCast(setIntervalBlock, to: AnyObject.self), forKeyedSubscript: "setInterval" as NSString)
@@ -1063,6 +1111,22 @@ public final class SceneScriptEngine: @unchecked Sendable {
             guard let self else { return 0 }
             return self.registerLayerHandle(self.host?.createLayer(path: path))
         }
+        let sceneCreateLayerFromConfig: @convention(block) (JSValue) -> Int = { [weak self] jsConfig in
+            guard let self else { return 0 }
+            let sv = ScriptValueBridge.scriptValue(from: jsConfig, in: self.context)
+            guard case .object(let dict) = sv else { return 0 }
+            return self.registerLayerHandle(self.host?.createLayer(config: dict))
+        }
+        let sceneGetInitialLayerConfigByName: @convention(block) (String) -> JSValue = { [weak self] name in
+            guard let self else { return JSValue(nullIn: JSContext.current())! }
+            let cfg = self.host?.initialLayerConfig(named: name) ?? .null
+            return ScriptValueBridge.jsValue(from: cfg, in: self.context)
+        }
+        let sceneGetInitialLayerConfigByIndex: @convention(block) (Int) -> JSValue = { [weak self] index in
+            guard let self else { return JSValue(nullIn: JSContext.current())! }
+            let cfg = self.host?.initialLayerConfig(at: index) ?? .null
+            return ScriptValueBridge.jsValue(from: cfg, in: self.context)
+        }
         let sceneSortLayer: @convention(block) (Int, Int) -> Void = { [weak self] handle, index in
             guard let self, let layer = self.layerHandles[handle] else { return }
             self.host?.sortLayer(layer, index: index)
@@ -1105,6 +1169,9 @@ public final class SceneScriptEngine: @unchecked Sendable {
         bridge.setObject(unsafeBitCast(sceneGetLayerByIndex, to: AnyObject.self), forKeyedSubscript: "sceneGetLayerByIndex" as NSString)
         bridge.setObject(unsafeBitCast(sceneGetLayerCount, to: AnyObject.self), forKeyedSubscript: "sceneGetLayerCount" as NSString)
         bridge.setObject(unsafeBitCast(sceneCreateLayer, to: AnyObject.self), forKeyedSubscript: "sceneCreateLayer" as NSString)
+        bridge.setObject(unsafeBitCast(sceneCreateLayerFromConfig, to: AnyObject.self), forKeyedSubscript: "sceneCreateLayerFromConfig" as NSString)
+        bridge.setObject(unsafeBitCast(sceneGetInitialLayerConfigByName, to: AnyObject.self), forKeyedSubscript: "sceneGetInitialLayerConfigByName" as NSString)
+        bridge.setObject(unsafeBitCast(sceneGetInitialLayerConfigByIndex, to: AnyObject.self), forKeyedSubscript: "sceneGetInitialLayerConfigByIndex" as NSString)
         bridge.setObject(unsafeBitCast(sceneSortLayer, to: AnyObject.self), forKeyedSubscript: "sceneSortLayer" as NSString)
         bridge.setObject(unsafeBitCast(sceneDestroyLayer, to: AnyObject.self), forKeyedSubscript: "sceneDestroyLayer" as NSString)
         bridge.setObject(unsafeBitCast(sceneGetCameraTransforms, to: AnyObject.self), forKeyedSubscript: "sceneGetCameraTransforms" as NSString)
@@ -1241,6 +1308,10 @@ public final class SceneScriptEngine: @unchecked Sendable {
             guard let self else { return 0 }
             return self.registerAnimationHandle(self.layerHandles[h]?.getTextureAnimation())
         }
+        let layerGetVideoTexture: @convention(block) (Int) -> Int = { [weak self] h in
+            guard let self else { return 0 }
+            return self.registerVideoTextureHandle(self.layerHandles[h]?.getVideoTexture())
+        }
         let layerGetProperty: @convention(block) (Int, String) -> JSValue = { [weak self] h, key in
             guard let self else { return JSValue(nullIn: JSContext.current())! }
             let val = self.layerHandles[h]?.getProperty(key) ?? .null
@@ -1285,6 +1356,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
         bridge.setObject(unsafeBitCast(layerGetAnimationByIndex, to: AnyObject.self), forKeyedSubscript: "layerGetAnimationByIndex" as NSString)
         bridge.setObject(unsafeBitCast(layerGetAnimationCount, to: AnyObject.self), forKeyedSubscript: "layerGetAnimationCount" as NSString)
         bridge.setObject(unsafeBitCast(layerGetTextureAnimation, to: AnyObject.self), forKeyedSubscript: "layerGetTextureAnimation" as NSString)
+        bridge.setObject(unsafeBitCast(layerGetVideoTexture, to: AnyObject.self), forKeyedSubscript: "layerGetVideoTexture" as NSString)
         bridge.setObject(unsafeBitCast(layerGetProperty, to: AnyObject.self), forKeyedSubscript: "layerGetProperty" as NSString)
         bridge.setObject(unsafeBitCast(layerSetProperty, to: AnyObject.self), forKeyedSubscript: "layerSetProperty" as NSString)
     }
@@ -1352,6 +1424,40 @@ public final class SceneScriptEngine: @unchecked Sendable {
             self?.animationHandles[h]?.stop()
         }
 
+        let videoTexGetDuration: @convention(block) (Int) -> Double = { [weak self] h in
+            self?.videoTextureHandles[h]?.duration ?? 0
+        }
+        let videoTexGetRate: @convention(block) (Int) -> Double = { [weak self] h in
+            self?.videoTextureHandles[h]?.rate ?? 1.0
+        }
+        let videoTexSetRate: @convention(block) (Int, Double) -> Void = { [weak self] h, v in
+            self?.videoTextureHandles[h]?.rate = v
+        }
+        let videoTexGetVolume: @convention(block) (Int) -> Double = { [weak self] h in
+            self?.videoTextureHandles[h]?.volume ?? 1.0
+        }
+        let videoTexSetVolume: @convention(block) (Int, Double) -> Void = { [weak self] h, v in
+            self?.videoTextureHandles[h]?.volume = v
+        }
+        let videoTexGetCurrentTime: @convention(block) (Int) -> Double = { [weak self] h in
+            self?.videoTextureHandles[h]?.getCurrentTime() ?? 0
+        }
+        let videoTexSetCurrentTime: @convention(block) (Int, Double) -> Void = { [weak self] h, v in
+            self?.videoTextureHandles[h]?.setCurrentTime(v)
+        }
+        let videoTexIsPlaying: @convention(block) (Int) -> Bool = { [weak self] h in
+            self?.videoTextureHandles[h]?.isPlaying() ?? false
+        }
+        let videoTexPlay: @convention(block) (Int) -> Void = { [weak self] h in
+            self?.videoTextureHandles[h]?.play()
+        }
+        let videoTexPause: @convention(block) (Int) -> Void = { [weak self] h in
+            self?.videoTextureHandles[h]?.pause()
+        }
+        let videoTexStop: @convention(block) (Int) -> Void = { [weak self] h in
+            self?.videoTextureHandles[h]?.stop()
+        }
+
         bridge.setObject(unsafeBitCast(effectGetName, to: AnyObject.self), forKeyedSubscript: "effectGetName" as NSString)
         bridge.setObject(unsafeBitCast(effectGetVisible, to: AnyObject.self), forKeyedSubscript: "effectGetVisible" as NSString)
         bridge.setObject(unsafeBitCast(effectSetVisible, to: AnyObject.self), forKeyedSubscript: "effectSetVisible" as NSString)
@@ -1372,5 +1478,17 @@ public final class SceneScriptEngine: @unchecked Sendable {
         bridge.setObject(unsafeBitCast(animPlay, to: AnyObject.self), forKeyedSubscript: "animPlay" as NSString)
         bridge.setObject(unsafeBitCast(animPause, to: AnyObject.self), forKeyedSubscript: "animPause" as NSString)
         bridge.setObject(unsafeBitCast(animStop, to: AnyObject.self), forKeyedSubscript: "animStop" as NSString)
+
+        bridge.setObject(unsafeBitCast(videoTexGetDuration, to: AnyObject.self), forKeyedSubscript: "videoTexGetDuration" as NSString)
+        bridge.setObject(unsafeBitCast(videoTexGetRate, to: AnyObject.self), forKeyedSubscript: "videoTexGetRate" as NSString)
+        bridge.setObject(unsafeBitCast(videoTexSetRate, to: AnyObject.self), forKeyedSubscript: "videoTexSetRate" as NSString)
+        bridge.setObject(unsafeBitCast(videoTexGetVolume, to: AnyObject.self), forKeyedSubscript: "videoTexGetVolume" as NSString)
+        bridge.setObject(unsafeBitCast(videoTexSetVolume, to: AnyObject.self), forKeyedSubscript: "videoTexSetVolume" as NSString)
+        bridge.setObject(unsafeBitCast(videoTexGetCurrentTime, to: AnyObject.self), forKeyedSubscript: "videoTexGetCurrentTime" as NSString)
+        bridge.setObject(unsafeBitCast(videoTexSetCurrentTime, to: AnyObject.self), forKeyedSubscript: "videoTexSetCurrentTime" as NSString)
+        bridge.setObject(unsafeBitCast(videoTexIsPlaying, to: AnyObject.self), forKeyedSubscript: "videoTexIsPlaying" as NSString)
+        bridge.setObject(unsafeBitCast(videoTexPlay, to: AnyObject.self), forKeyedSubscript: "videoTexPlay" as NSString)
+        bridge.setObject(unsafeBitCast(videoTexPause, to: AnyObject.self), forKeyedSubscript: "videoTexPause" as NSString)
+        bridge.setObject(unsafeBitCast(videoTexStop, to: AnyObject.self), forKeyedSubscript: "videoTexStop" as NSString)
     }
 }

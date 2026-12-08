@@ -280,9 +280,9 @@ enum RuntimeAndAudioCommands {
     }
 
     @MainActor static func runRender(args: [String]) async throws {
-        let opts = try CLIParser.parse(args, valueFlags: ["output", "width", "height", "frames", "delta", "assets"])
+        let opts = try CLIParser.parse(args, valueFlags: ["output", "width", "height", "frames", "delta", "assets"], booleanFlags: ["realtime"])
         if opts.help {
-            print("Usage: kabe-cli render <wallpaper-dir> --output <png> [--width W] [--height H] [--frames N] [--delta DT] [--assets DIR] [--json]")
+            print("Usage: kabe-cli render <wallpaper-dir> --output <png> [--width W] [--height H] [--frames N] [--delta DT] [--realtime] [--assets DIR] [--json]")
             return
         }
         guard let outputPath = opts.single("output"), !outputPath.isEmpty else {
@@ -290,14 +290,30 @@ enum RuntimeAndAudioCommands {
         }
         let frames = try opts.intValue("frames") ?? 1
         let delta = try opts.doubleValue("delta") ?? 1 / 60
+        let realtime = opts.single("realtime") != nil
         guard frames > 0, delta.isFinite, delta >= 0 else { throw CLIError.invalidArguments("Invalid frame count or delta") }
         let renderer = try await headless(opts)
         let start = CACurrentMediaTime()
-        let result = try renderer.render(frames: frames, deltaTime: delta)
+        let deviceName: String
+        if realtime {
+            var lastDevice = renderer.renderer.device.name
+            for _ in 0..<frames {
+                let frameStart = CACurrentMediaTime()
+                let step = try renderer.render(frames: 1, deltaTime: delta)
+                lastDevice = step.deviceName
+                let remaining = delta - (CACurrentMediaTime() - frameStart)
+                if remaining > 0 {
+                    try await Task.sleep(for: .seconds(remaining))
+                }
+            }
+            deviceName = lastDevice
+        } else {
+            deviceName = try renderer.render(frames: frames, deltaTime: delta).deviceName
+        }
         let url = URL(fileURLWithPath: outputPath)
         try renderer.writePNG(to: url)
         let output = RenderOutput(width: renderer.width, height: renderer.height, frames: frames,
-                                  elapsedSeconds: CACurrentMediaTime() - start, outputPath: url.path, device: result.deviceName)
+                                  elapsedSeconds: CACurrentMediaTime() - start, outputPath: url.path, device: deviceName)
         if opts.json { try emitJSON(output) } else {
             print(String(format: "%dx%d, %d frame(s) in %.3f s -> %@", output.width, output.height, frames, output.elapsedSeconds, url.path))
         }

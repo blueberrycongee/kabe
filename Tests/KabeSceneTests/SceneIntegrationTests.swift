@@ -226,4 +226,107 @@ extension KabeSceneTests {
         }
         Issue.record("Embedded red MP4 never reached the Metal scene target")
     }
+
+    @Test func composeLayerCopiesBackgroundAndNumericColorBlendModeAdds() async throws {
+        // Blue backdrop + compose layer copying background + numeric additive (colorBlendMode = 9) red square.
+        let r = try await headless(
+            wallpaper([
+                ["image": "util/white", "origin": "48 32 0", "size": "96 64", "color": "0 0 1"],
+                ["image": "models/util/composelayer.json", "copybackground": true, "origin": "48 32 0", "size": "96 64"],
+                ["image": "util/white", "origin": "48 32 0", "size": "32 32", "color": "1 0 0", "colorBlendMode": 9],
+            ]))
+        let frame = try pixels(r, dt: 0.016)
+        let outer = rgb(frame, 8, 8)
+        let center = rgb(frame, 48, 32)
+        // Compose layer must preserve the blue backdrop (not overwrite with white!).
+        #expect(outer.x < 10 && outer.y < 10 && outer.z > 240)
+        // Numeric colorBlendMode 9 (additive) over blue backdrop produces magenta (R ~ 255, G ~ 0, B ~ 255).
+        #expect(center.x > 240 && center.y < 10 && center.z > 240)
+    }
+
+    @Test func createLayerFromInitialConfigClonesEffectsAndPassScripts() async throws {
+        let controllerScript = """
+        'use strict';
+        let cloned = false;
+        export function update(value) {
+            if (!cloned) {
+                cloned = true;
+                const cfg = thisScene.getInitialLayerConfig('base');
+                delete cfg.id;
+                cfg.name = 'clone';
+                cfg.visible = true;
+                const layer = thisScene.createLayer(cfg);
+                thisScene.sortLayer(layer, thisScene.getLayerIndex('base') + 1);
+                shared.tintAmount = 1.0;
+            }
+            return value;
+        }
+        """
+        let tintFrag = """
+        uniform sampler2D g_Texture0;
+        uniform float u_tint; // {"material":"Tint","default":0}
+        varying vec2 v_TexCoord;
+        void main() {
+            vec4 c = texSample2D(g_Texture0, v_TexCoord);
+            gl_FragColor = vec4(1.0 - u_tint, u_tint, 0.0, c.a);
+        }
+        """
+        let tintVert = """
+        uniform mat4 g_ModelViewProjectionMatrix;
+        attribute vec3 a_Position;
+        attribute vec2 a_TexCoord;
+        varying vec2 v_TexCoord;
+        void main() {
+            gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+            v_TexCoord = a_TexCoord;
+        }
+        """
+        let tintEffectJSON = """
+        { "passes": [ { "material": "materials/effects/tint.json" } ] }
+        """
+        let tintMatJSON = """
+        { "passes": [ { "shader": "effects/tint", "blending": "normal", "cullmode": "nocull", "depthtest": "disabled", "depthwrite": "disabled" } ] }
+        """
+        let r = try await headless(
+            wallpaper([
+                [
+                    "id": 10,
+                    "name": "base",
+                    "image": "util/white",
+                    "origin": "48 32 0",
+                    "size": "96 64",
+                    "color": "1 1 1",
+                    "visible": false,
+                    "effects": [[
+                        "file": "effects/tint/effect.json",
+                        "name": "TintEffect",
+                        "visible": true,
+                        "passes": [[
+                            "constantshadervalues": [
+                                "Tint": [
+                                    "script": "'use strict'; export function update(v) { return shared.tintAmount === undefined ? v : shared.tintAmount; }",
+                                    "value": 0,
+                                ]
+                            ]
+                        ]]
+                    ]],
+                ],
+                [
+                    "id": 11,
+                    "name": "controller",
+                    "origin": "48 32 0",
+                    "visible": ["script": controllerScript, "value": true],
+                ],
+            ], files: [
+                "effects/tint/effect.json": Data(tintEffectJSON.utf8),
+                "materials/effects/tint.json": Data(tintMatJSON.utf8),
+                "shaders/effects/tint.vert": Data(tintVert.utf8),
+                "shaders/effects/tint.frag": Data(tintFrag.utf8),
+            ]))
+        _ = try pixels(r, dt: 0.016)
+        let frame = try pixels(r, dt: 0.016)
+        let center = rgb(frame, 48, 32)
+        // Cloned layer starts red, then its cloned TintEffect pass script reads shared.tintAmount = 1.0 -> pure green!
+        #expect(center.x < 15 && center.y > 240 && center.z < 15)
+    }
 }

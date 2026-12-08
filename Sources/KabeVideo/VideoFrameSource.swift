@@ -114,6 +114,11 @@ public protocol VideoFrameSource: AnyObject, Sendable {
     var state: VideoPlayerState { get }
     var latestFrame: VideoFrame? { get }
     var onFrame: (@Sendable (VideoFrame) -> Void)? { get set }
+    var duration: TimeInterval { get }
+    var currentTime: TimeInterval { get }
+    var isPlaying: Bool { get }
+    var playbackRate: Float { get set }
+    var volume: Float { get set }
 
     func load(url: URL) throws
     func play() throws
@@ -121,6 +126,20 @@ public protocol VideoFrameSource: AnyObject, Sendable {
     func resume() throws
     func stop()
     func seek(to seconds: TimeInterval)
+}
+
+public extension VideoFrameSource {
+    var duration: TimeInterval { 0 }
+    var currentTime: TimeInterval { latestFrame?.presentationTime ?? 0 }
+    var isPlaying: Bool { state == .playing }
+    var playbackRate: Float {
+        get { configuration.playbackRate }
+        set {}
+    }
+    var volume: Float {
+        get { configuration.volume }
+        set {}
+    }
 }
 
 public final class MetalTextureConverter: @unchecked Sendable {

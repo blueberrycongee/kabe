@@ -165,6 +165,68 @@ struct ShaderMetalTests {
         let f = try await compiler.compile(p)
         _ = try await compiler.makeRenderPipeline(for: f)
     }
+
+    @Test func unmatchedFragmentVaryingZeroInitializesAndLinksOnMetal() async throws {
+        let compiler = ShaderCompiler(device: try #require(MTLCreateSystemDefaultDevice()), cacheDirectory: nil)
+        let t = ShaderTranspiler()
+        let v = """
+        attribute vec3 a_Position;
+        attribute vec2 a_TexCoord;
+        uniform mat4 g_ModelViewProjectionMatrix;
+        varying vec2 v_UV;
+        void main() {
+            gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+            v_UV = a_TexCoord;
+        }
+        """
+        let f = """
+        uniform sampler2D g_Texture0;
+        varying vec2 v_UV;
+        varying vec4 v_Scroll;
+        void main() {
+            gl_FragColor = texSample2D(g_Texture0, v_UV + v_Scroll.xy);
+        }
+        """
+        let program = try t.transpile(vertexSource: v, fragmentSource: f)
+        #expect(program.fragmentMSL.contains("v_Scroll;"))
+        let compiled = try await compiler.compile(program)
+        _ = try await compiler.makeRenderPipeline(for: compiled)
+    }
+
+    @Test func builtinCommonCompositeAndRefractParticleCompileOnMetal() async throws {
+        let compiler = ShaderCompiler(device: try #require(MTLCreateSystemDefaultDevice()), cacheDirectory: nil)
+        let provider = BuiltinAssetsProvider()
+        let vfs = CompositeVFS(mounts: [provider])
+        let t = ShaderTranspiler(vfs: vfs)
+        let compositeFrag = """
+        #include "common_composite.h"
+        uniform sampler2D g_Texture0;
+        uniform sampler2D g_Texture1;
+        varying vec2 v_TexCoord;
+        void main() {
+            vec4 base = texSample2D(g_Texture0, v_TexCoord);
+            vec4 overlay = texSample2D(g_Texture1, v_TexCoord);
+            gl_FragColor = ApplyComposite(base, overlay);
+        }
+        """
+        let vert = try String(decoding: vfs.readData("shaders/passthrough.vert"), as: UTF8.self)
+        for mode in 0...3 {
+            let p = try t.transpile(
+                vertexSource: vert,
+                fragmentSource: compositeFrag,
+                combos: ["COMPOSITE": mode, "COMPOSITEMONO": mode == 3 ? 1 : 0]
+            )
+            let compiled = try await compiler.compile(p)
+            _ = try await compiler.makeRenderPipeline(for: compiled)
+        }
+        let refractProgram = try t.transpile(
+            vertexPath: "shaders/genericparticle.vert",
+            fragmentPath: "shaders/genericparticle.frag",
+            combos: ["REFRACT": 1]
+        )
+        let compiledRefract = try await compiler.compile(refractProgram)
+        _ = try await compiler.makeRenderPipeline(for: compiledRefract)
+    }
 }
 
 private struct Effect: Decodable {

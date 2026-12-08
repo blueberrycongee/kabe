@@ -402,6 +402,20 @@ public struct ScriptMediaThumbnailEvent: Sendable, Equatable {
     }
 }
 
+/// Proxy representing a video texture attached to a layer (`layer.getVideoTexture()`).
+public protocol ScriptVideoTextureProxy: AnyObject, Sendable {
+    var duration: Double { get }
+    var rate: Double { get set }
+    var volume: Double { get set }
+
+    func getCurrentTime() -> Double
+    func setCurrentTime(_ seconds: Double)
+    func isPlaying() -> Bool
+    func play()
+    func pause()
+    func stop()
+}
+
 /// Proxy representing an animation track on a layer (`layer.getAnimation(name)`).
 public protocol ScriptAnimationProxy: AnyObject, Sendable {
     var name: String { get }
@@ -471,6 +485,7 @@ public protocol ScriptLayerProxy: AnyObject, Sendable {
     func getAnimation(at index: Int) -> (any ScriptAnimationProxy)?
     var animationCount: Int { get }
     func getTextureAnimation() -> (any ScriptAnimationProxy)?
+    func getVideoTexture() -> (any ScriptVideoTextureProxy)?
 
     func getProperty(_ key: String) -> ScriptValue
     func setProperty(_ key: String, value: ScriptValue)
@@ -497,6 +512,7 @@ public extension ScriptLayerProxy {
     func getAnimation(at index: Int) -> (any ScriptAnimationProxy)? { nil }
     var animationCount: Int { 0 }
     func getTextureAnimation() -> (any ScriptAnimationProxy)? { nil }
+    func getVideoTexture() -> (any ScriptVideoTextureProxy)? { nil }
     func getProperty(_ key: String) -> ScriptValue { .null }
     func setProperty(_ key: String, value: ScriptValue) {}
 }
@@ -519,6 +535,14 @@ public protocol SceneScriptHost: AnyObject, Sendable {
     /// Creates a dynamic image layer from a Wallpaper Engine image/model JSON. Optional;
     /// hosts that cannot mutate topology may return nil.
     func createLayer(path: String) -> (any ScriptLayerProxy)?
+    /// Creates a dynamic layer from a cloned/customized initial layer config object.
+    func createLayer(config: [String: ScriptValue]) -> (any ScriptLayerProxy)?
+    /// Returns a fresh copy of the initial scene.json configuration for a layer by name.
+    func initialLayerConfig(named name: String) -> ScriptValue
+    /// Returns a fresh copy of the initial scene.json configuration for a layer by index.
+    func initialLayerConfig(at index: Int) -> ScriptValue
+    /// Records an asset path registered via `engine.registerAsset(path)`.
+    func registerAsset(_ path: String)
     /// Moves an existing layer to a scene draw-order index. Optional no-op for static hosts.
     func sortLayer(_ layer: any ScriptLayerProxy, index: Int)
     /// Removes a dynamically created layer. Optional no-op for static hosts.
@@ -533,6 +557,10 @@ public extension SceneScriptHost {
     func allLayerNames() -> [String] { [] }
     func userPropertiesSnapshot() -> [String: UserPropertyValue] { [:] }
     func createLayer(path: String) -> (any ScriptLayerProxy)? { nil }
+    func createLayer(config: [String: ScriptValue]) -> (any ScriptLayerProxy)? { nil }
+    func initialLayerConfig(named name: String) -> ScriptValue { .null }
+    func initialLayerConfig(at index: Int) -> ScriptValue { .null }
+    func registerAsset(_ path: String) {}
     func sortLayer(_ layer: any ScriptLayerProxy, index: Int) {}
     func destroyLayer(_ layer: any ScriptLayerProxy) {}
 }

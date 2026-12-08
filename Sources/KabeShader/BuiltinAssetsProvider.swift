@@ -298,6 +298,55 @@ public struct BuiltinAssetsProvider: VFSMount, Sendable {
         }
         #define BlendLinearDodge(base, blend) min((base) + (blend), vec3(1.0))
         """)
+        put("shaders/common_composite.h", """
+        #pragma once
+        #include "common_blending.h"
+        #ifndef COMPOSITE
+        #define COMPOSITE 0
+        #endif
+        #ifndef BLENDMODE
+        #define BLENDMODE 0
+        #endif
+        #ifndef COMPOSITEMONO
+        #define COMPOSITEMONO 0
+        #endif
+        #if COMPOSITE != 0
+        uniform vec2 g_CompositeOffset; // {"material":"offset","default":"0 0"}
+        uniform float g_CompositeAlpha; // {"material":"compositealpha","default":1.0}
+        #if COMPOSITEMONO
+        uniform vec3 g_CompositeColor; // {"material":"compositecolor","type":"color","default":"1 1 1"}
+        #endif
+        #endif
+        vec2 ApplyCompositeOffset(vec2 uv, vec2 resolution) {
+        #if COMPOSITE != 0
+            return uv - g_CompositeOffset / max(resolution, vec2(1.0));
+        #else
+            return uv;
+        #endif
+        }
+        vec4 ApplyComposite(vec4 base, vec4 effect) {
+        #if COMPOSITE == 0
+            return effect;
+        #else
+            vec4 src = effect;
+        #if COMPOSITEMONO
+            src.rgb = vec3(GetLuminance(src.rgb)) * g_CompositeColor;
+        #endif
+            float alpha = saturate(src.a * g_CompositeAlpha);
+        #if COMPOSITE == 1
+            vec3 blended = ApplyBlending(BLENDMODE, base.rgb, src.rgb, alpha);
+            return vec4(blended, max(base.a, alpha));
+        #elif COMPOSITE == 2
+            vec3 outRgb = mix(src.rgb * g_CompositeAlpha, base.rgb, base.a);
+            return vec4(outRgb, max(base.a, alpha));
+        #elif COMPOSITE == 3
+            return vec4(base.rgb, base.a * (1.0 - alpha));
+        #else
+            return src;
+        #endif
+        #endif
+        }
+        """)
         put("shaders/common_particles.h", """
         #pragma once
         #include "common_vertex.h"
@@ -313,11 +362,23 @@ public struct BuiltinAssetsProvider: VFSMount, Sendable {
         uniform mat4 g_ModelViewProjectionMatrix;
         void main() { gl_Position = ProjectVertex(g_ModelViewProjectionMatrix,a_Position); v_TexCoord=a_TexCoord; v_Color=a_Color; }
         """, """
+        // [COMBO] {"combo":"REFRACT","type":"options","default":0}
         uniform sampler2D g_Texture0; varying vec2 v_TexCoord; varying vec4 v_Color;
         uniform float g_Overbright; // {"material":"ui_editor_properties_overbright","default":1.0}
+        #if REFRACT
+        uniform sampler2D g_Texture1;
+        uniform float g_RefractAmount; // {"material":"ui_editor_properties_refract_amount","default":0.05}
+        #endif
         void main() {
+        #if REFRACT
+            vec2 n = texSample2D(g_Texture1, v_TexCoord).xy * 2.0 - 1.0;
+            float rim = saturate(length(n) * abs(g_RefractAmount) * 4.0);
+            vec4 c = texSample2D(g_Texture0, v_TexCoord) * v_Color;
+            gl_FragColor = vec4(c.rgb * max(0.0, g_Overbright), c.a * rim);
+        #else
             vec4 c = texSample2D(g_Texture0, v_TexCoord) * v_Color;
             gl_FragColor = vec4(c.rgb * max(0.0, g_Overbright), c.a);
+        #endif
         }
         """)
         shader("generic3d", meshVertex, """
@@ -379,6 +440,7 @@ public struct BuiltinAssetsProvider: VFSMount, Sendable {
         let fog3Tex = BuiltinParticleTextures.fogTexture(variant: 1)
         let fireTex = BuiltinParticleTextures.fireTexture()
         let dropTex = BuiltinParticleTextures.raindropTexture()
+        let rainSheetTex = BuiltinParticleTextures.rainSheetTexture()
         let haloTex = BuiltinParticleTextures.haloTexture(sharpCore: false)
         let haloSparkTex = BuiltinParticleTextures.haloTexture(sharpCore: true)
         let shaftTex = BuiltinParticleTextures.lightShaftTexture()
@@ -390,9 +452,11 @@ public struct BuiltinAssetsProvider: VFSMount, Sendable {
         files["materials/particle/beam/beam_1.tex"] = ribbonTex
         files["materials/particle/debris/debris1.tex"] = debrisTex
         files["materials/particle/nature/rosepetals.tex"] = petalsTex
+        files["materials/particle/nature/rain1.tex"] = rainSheetTex
         files["materials/particle/fog/fog1.tex"] = fog1Tex
         files["materials/particle/fog/fog3.tex"] = fog3Tex
         files["materials/particle/smoke.tex"] = fog1Tex
+        files["materials/particle/smoke/smoke2.tex"] = fog1Tex
         files["materials/particle/fire/fire1.tex"] = fireTex
         files["materials/particle/drop.tex"] = dropTex
         files["materials/particle/light_shafts.tex"] = shaftTex

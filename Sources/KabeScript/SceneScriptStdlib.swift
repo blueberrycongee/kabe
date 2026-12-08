@@ -915,6 +915,27 @@ internal enum SceneScriptStdlib {
     var _layerCache = Object.create(null);
     var _effectCache = Object.create(null);
     var _animationCache = Object.create(null);
+    var _videoTextureCache = Object.create(null);
+
+    function _wrapVideoTexture(handle) {
+        if (!handle) return null;
+        if (_videoTextureCache[handle]) return _videoTextureCache[handle];
+        var vid = {
+            get duration() { return bridge.videoTexGetDuration(handle); },
+            get rate() { return bridge.videoTexGetRate(handle); },
+            set rate(v) { bridge.videoTexSetRate(handle, _toNum(v, 1)); },
+            get volume() { return bridge.videoTexGetVolume(handle); },
+            set volume(v) { bridge.videoTexSetVolume(handle, _toNum(v, 1)); },
+            getCurrentTime: function() { return bridge.videoTexGetCurrentTime(handle); },
+            setCurrentTime: function(seconds) { bridge.videoTexSetCurrentTime(handle, _toNum(seconds, 0)); },
+            isPlaying: function() { return Boolean(bridge.videoTexIsPlaying(handle)); },
+            play: function() { bridge.videoTexPlay(handle); },
+            pause: function() { bridge.videoTexPause(handle); },
+            stop: function() { bridge.videoTexStop(handle); }
+        };
+        _videoTextureCache[handle] = vid;
+        return vid;
+    }
 
     function _wrapAnimation(handle) {
         if (!handle) return null;
@@ -1017,6 +1038,7 @@ internal enum SceneScriptStdlib {
             },
             getAnimationCount: function() { return bridge.layerGetAnimationCount(handle); },
             getTextureAnimation: function() { return _wrapAnimation(bridge.layerGetTextureAnimation(handle)); },
+            getVideoTexture: function() { return _wrapVideoTexture(bridge.layerGetVideoTexture(handle)); },
             getProperty: function(key) { return bridge.layerGetProperty(handle, String(key)); },
             setProperty: function(key, value) { bridge.layerSetProperty(handle, String(key), value); }
         };
@@ -1090,15 +1112,31 @@ internal enum SceneScriptStdlib {
         getLayerCount: function() {
             return bridge.sceneGetLayerCount();
         },
-        getLayerIndex: function(layer) {
+        getLayerIndex: function(layerOrName) {
             var count = bridge.sceneGetLayerCount();
-            for (var i = 0; i < count; i++) {
-                if (_wrapLayer(bridge.sceneGetLayerByIndex(i)) === layer) return i;
+            if (typeof layerOrName === 'string') {
+                for (var i = 0; i < count; i++) {
+                    var candidate = _wrapLayer(bridge.sceneGetLayerByIndex(i));
+                    if (candidate && candidate.name === layerOrName) return i;
+                }
+                return -1;
+            }
+            for (var j = 0; j < count; j++) {
+                if (_wrapLayer(bridge.sceneGetLayerByIndex(j)) === layerOrName) return j;
             }
             return -1;
         },
-        createLayer: function(path) {
-            return _wrapLayer(bridge.sceneCreateLayer(String(path)));
+        getInitialLayerConfig: function(nameOrIndex) {
+            if (typeof nameOrIndex === 'number') {
+                return bridge.sceneGetInitialLayerConfigByIndex(nameOrIndex | 0);
+            }
+            return bridge.sceneGetInitialLayerConfigByName(String(nameOrIndex));
+        },
+        createLayer: function(pathOrConfig) {
+            if (pathOrConfig && typeof pathOrConfig === 'object') {
+                return _wrapLayer(bridge.sceneCreateLayerFromConfig(pathOrConfig));
+            }
+            return _wrapLayer(bridge.sceneCreateLayer(String(pathOrConfig)));
         },
         sortLayer: function(layer, index) {
             if (layer && typeof layer.id === 'number') bridge.sceneSortLayer(layer.__handle || 0, index | 0);
@@ -1195,6 +1233,8 @@ internal enum SceneScriptStdlib {
         get screenResolution() { return bridge.engineGetScreenResolution(); },
         get canvasSize() { return bridge.engineGetCanvasSize(); },
         get userProperties() { return bridge.engineGetUserProperties(); },
+        get timeOfDay() { return bridge.engineGetTimeOfDay(); },
+        registerAsset: function(path) { return bridge.engineRegisterAsset(String(path)); },
         isWallpaper: function() { return Boolean(bridge.engineIsWallpaper()); },
         isDesktopDevice: function() { return Boolean(bridge.engineIsDesktopDevice()); },
         isRunningInEditor: function() { return Boolean(bridge.engineIsRunningInEditor()); },

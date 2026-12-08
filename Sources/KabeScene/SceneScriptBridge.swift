@@ -2,6 +2,7 @@ import Foundation
 import KabeCore
 import KabeScript
 import KabeShader
+import KabeVideo
 import Synchronization
 
 final class SceneBag: Sendable {
@@ -112,6 +113,30 @@ final class SceneAnimation: ScriptAnimationProxy {
     func stop() { pause(); frame = 0 }
 }
 
+final class SceneVideoTextureProxy: ScriptVideoTextureProxy, @unchecked Sendable {
+    let controller: VideoWallpaperController
+
+    init(controller: VideoWallpaperController) {
+        self.controller = controller
+    }
+
+    var duration: Double { controller.duration }
+    var rate: Double {
+        get { Double(controller.playbackRate) }
+        set { controller.playbackRate = Float(newValue) }
+    }
+    var volume: Double {
+        get { Double(controller.volume) }
+        set { controller.volume = Float(newValue) }
+    }
+    func getCurrentTime() -> Double { controller.currentTime }
+    func setCurrentTime(_ seconds: Double) { controller.seek(to: seconds) }
+    func isPlaying() -> Bool { controller.isPlaying }
+    func play() { try? controller.play() }
+    func pause() { controller.pause() }
+    func stop() { controller.stop() }
+}
+
 final class SceneLayer: ScriptLayerProxy {
     struct CachedProps {
         var revision: UInt64 = UInt64.max
@@ -151,7 +176,15 @@ final class SceneLayer: ScriptLayerProxy {
         tracks.withLock { if $0.isEmpty { $0 = fields.map(SceneAnimation.init) } }
     }
     let textureAnimation = SceneAnimation([:])
+    let videoTexture = Mutex<SceneVideoTextureProxy?>(nil)
     let parent = Mutex<SceneLayer?>(nil)
+
+    func attachVideo(_ controller: VideoWallpaperController) {
+        videoTexture.withLock { current in
+            if current?.controller === controller { return }
+            current = SceneVideoTextureProxy(controller: controller)
+        }
+    }
     init(_ object: SceneObject) {
         id = object.id; kind = object.kind
         var fields = object.fields.filter { !["effects", "animationlayers"].contains($0.key) }
@@ -203,7 +236,10 @@ final class SceneLayer: ScriptLayerProxy {
                 cache.hasAttachment = false
                 cache.attachmentName = nil
             }
-            cache.explicitBlend = f.get("colorBlendMode", f.get("colorblendmode", f.get("blending", ""))).lowercased()
+            cache.explicitBlend = SceneRenderer.resolveColorBlendMode(
+                f["colorBlendMode"] ?? f["colorblendmode"],
+                fallback: f.get("blending", "")
+            ).lowercased()
             cache.isPlaying = f.get("playing", true)
             return cache
         }
@@ -255,8 +291,16 @@ final class SceneLayer: ScriptLayerProxy {
     var visible: Bool {
         get { currentProps().visible }
         set {
-            guard currentProps().visible != newValue else { return }
+            let old = currentProps().visible
+            guard old != newValue else { return }
             bag["visible"] = .bool(newValue)
+            if let vid = videoTexture.withLock({ $0 }) {
+                if newValue {
+                    vid.play()
+                } else {
+                    vid.pause()
+                }
+            }
         }
     }
     var alpha: Double {
@@ -303,6 +347,7 @@ final class SceneLayer: ScriptLayerProxy {
         animations.count + scriptAnimations.withLock { $0.count }
     }
     func getTextureAnimation() -> (any ScriptAnimationProxy)? { textureAnimation }
+    func getVideoTexture() -> (any ScriptVideoTextureProxy)? { videoTexture.withLock { $0 } }
     func getProperty(_ key: String) -> ScriptValue { bag[key]?.scriptValue ?? .null }
     func setProperty(_ key: String, value: ScriptValue) { bag[key] = ShaderValue(value) }
 }
@@ -663,6 +708,8 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
 
 
     private(set) var layers: [SceneLayer]
+    private(set) var layerOrderRevision: UInt64 = 0
+    private let initialLayerConfigs: [(name: String, fields: SceneFields)]
     private var runtimeVFS: (any VirtualFileSystem)?
     let general: SceneBag
     let camera: SceneBag
@@ -697,6 +744,7 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
     init(_ document: SceneDocument, users: [String: UserPropertyValue]) throws {
         self.users = users
         general = SceneBag(document.general); camera = SceneBag(document.camera)
+        initialLayerConfigs = document.objects.map { ($0.name, $0.fields) }
         layers = document.objects.map(SceneLayer.init)
         try linkParents()
     }
@@ -842,6 +890,27 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
             }
         }
     }
+    private static func rawScriptValue(_ value: ShaderValue) -> ScriptValue {
+        switch value {
+        case .string(let s): return .string(s)
+        case .number(let n): return .number(n)
+        case .bool(let b): return .bool(b)
+        case .array(let a): return .array(a.map(rawScriptValue))
+        case .object(let o): return .object(o.mapValues(rawScriptValue))
+        case .null: return .null
+        }
+    }
+
+    func initialLayerConfig(named name: String) -> ScriptValue {
+        guard let entry = initialLayerConfigs.first(where: { $0.name == name }) else { return .null }
+        return Self.rawScriptValue(.object(entry.fields))
+    }
+
+    func initialLayerConfig(at index: Int) -> ScriptValue {
+        guard initialLayerConfigs.indices.contains(index) else { return .null }
+        return Self.rawScriptValue(.object(initialLayerConfigs[index].fields))
+    }
+
     func createLayer(path: String) -> (any ScriptLayerProxy)? {
         let id = (layers.map(\.id).max() ?? 0) + 1
         let fields: SceneFields = [
@@ -856,8 +925,26 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
         ]
         let layer = SceneLayer(SceneObject(id: id, kind: .image, fields: fields))
         layers.append(layer)
+        layerOrderRevision &+= 1
         if let vfs = runtimeVFS {
             try? bind(layer.bag, layer: layer, vfs: vfs)
+            try? linkParents()
+        }
+        return layer
+    }
+
+    func createLayer(config: [String: ScriptValue]) -> (any ScriptLayerProxy)? {
+        var fields: SceneFields = config.mapValues(ShaderValue.init)
+        let id = (layers.map(\.id).max() ?? 0) + 1
+        fields["id"] = .number(Double(id))
+        let kind = SceneDocument.resolveKind(for: fields)
+        let layer = SceneLayer(SceneObject(id: id, kind: kind, fields: fields))
+        layers.append(layer)
+        layerOrderRevision &+= 1
+        if let vfs = runtimeVFS {
+            try? bind(layer.bag, layer: layer, vfs: vfs)
+            for e in layer.effects { try? bind(e.bag, layer: layer, effect: e, vfs: vfs) }
+            for a in layer.animations { try? bind(a.bag, layer: layer, vfs: vfs) }
             try? linkParents()
         }
         return layer
@@ -867,12 +954,18 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
         guard let layer = proxy as? SceneLayer, let old = layers.firstIndex(where: { $0 === layer }) else { return }
         layers.remove(at: old)
         layers.insert(layer, at: min(max(0, index), layers.count))
+        layerOrderRevision &+= 1
     }
 
     func destroyLayer(_ proxy: any ScriptLayerProxy) {
         guard let layer = proxy as? SceneLayer else { return }
         layer.visible = false
+        layer.videoTexture.withLock { current in
+            current?.pause()
+            current = nil
+        }
         layers.removeAll { $0 === layer }
+        layerOrderRevision &+= 1
     }
 
     func teardown() {

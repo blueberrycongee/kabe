@@ -220,21 +220,7 @@ public struct SceneDocument: Decodable, Sendable {
             var fields = fields
             let id = fields.get("id", result.count + 1)
             guard ids.insert(id).inserted else { throw KabeError.invalidFormat("Duplicate scene object id \(id)") }
-            let resolvedKind: SceneObjectKind
-            if let explicit = SceneObjectKind(rawValue: fields.get("type", "")) {
-                resolvedKind = explicit
-            } else if let img = fields["image"]?.text?.lowercased(), img.contains("fullscreenlayer") {
-                resolvedKind = .fullscreen
-            } else if let matched = SceneObjectKind.allCases.first(where: {
-                guard let value = fields[$0.rawValue] else { return false }
-                return value.base != .bool(false)
-            }) {
-                resolvedKind = matched
-            } else {
-                // Wallpaper Engine uses empty group/folder nodes for parent transform & visibility propagation.
-                resolvedKind = .group
-            }
-            let kind = resolvedKind
+            let kind = Self.resolveKind(for: fields)
             if let parent, fields["parent"] == nil { fields["parent"] = .number(Double(parent)) }
             result.append(SceneObject(id: id, kind: kind, fields: fields))
             if kind == .composition {
@@ -244,6 +230,23 @@ public struct SceneDocument: Decodable, Sendable {
         }
         for fields in raw { try append(fields, parent: nil) }
         objects = result
+    }
+
+    public static func resolveKind(for fields: SceneFields) -> SceneObjectKind {
+        if let explicit = SceneObjectKind(rawValue: fields.get("type", "")) {
+            return explicit
+        }
+        if let img = fields["image"]?.text?.lowercased(), img.contains("fullscreenlayer") {
+            return .fullscreen
+        }
+        if let matched = SceneObjectKind.allCases.first(where: {
+            guard let value = fields[$0.rawValue] else { return false }
+            return value.base != .bool(false)
+        }) {
+            return matched
+        }
+        // Wallpaper Engine uses empty group/folder nodes for parent transform & visibility propagation.
+        return .group
     }
 
     public init(data: Data) throws { self = try JSONDecoder().decode(Self.self, from: data) }

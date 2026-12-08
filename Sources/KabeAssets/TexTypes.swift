@@ -10,6 +10,7 @@ public struct TexFlags: OptionSet, Sendable {
     public static let animated = Self(rawValue: 4)
     public static let placeholder = Self(rawValue: 8)
     public static let video = Self(rawValue: 16)
+    public static let videoTexture = Self(rawValue: 32)
 }
 
 public enum TexFormat: Int32, Sendable, CaseIterable {

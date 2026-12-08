@@ -50,6 +50,62 @@ public final class VideoWallpaperController: @unchecked Sendable {
         return frame
     }
 
+    public var duration: TimeInterval {
+        lock.lock()
+        let source = activeSource
+        lock.unlock()
+        return source?.duration ?? 0
+    }
+
+    public var currentTime: TimeInterval {
+        lock.lock()
+        let source = activeSource
+        lock.unlock()
+        return source?.currentTime ?? 0
+    }
+
+    public var isPlaying: Bool {
+        lock.lock()
+        let source = activeSource
+        lock.unlock()
+        return source?.isPlaying ?? false
+    }
+
+    public var playbackRate: Float {
+        get {
+            lock.lock()
+            let source = activeSource
+            let fallback = configurationStorage.playbackRate
+            lock.unlock()
+            return source?.playbackRate ?? fallback
+        }
+        set {
+            lock.lock()
+            configurationStorage.playbackRate = newValue
+            let source = activeSource
+            lock.unlock()
+            source?.playbackRate = newValue
+        }
+    }
+
+    public var volume: Float {
+        get {
+            lock.lock()
+            let source = activeSource
+            let fallback = configurationStorage.volume
+            lock.unlock()
+            return source?.volume ?? fallback
+        }
+        set {
+            let clamped = min(max(newValue, 0), 1)
+            lock.lock()
+            configurationStorage.volume = clamped
+            let source = activeSource
+            lock.unlock()
+            source?.volume = clamped
+        }
+    }
+
     public var activeVideoFrameSource: (any VideoFrameSource)? {
         lock.lock()
         defer { lock.unlock() }

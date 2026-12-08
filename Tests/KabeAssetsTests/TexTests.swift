@@ -218,5 +218,44 @@ final class TexTests: XCTestCase {
         XCTAssertEqual(sheet.images[0][0].data.count, sheet.format.byteCount(sheet.images[0][0].width, sheet.images[0][0].height))
     }
 
+    func testTexV5VideoTextureFlagParsesEmbeddedMP4() throws {
+        var raw = Data()
+        func appendLE(_ value: Int32) {
+            var le = value.littleEndian
+            raw.append(Data(bytes: &le, count: 4))
+        }
+        func appendTag(_ s: String) {
+            raw.append(contentsOf: s.utf8)
+            raw.append(0)
+        }
+        let fakeMP4 = Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6F, 0x6D])
+        appendTag("TEXV0005")
+        appendTag("TEXI0001")
+        appendLE(0) // RGBA8888
+        appendLE(Int32(TexFlags.clampUVs.rawValue | TexFlags.videoTexture.rawValue)) // 0x22
+        appendLE(3840)
+        appendLE(2160)
+        appendLE(3840)
+        appendLE(2160)
+        appendLE(0) // unkInt
+        appendTag("TEXB0004")
+        appendLE(1) // image count
+        appendLE(-1) // fif = -1 (video texture)
+        appendLE(0) // videoFlag = 0 (signaled via flags bit 5 instead)
+        appendLE(1) // mip count
+        appendLE(3840)
+        appendLE(2160)
+        appendLE(0) // lz4 = 0
+        appendLE(0) // decompressedSize = 0
+        appendLE(Int32(fakeMP4.count))
+        raw.append(fakeMP4)
+
+        let parsed = try TexParser.parse(raw)
+        XCTAssertTrue(parsed.flags.contains(.videoTexture))
+        XCTAssertTrue(parsed.flags.contains(.clampUVs))
+        XCTAssertEqual(parsed.imageWidth, 3840)
+        XCTAssertEqual(parsed.imageHeight, 2160)
+        XCTAssertEqual(parsed.embeddedVideoData, fakeMP4)
+    }
 
 }

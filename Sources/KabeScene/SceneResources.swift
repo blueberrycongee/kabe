@@ -365,7 +365,12 @@ final class SceneResources {
             if paused { t.video?.pause() } else { try? t.video?.play() }
         }
     }
-    deinit { for t in textures.values { t.video?.stop() } }
+    func stopVideos() {
+        for t in textures.values {
+            t.video?.stop()
+        }
+    }
+    deinit { stopVideos() }
 }
 
 func buffer<T>(_ values: [T], _ device: any MTLDevice) throws -> any MTLBuffer {

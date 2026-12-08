@@ -71,7 +71,18 @@ public struct ShaderTranspiler: Sendable {
                                        defaultValue: meta["default"], metadata: meta))
             end = offset + size
         }
-        for v in fs.varyings where !vs.varyings.contains(v) { throw shaderError("Fragment input \(v.name) does not match vertex output") }
+        let vsVaryingMap = Dictionary(vs.varyings.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
+        for v in fs.varyings {
+            guard let fsType = UniformType(dialect: v.type), !fsType.matrix else {
+                throw shaderError("Unsupported varying \(v.name)")
+            }
+            if let vsVar = vsVaryingMap[v.name] {
+                guard let vsType = UniformType(dialect: vsVar.type), !vsType.matrix,
+                      vsVar.count == v.count, vsType == fsType else {
+                    throw shaderError("Fragment input \(v.name) does not match vertex output")
+                }
+            }
+        }
         let uses = vs.uses.union(fs.uses)
         let ref = ShaderReflection(materialUniforms: fields, materialBufferSize: max(16, aligned(end, to: 16)),
                                    textureSlots: Set(uses.compactMap(Self.slot)).sorted(), combos: combos,
@@ -85,8 +96,8 @@ public struct ShaderTranspiler: Sendable {
         }
         let shared = [Dialect.preamble, ShaderABI.globalMSL, ShaderABI.materialMSL(fields, size: ref.materialBufferSize),
                       try Self.stageIO(vs.varyings)].joined(separator: "\n")
-        return try TranspiledShaderProgram(vertexMSL: shared + "\n" + Self.emit(vs, reflection: ref),
-                                           fragmentMSL: shared + "\n" + Self.emit(fs, reflection: ref),
+        return try TranspiledShaderProgram(vertexMSL: shared + "\n" + Self.emit(vs, reflection: ref, vertexVaryings: vsVaryingMap),
+                                           fragmentMSL: shared + "\n" + Self.emit(fs, reflection: ref, vertexVaryings: vsVaryingMap),
                                            vertexFunctionName: "kabeVertex", fragmentFunctionName: "kabeFragment", reflection: ref)
     }
 
@@ -136,7 +147,7 @@ public struct ShaderTranspiler: Sendable {
         return "\(t.msl)(\(([x] + extra).joined(separator: ", ")))"
     }
 
-    private static func emit(_ stage: ShaderStage, reflection r: ShaderReflection) throws -> String {
+    private static func emit(_ stage: ShaderStage, reflection r: ShaderReflection, vertexVaryings: [String: ShaderVariable]) throws -> String {
         let vertex = stage.vertex
         let structs = Set(stage.types.compactMap { $0.dropFirst().first })
         // A nested namespace makes user globals shadow (rather than collide
@@ -163,16 +174,28 @@ public struct ShaderTranspiler: Sendable {
             member("float4 \(Dialect.id(stage.colorOutput ?? "gl_FragColor"))", "{}")
         }
         for v in stage.varyings {
-            if let count = v.count {
-                let n = Dialect.id(v.name)
-                if vertex {
+            let n = Dialect.id(v.name)
+            if vertex {
+                if let count = v.count {
                     member("\(Dialect.spell(v.type)) \(n)[\(count)]", "{}")
                 } else {
+                    member("\(Dialect.spell(v.type)) \(n)", "{}")
+                }
+            } else if vertexVaryings[v.name] != nil {
+                if let count = v.count {
                     let elems = (0..<count).map { "kabeIn.\(n)_\($0)" }.joined(separator: ", ")
                     member("\(Dialect.spell(v.type)) \(n)[\(count)]", "{\(elems)}")
+                } else {
+                    member("\(Dialect.spell(v.type)) \(n)", "kabeIn.\(n)")
                 }
             } else {
-                member("\(Dialect.spell(v.type)) \(Dialect.id(v.name))", vertex ? "{}" : "kabeIn.\(Dialect.id(v.name))")
+                // Fragment varying absent from vertex outputs (e.g., dead varying in official WPE shaders):
+                // zero-initialize rather than referencing a non-existent KabeStageIO field.
+                if let count = v.count {
+                    member("\(Dialect.spell(v.type)) \(n)[\(count)]", "{}")
+                } else {
+                    member("\(Dialect.spell(v.type)) \(n)", "{}")
+                }
             }
         }
         for g in ShaderABI.globalFields where stage.uses.contains(g.name) {

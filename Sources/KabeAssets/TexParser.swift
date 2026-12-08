@@ -18,7 +18,7 @@ public enum TexParser: Sendable {
         let container = try r.version("TEXB", 1...4), count = try r.count("images", 1...65536)
         let fif = container >= 3 ? try r.readInt32() : -1
         let videoFlag = container == 4 ? try r.count("video flag", 0...1) : 0
-        let video = container == 4 && (fif == 35 || videoFlag == 1)
+        let video = container == 4 && (fif == 35 || videoFlag == 1 || flags.contains(.video) || flags.contains(.videoTexture))
         guard let format = (fif == -1 && !video ? TexFormat(rawValue: sourceFormat) : .rgba8888) else {
             throw KabeError.unsupportedVersion("Raw TEX pixel format \(sourceFormat)")
         }
