@@ -56,6 +56,7 @@ public struct DefaultDesktopSurfaceRendererProvider: DesktopWallpaperRendererPro
         case .video:
             let renderer = VideoDesktopRenderer(
                 frame: CGRect(origin: .zero, size: display.frame.size),
+                configuration: VideoPlaybackConfig(scalingMode: .fill),
                 ffmpegPath: ffmpegPath
             )
             do {

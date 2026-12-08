@@ -26,7 +26,7 @@ private final class VideoMetalView: MTKView {
     private(set) var shaderCompilationError: String?
     private(set) var redrawRequestCount = 0
 
-    var scalingMode: VideoScalingMode = .fit {
+    var scalingMode: VideoScalingMode = .fill {
         didSet {
             if scalingMode != oldValue {
                 requestRedraw()
@@ -38,7 +38,8 @@ private final class VideoMetalView: MTKView {
     private var redrawSuppressed = false
     private var hasCompletedInitialization = false
 
-    override init(frame frameRect: CGRect, device: (any MTLDevice)?) {
+    init(frame frameRect: CGRect, device: (any MTLDevice)?, scalingMode: VideoScalingMode = .fill) {
+        self.scalingMode = scalingMode
         commandQueue = device?.makeCommandQueue()
         if let device {
             dummyTexture = VideoMetalView.makeDummyTexture(device: device)
@@ -47,13 +48,13 @@ private final class VideoMetalView: MTKView {
         }
         super.init(frame: frameRect, device: device)
         framebufferOnly = true
-        layer?.isOpaque = false
-        layer?.backgroundColor = NSColor.clear.cgColor
+        layer?.isOpaque = true
+        layer?.backgroundColor = NSColor.black.cgColor
         if let metalLayer = layer as? CAMetalLayer {
             metalLayer.maximumDrawableCount = 2
             metalLayer.allowsNextDrawableTimeout = true
         }
-        clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         preferredFramesPerSecond = 60
         enableSetNeedsDisplay = true
         isPaused = true
@@ -65,7 +66,7 @@ private final class VideoMetalView: MTKView {
         fatalError("init(coder:) is not supported")
     }
 
-    override var isOpaque: Bool { false }
+    override var isOpaque: Bool { true }
 
     var hasPendingRedraw: Bool {
         redrawPending
@@ -150,41 +151,61 @@ private final class VideoMetalView: MTKView {
             }
 
             encoder.setRenderPipelineState(pipelineState)
-            let frame = currentFrame
-            let planes = frame?.texturePlanes
-            let bgraTexture = planes?.bgra ?? frame?.metalTexture ?? dummyTexture
-            let yTexture = planes?.y ?? dummyTexture
-            let cbcrTexture = planes?.cbcr ?? dummyTexture
-            let usesYCbCr = planes?.y != nil && planes?.cbcr != nil
-            let hasBGRA = bgraTexture !== dummyTexture
-
-            var uniforms = VideoRenderUniforms(
-                scaleX: 1,
-                scaleY: 1,
-                useYCbCr: usesYCbCr ? 1 : 0,
-                isFullRange: planes?.isFullRange == true ? 1 : 0,
-                hasBGRA: hasBGRA ? 1 : 0,
-                padding0: 0,
-                padding1: 0,
-                padding2: 0
-            )
-            applyAspectScale(frame: frame, uniforms: &uniforms)
-
-            encoder.setVertexBytes(&uniforms, length: MemoryLayout<VideoRenderUniforms>.stride, index: 0)
-            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<VideoRenderUniforms>.stride, index: 0)
-            encoder.setFragmentTexture(bgraTexture, index: 0)
-            encoder.setFragmentTexture(yTexture, index: 1)
-            encoder.setFragmentTexture(cbcrTexture, index: 2)
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            encodeVideoPass(encoder: encoder, frame: currentFrame, targetSize: CGSize(width: drawable.texture.width, height: drawable.texture.height))
             encoder.endEncoding()
             commandBuffer.present(drawable)
             commandBuffer.commit()
         }
     }
 
-    private func applyAspectScale(frame: VideoFrame?, uniforms: inout VideoRenderUniforms) {
-        guard let frame, drawableSize.width > 0, drawableSize.height > 0, frame.size.width > 0, frame.size.height > 0 else { return }
-        let viewAspect = Float(drawableSize.width / drawableSize.height)
+    func renderOffscreenForTesting(frame: VideoFrame, into targetTexture: any MTLTexture) -> Bool {
+        guard let commandQueue, let pipelineState,
+              let commandBuffer = commandQueue.makeCommandBuffer() else { return false }
+        let renderPassDescriptor = MTLRenderPassDescriptor()
+        renderPassDescriptor.colorAttachments[0].texture = targetTexture
+        renderPassDescriptor.colorAttachments[0].loadAction = .clear
+        renderPassDescriptor.colorAttachments[0].storeAction = .store
+        renderPassDescriptor.colorAttachments[0].clearColor = clearColor
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else { return false }
+        encoder.setRenderPipelineState(pipelineState)
+        encodeVideoPass(encoder: encoder, frame: frame, targetSize: CGSize(width: targetTexture.width, height: targetTexture.height))
+        encoder.endEncoding()
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        return commandBuffer.status == .completed
+    }
+
+    private func encodeVideoPass(encoder: any MTLRenderCommandEncoder, frame: VideoFrame?, targetSize: CGSize) {
+        let planes = frame?.texturePlanes
+        let bgraTexture = planes?.bgra ?? frame?.metalTexture ?? dummyTexture
+        let yTexture = planes?.y ?? dummyTexture
+        let cbcrTexture = planes?.cbcr ?? dummyTexture
+        let usesYCbCr = planes?.y != nil && planes?.cbcr != nil
+        let hasBGRA = bgraTexture !== dummyTexture
+
+        var uniforms = VideoRenderUniforms(
+            scaleX: 1,
+            scaleY: 1,
+            useYCbCr: usesYCbCr ? 1 : 0,
+            isFullRange: planes?.isFullRange == true ? 1 : 0,
+            hasBGRA: hasBGRA ? 1 : 0,
+            padding0: 0,
+            padding1: 0,
+            padding2: 0
+        )
+        applyAspectScale(frame: frame, targetSize: targetSize, uniforms: &uniforms)
+
+        encoder.setVertexBytes(&uniforms, length: MemoryLayout<VideoRenderUniforms>.stride, index: 0)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<VideoRenderUniforms>.stride, index: 0)
+        encoder.setFragmentTexture(bgraTexture, index: 0)
+        encoder.setFragmentTexture(yTexture, index: 1)
+        encoder.setFragmentTexture(cbcrTexture, index: 2)
+        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+    }
+
+    private func applyAspectScale(frame: VideoFrame?, targetSize: CGSize, uniforms: inout VideoRenderUniforms) {
+        guard let frame, targetSize.width > 0, targetSize.height > 0, frame.size.width > 0, frame.size.height > 0 else { return }
+        let viewAspect = Float(targetSize.width / targetSize.height)
         let videoAspect = Float(frame.size.width / frame.size.height)
         guard viewAspect.isFinite, videoAspect.isFinite, viewAspect > 0, videoAspect > 0 else { return }
         switch scalingMode {
@@ -198,8 +219,8 @@ private final class VideoMetalView: MTKView {
             uniforms.scaleX = 1
             uniforms.scaleY = 1
         case .original:
-            uniforms.scaleX = max(0, Float(frame.size.width / drawableSize.width))
-            uniforms.scaleY = max(0, Float(frame.size.height / drawableSize.height))
+            uniforms.scaleX = max(0, Float(frame.size.width / targetSize.width))
+            uniforms.scaleY = max(0, Float(frame.size.height / targetSize.height))
         }
     }
 
@@ -253,11 +274,14 @@ private final class VideoMetalView: MTKView {
             position = float2(-1.0, -1.0);
             uv = float2(0.0, 1.0);
         } else if (vertexID == 1) {
-            position = float2(3.0, -1.0);
-            uv = float2(2.0, 1.0);
+            position = float2(1.0, -1.0);
+            uv = float2(1.0, 1.0);
+        } else if (vertexID == 2) {
+            position = float2(-1.0, 1.0);
+            uv = float2(0.0, 0.0);
         } else {
-            position = float2(-1.0, 3.0);
-            uv = float2(0.0, -1.0);
+            position = float2(1.0, 1.0);
+            uv = float2(1.0, 0.0);
         }
         position.x *= uniforms.scaleX;
         position.y *= uniforms.scaleY;
@@ -324,8 +348,7 @@ public final class VideoDesktopRenderer: DesktopSurfaceRenderer {
     ) {
         controller = VideoWallpaperController(configuration: configuration, ffmpegPath: ffmpegPath)
         if let device = MTLCreateSystemDefaultDevice() {
-            let metalView = VideoMetalView(frame: frame, device: device)
-            metalView.scalingMode = configuration.scalingMode
+            let metalView = VideoMetalView(frame: frame, device: device, scalingMode: configuration.scalingMode)
             self.metalView = metalView
             self.view = metalView
         } else {
@@ -351,6 +374,10 @@ public final class VideoDesktopRenderer: DesktopSurfaceRenderer {
 
     var hasPendingRedrawForTesting: Bool {
         metalView?.hasPendingRedraw ?? false
+    }
+
+    func renderOffscreenForTesting(frame: VideoFrame, into targetTexture: any MTLTexture) -> Bool {
+        metalView?.renderOffscreenForTesting(frame: frame, into: targetTexture) ?? false
     }
 
     public func load(url: URL, autoPlay: Bool = true) throws {

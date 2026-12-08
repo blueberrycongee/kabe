@@ -346,13 +346,14 @@ public struct BuiltinAssetsProvider: VFSMount, Sendable {
         for (name, body) in BuiltinEffect.bodies {
             let path = "effects/\(name)"
             let secondary = body.contains("g_Texture1")
-            shader(path, clipVertex, fragment(body, extra: secondary ? "uniform sampler2D g_Texture1;" : ""))
+            let extra = BuiltinEffect.extraDeclarations[name] ?? (secondary ? "uniform sampler2D g_Texture1;" : "")
+            shader(path, clipVertex, fragment(body, extra: extra))
             let mat = "materials/\(path).json"
             put("\(path)/effect.json", """
             {"name":"\(name)","group":"Kabe","passes":[{"material":"\(mat)"}],
              "dependencies":["\(mat)","shaders/\(path).vert","shaders/\(path).frag"]}
             """)
-            let textures = secondary ? "[null,\"util/white\"]" : "[null]"
+            let textures = BuiltinEffect.defaultTextures[name] ?? (secondary ? "[null,\"util/white\"]" : "[null]")
             put(mat, """
             {"passes":[{"shader":"\(path)","blending":"normal","cullmode":"nocull","depthtest":"disabled","depthwrite":"disabled","textures":\(textures)}]}
             """)

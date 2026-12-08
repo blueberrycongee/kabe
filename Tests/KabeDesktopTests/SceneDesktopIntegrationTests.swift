@@ -36,8 +36,8 @@ final class SceneDesktopIntegrationTests: XCTestCase {
         XCTAssertFalse(renderer.isRenderingPaused)
         XCTAssertTrue(renderer.hasDisplayLink)
         XCTAssertFalse(renderer.displayLinkIsPaused)
-        var presentedDrawables: [ObjectIdentifier] = []
-        renderer.onDrawablePresented = { presentedDrawables.append($0) }
+        var presentedDrawableIDs: [Int] = []
+        renderer.onDrawablePresented = { presentedDrawableIDs.append($0) }
         renderer.draw(in: view)
         try await Task.sleep(for: .milliseconds(50))
         renderer.draw(in: view)
@@ -47,7 +47,7 @@ final class SceneDesktopIntegrationTests: XCTestCase {
         }
         XCTAssertGreaterThan(coordinator.currentMetrics().frameTimeMsP50, 0, "No completed MTKView drawable")
         XCTAssertGreaterThanOrEqual(
-            Set(presentedDrawables).count, 2,
+            Set(presentedDrawableIDs).count, 2,
             "Consecutive frames must acquire distinct CAMetalDrawable instances instead of reusing a cached MTKView.currentDrawable"
         )
 

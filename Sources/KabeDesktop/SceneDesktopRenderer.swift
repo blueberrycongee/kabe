@@ -237,7 +237,7 @@ public final class SceneDesktopRenderer: NSObject, DesktopSurfaceRenderer, MTKVi
     }
 
     private var hasPresentedFrame = false
-    var onDrawablePresented: ((ObjectIdentifier) -> Void)?
+    var onDrawablePresented: ((Int) -> Void)?
 
     private func presentInitialFrameIfNeeded() {
         guard !hasPresentedFrame, scene != nil, surface.window != nil else { return }
@@ -250,7 +250,7 @@ public final class SceneDesktopRenderer: NSObject, DesktopSurfaceRenderer, MTKVi
                 defer { renderingPaused = wasPaused }
                 if try renderFrame(to: drawable.texture, presenting: drawable, signalOnComplete: false) != nil {
                     hasPresentedFrame = true
-                    onDrawablePresented?(ObjectIdentifier(drawable))
+                    onDrawablePresented?(drawable.drawableID)
                 }
             } catch {
                 Self.log.error("Initial scene frame failed: \(error.localizedDescription, privacy: .public)")
@@ -274,7 +274,7 @@ public final class SceneDesktopRenderer: NSObject, DesktopSurfaceRenderer, MTKVi
                 if try renderFrame(to: drawable.texture, presenting: drawable, signalOnComplete: true) == nil {
                     inFlightSemaphore.signal()
                 } else {
-                    onDrawablePresented?(ObjectIdentifier(drawable))
+                    onDrawablePresented?(drawable.drawableID)
                 }
             } catch {
                 inFlightSemaphore.signal()

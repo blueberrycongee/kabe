@@ -40,11 +40,13 @@
           "passes": [
             {
               "constantshadervalues": {
+                "direction": 1.5708,
+                "scale": 14.0,
                 "speed": {
                   "user": "wave_speed",
                   "value": 1.0
                 },
-                "strength": 0.42
+                "strength": 0.075
               }
             }
           ],

@@ -1,7 +1,9 @@
+import CoreVideo
 import Foundation
 import KabeCore
 import KabeVideo
 import KabeWeb
+import Metal
 import XCTest
 @testable import KabeDesktop
 
@@ -79,5 +81,97 @@ final class VideoAndWebRendererOptimizationTests: XCTestCase {
         let bridge = WebWallpaperBridge()
         XCTAssertTrue(bridge.javaScriptSource.contains("__kabeSetTargetFPS"))
         XCTAssertTrue(bridge.javaScriptSource.contains("trackedAudioContexts"))
+    }
+
+    @MainActor
+    func testVideoDesktopRendererQuadFillsAndFitsWithoutCornerClippingOrSmearing() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal unavailable")
+        }
+        let srcW = 160, srcH = 90
+        let dstW = 160, dstH = 100
+
+        let srcDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: srcW, height: srcH, mipmapped: false
+        )
+        srcDesc.usage = [.shaderRead]
+        guard let srcTex = device.makeTexture(descriptor: srcDesc) else {
+            XCTFail("Failed to create source texture")
+            return
+        }
+        // Top half cyan (BGRA 220,180,40,255), bottom half magenta (BGRA 200,50,220,255)
+        var srcPixels = [UInt8](repeating: 0, count: srcW * srcH * 4)
+        for y in 0..<srcH {
+            let isTop = y < srcH / 2
+            for x in 0..<srcW {
+                let i = (y * srcW + x) * 4
+                srcPixels[i + 0] = isTop ? 220 : 200
+                srcPixels[i + 1] = isTop ? 180 : 50
+                srcPixels[i + 2] = isTop ? 40 : 220
+                srcPixels[i + 3] = 255
+            }
+        }
+        srcTex.replace(
+            region: MTLRegionMake2D(0, 0, srcW, srcH), mipmapLevel: 0,
+            withBytes: srcPixels, bytesPerRow: srcW * 4
+        )
+
+        var pixelBuffer: CVPixelBuffer?
+        CVPixelBufferCreate(kCFAllocatorDefault, srcW, srcH, kCVPixelFormatType_32BGRA, nil, &pixelBuffer)
+        let unwrappedBuffer = try XCTUnwrap(pixelBuffer)
+        let frame = VideoFrame(
+            pixelBuffer: unwrappedBuffer,
+            metalTexture: srcTex,
+            presentationTime: 0,
+            size: CGSize(width: srcW, height: srcH)
+        )
+
+        let dstDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: dstW, height: dstH, mipmapped: false
+        )
+        dstDesc.usage = [.renderTarget, .shaderRead]
+        dstDesc.storageMode = .shared
+        let dstTex = try XCTUnwrap(device.makeTexture(descriptor: dstDesc))
+
+        func readPixel(_ tex: any MTLTexture, x: Int, y: Int) -> (UInt8, UInt8, UInt8, UInt8) {
+            var p = [UInt8](repeating: 0, count: 4)
+            tex.getBytes(&p, bytesPerRow: 4, from: MTLRegionMake2D(x, y, 1, 1), mipmapLevel: 0)
+            return (p[0], p[1], p[2], p[3])
+        }
+
+        // 1. .fill mode: entire 16:10 viewport including all 4 corners must be video content (no bars, no clipping).
+        let fillRenderer = VideoDesktopRenderer(
+            frame: CGRect(x: 0, y: 0, width: dstW, height: dstH),
+            configuration: VideoPlaybackConfig(scalingMode: .fill)
+        )
+        defer { fillRenderer.teardown() }
+        XCTAssertTrue(fillRenderer.renderOffscreenForTesting(frame: frame, into: dstTex))
+        for (x, y) in [(0, 0), (dstW - 1, 0)] {
+            let p = readPixel(dstTex, x: x, y: y)
+            XCTAssertGreaterThan(p.1, 150, "Top corner (\(x),\(y)) should be cyan in .fill mode, got \(p)")
+        }
+        for (x, y) in [(0, dstH - 1), (dstW - 1, dstH - 1)] {
+            let p = readPixel(dstTex, x: x, y: y)
+            XCTAssertGreaterThan(p.2, 180, "Bottom corner (\(x),\(y)) should be magenta in .fill mode, got \(p)")
+        }
+
+        // 2. .fit mode: top/bottom bars are symmetric opaque black, and top-right video corner is NOT clipped.
+        let fitRenderer = VideoDesktopRenderer(
+            frame: CGRect(x: 0, y: 0, width: dstW, height: dstH),
+            configuration: VideoPlaybackConfig(scalingMode: .fit)
+        )
+        defer { fitRenderer.teardown() }
+        XCTAssertTrue(fitRenderer.renderOffscreenForTesting(frame: frame, into: dstTex))
+        // y=0 and y=99 are inside the 5px top/bottom letterbox bars -> must be black (no top edge smearing).
+        for (x, y) in [(10, 0), (dstW - 10, 0), (10, dstH - 1), (dstW - 10, dstH - 1)] {
+            let p = readPixel(dstTex, x: x, y: y)
+            XCTAssertEqual(p.0, 0, "Letterbox pixel (\(x),\(y)) should be black, got \(p)")
+            XCTAssertEqual(p.1, 0, "Letterbox pixel (\(x),\(y)) should be black, got \(p)")
+            XCTAssertEqual(p.2, 0, "Letterbox pixel (\(x),\(y)) should be black, got \(p)")
+            XCTAssertEqual(p.3, 255, "Letterbox pixel (\(x),\(y)) should be opaque, got \(p)")
+        }
+        // Inside the top-right corner of the letterboxed video (x=158, y=10) -> must be cyan, NOT triangle-clipped!
+        let topRightVideo = readPixel(dstTex, x: dstW - 2, y: 10)
+        XCTAssertGreaterThan(topRightVideo.1, 150, "Top-right video corner must not be clipped in .fit mode, got \(topRightVideo)")
     }
 }

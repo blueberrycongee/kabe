@@ -56,6 +56,52 @@ extension KabeSceneTests {
         #expect(try live != pixels(r))
     }
 
+    @Test func builtinWaterwavesRespectsOpacityMask() async throws {
+        // With a black opacity mask (mask=0), builtin waterwaves must produce zero distortion across frames.
+        let masked = try wallpaper(
+            [
+                [
+                    "id": 1, "image": "util/noise", "size": "64 64", "origin": "48 32 0",
+                    "effects": [
+                        [
+                            "file": "effects/waterwaves/effect.json",
+                            "passes": [[
+                                "constantshadervalues": ["scale": 30, "speed": 4, "strength": 0.25],
+                                "textures": [NSNull(), "util/black"]
+                            ]]
+                        ]
+                    ]
+                ]
+            ],
+            general: ["clearcolor": "0 0 0"])
+        let rMasked = try await headless(masked)
+        let frameA = try pixels(rMasked, dt: 0.2)
+        let frameB = try pixels(rMasked, dt: 0.7)
+        #expect(frameA == frameB)
+
+        // With a white opacity mask (mask=1), builtin waterwaves animates across frames.
+        let unmasked = try wallpaper(
+            [
+                [
+                    "id": 1, "image": "util/noise", "size": "64 64", "origin": "48 32 0",
+                    "effects": [
+                        [
+                            "file": "effects/waterwaves/effect.json",
+                            "passes": [[
+                                "constantshadervalues": ["scale": 30, "speed": 4, "strength": 0.25],
+                                "textures": [NSNull(), "util/white"]
+                            ]]
+                        ]
+                    ]
+                ]
+            ],
+            general: ["clearcolor": "0 0 0"])
+        let rUnmasked = try await headless(unmasked)
+        let uA = try pixels(rUnmasked, dt: 0.2)
+        let uB = try pixels(rUnmasked, dt: 0.7)
+        #expect(uA != uB)
+    }
+
     @Test func perspectiveNearClippingAndOrthographicFitCover() async throws {
         let vfs = try wallpaper(
             [["image": "util/white", "size": "2 2", "origin": "0 0 -4"]],

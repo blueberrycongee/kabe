@@ -1,22 +1,62 @@
 // Original single-pass approximations, licensed under the project's MIT license.
 // Each body operates on straight RGBA, normalized UVs, and source texel size.
 enum BuiltinEffect {
-    static let bodies = [
+    static let extraDeclarations: [String: String] = [
         "waterwaves": """
-        vec2 waves=vec2(sin(uv.y*34.0+t*2.1)+0.4*sin(uv.x*19.0-t),cos(uv.x*27.0+t*1.7));
-        c=tap(uv+waves*s*0.009);
+        uniform sampler2D g_Texture1; // {"material":"mask","mode":"opacitymask","default":"util/white"}
+        uniform float g_Scale; // {"material":"scale","default":40.0}
+        uniform float g_Direction; // {"material":"direction","default":0.0}
+        uniform float g_Perspective; // {"material":"perspective","default":0.0}
         """,
         "waterripple": """
-        float r=length(p); vec2 dir=p/max(r,0.001);
-        c=tap(uv+dir*sin(r*83.0-t*4.0)*exp(-r*3.0)*s*0.018);
+        uniform sampler2D g_Texture1; // {"material":"mask","mode":"opacitymask","default":"util/white"}
         """,
         "shake": """
-        vec2 jitter=vec2(kNoise(vec2(t*18.0,5)),kNoise(vec2(7,t*21.0)))-0.5;
-        c=tap(uv+jitter*s*0.04);
+        uniform sampler2D g_Texture1; // {"material":"flow","mode":"flowmask","default":"util/noflow"}
+        uniform sampler2D g_Texture3; // {"material":"mask","mode":"opacitymask","default":"util/white"}
         """,
         "foliage": """
+        uniform sampler2D g_Texture1; // {"material":"mask","mode":"opacitymask","default":"util/white"}
+        """,
+    ]
+
+    static let defaultTextures: [String: String] = [
+        "waterwaves": #"[null,"util/white"]"#,
+        "waterripple": #"[null,"util/white"]"#,
+        "shake": #"[null,"util/noflow","util/white","util/white"]"#,
+        "foliage": #"[null,"util/white"]"#,
+    ]
+
+    static let bodies = [
+        "waterwaves": """
+        vec2 maskUV=uv*(g_Texture1Resolution.zw/max(g_Texture1Resolution.xy,vec2(1.0)));
+        float mask=texSample2D(g_Texture1,maskUV).r;
+        vec2 dir=rotateVec2(vec2(0.0,-1.0),g_Direction);
+        float pos=abs(dot(p,dir));
+        float dist=t+dot(uv,dir)*(g_Scale+g_Perspective*pos);
+        vec2 offset=vec2(dir.y,-dir.x);
+        float amp=s*s+g_Perspective*pos;
+        c=tap(uv+sin(dist)*offset*amp*mask);
+        """,
+        "waterripple": """
+        vec2 maskUV=uv*(g_Texture1Resolution.zw/max(g_Texture1Resolution.xy,vec2(1.0)));
+        float mask=texSample2D(g_Texture1,maskUV).r;
+        float r=length(p); vec2 dir=p/max(r,0.001);
+        c=tap(uv+dir*sin(r*83.0-t*4.0)*exp(-r*3.0)*s*0.018*mask);
+        """,
+        "shake": """
+        vec2 flowUV=uv*(g_Texture1Resolution.zw/max(g_Texture1Resolution.xy,vec2(1.0)));
+        vec2 flow=(texSample2D(g_Texture1,flowUV).rg-vec2(0.498,0.498))*2.0;
+        vec2 maskUV=uv*(g_Texture3Resolution.zw/max(g_Texture3Resolution.xy,vec2(1.0)));
+        float mask=texSample2D(g_Texture3,maskUV).r;
+        vec2 delta=sin(t)*s*s*flow*mask;
+        c=tap(uv+delta);
+        """,
+        "foliage": """
+        vec2 maskUV=uv*(g_Texture1Resolution.zw/max(g_Texture1Resolution.xy,vec2(1.0)));
+        float mask=texSample2D(g_Texture1,maskUV).r;
         float stem=1.0-uv.y;
-        c=tap(uv+vec2(stem*stem*s*(sin(3.0*t+uv.y*5.0)*0.022+cos(5.0*t+uv.x*11.0)*0.006),0.0));
+        c=tap(uv+vec2(stem*stem*s*(sin(3.0*t+uv.y*5.0)*0.022+cos(5.0*t+uv.x*11.0)*0.006)*mask,0.0));
         """,
         "blur": """
         vec2 d=px*max(1.0,s*8.0);
