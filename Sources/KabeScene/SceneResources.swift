@@ -226,9 +226,23 @@ final class SceneResources {
         } else {
             let lower = name.lowercased()
             let fallback: String?
-            if lower.contains("shaft") || lower.contains("beam") || lower.contains("ray") {
-                fallback = "materials/particle/light_shafts.tex"
-            } else if lower.contains("halo") || lower.contains("glow") || lower.contains("flare") || lower.contains("orb") {
+            if lower.contains("shaft") || lower.contains("ray") || lower.contains("sunbeam") {
+                fallback = "materials/particle/light/light_shafts_6.tex"
+            } else if lower.contains("beam") || lower.contains("ribbon") || lower.contains("trail") || lower.contains("streak") {
+                fallback = "materials/particle/beam/beam_1.tex"
+            } else if lower.contains("debris") || lower.contains("ash") || lower.contains("flake") || lower.contains("cinder") {
+                fallback = "materials/particle/debris/debris1.tex"
+            } else if lower.contains("petal") || lower.contains("leaf") || lower.contains("leaves") || lower.contains("sakura") || lower.contains("blossom") {
+                fallback = "materials/particle/nature/rosepetals.tex"
+            } else if lower.contains("fog") || lower.contains("mist") || lower.contains("smoke") || lower.contains("vapor") {
+                fallback = lower.contains("3") ? "materials/particle/fog/fog3.tex" : "materials/particle/fog/fog1.tex"
+            } else if lower.contains("fire") || lower.contains("flame") || lower.contains("torch") {
+                fallback = "materials/particle/fire/fire1.tex"
+            } else if lower.contains("drop") || lower.contains("rain") || lower.contains("tear") {
+                fallback = "materials/particle/drop.tex"
+            } else if lower.contains("halo_2") || lower.contains("spark") || lower.contains("star") {
+                fallback = "materials/particle/halo_2.tex"
+            } else if lower.contains("halo") || lower.contains("glow") || lower.contains("flare") || lower.contains("orb") || lower.contains("bokeh") {
                 fallback = "materials/particle/halo.tex"
             } else if lower.contains("noflow") {
                 fallback = "materials/util/noflow.tex"

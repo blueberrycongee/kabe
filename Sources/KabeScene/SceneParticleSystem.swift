@@ -478,12 +478,13 @@ struct SceneParticleSystem {
                     instantaneousDone[i] = true
                 }
                 credits[i] += addition
-                if !credits[i].isFinite { credits[i] = Float(maxCount) }
-                var n = Int(min(Float(maxCount), credits[i].rounded(.down)))
+                let effectiveMax = min(100_000, max(1, Int((Float(maxCount) * max(1, instanceOverride.count)).rounded())))
+                if !credits[i].isFinite { credits[i] = Float(effectiveMax) }
+                var n = Int(min(Float(effectiveMax), credits[i].rounded(.down)))
                 credits[i] -= credits[i].rounded(.down)
                 if e.onePerFrame { n = min(n, 1) }
                 let center = centers[e.controlPoint] ?? .zero
-                let spawnCount = max(0, min(n, maxCount - particles.count))
+                let spawnCount = max(0, min(n, effectiveMax - particles.count))
                 if spawnCount > 0 {
                     particles.reserveCapacity(particles.count + spawnCount)
                     for _ in 0..<spawnCount {
@@ -534,7 +535,11 @@ struct SceneParticleSystem {
         return (frame.imageId, frame.uvTransform, nil, nil, 0)
     }
 
-    func batches(right: SIMD3<Float>, up: SIMD3<Float>, sequence: AnimatedTexture, world: simd_float4x4 = matrix_identity_float4x4) -> [Batch] {
+    func batches(
+        right: SIMD3<Float>, up: SIMD3<Float>, sequence: AnimatedTexture,
+        world: simd_float4x4 = matrix_identity_float4x4,
+        canvasCenter: SIMD2<Float> = SIMD2<Float>(960, 540)
+    ) -> [Batch] {
         guard !particles.isEmpty else { return [] }
         var output: [Batch] = []
         for renderer in compiledRenderers {
@@ -542,18 +547,19 @@ struct SceneParticleSystem {
             let baseRight = renderer.orientationWorldSpace ? right : SIMD3<Float>(1, 0, 0)
             let baseUp = renderer.orientationWorldSpace ? up : SIMD3<Float>(0, 1, 0)
             var ropeSamples: [(position: SIMD3<Float>, color: SIMD4<Float>, width: Float)] = []
-            func appendQuad(_ image: Int, _ transform: simd_float3x3,
-                            _ c0: SIMD3<Float>, _ c1: SIMD3<Float>, _ c2: SIMD3<Float>, _ c3: SIMD3<Float>,
-                            _ col0: SIMD4<Float>, _ col1: SIMD4<Float>, _ col2: SIMD4<Float>, _ col3: SIMD4<Float>) {
+            func appendQuadUV(_ image: Int, _ transform: simd_float3x3,
+                              _ c0: SIMD3<Float>, _ c1: SIMD3<Float>, _ c2: SIMD3<Float>, _ c3: SIMD3<Float>,
+                              _ col0: SIMD4<Float>, _ col1: SIMD4<Float>, _ col2: SIMD4<Float>, _ col3: SIMD4<Float>,
+                              v0: Float = 1, v1: Float = 0) {
                 if output.last?.image != image {
                     var b = Batch(image: image, vertices: [])
                     b.vertices.reserveCapacity(particles.count * 6)
                     output.append(b)
                 }
-                let t0 = transform * SIMD3<Float>(0, 1, 1)
-                let t1 = transform * SIMD3<Float>(1, 1, 1)
-                let t2 = transform * SIMD3<Float>(1, 0, 1)
-                let t3 = transform * SIMD3<Float>(0, 0, 1)
+                let t0 = transform * SIMD3<Float>(0, v0, 1)
+                let t1 = transform * SIMD3<Float>(1, v0, 1)
+                let t2 = transform * SIMD3<Float>(1, v1, 1)
+                let t3 = transform * SIMD3<Float>(0, v1, 1)
                 let idx = output.count - 1
                 output[idx].vertices.append(.init(position: c0, texCoord: [t0.x, t0.y], color: col0))
                 output[idx].vertices.append(.init(position: c1, texCoord: [t1.x, t1.y], color: col1))
@@ -562,6 +568,11 @@ struct SceneParticleSystem {
                 output[idx].vertices.append(.init(position: c2, texCoord: [t2.x, t2.y], color: col2))
                 output[idx].vertices.append(.init(position: c3, texCoord: [t3.x, t3.y], color: col3))
             }
+            func appendQuad(_ image: Int, _ transform: simd_float3x3,
+                            _ c0: SIMD3<Float>, _ c1: SIMD3<Float>, _ c2: SIMD3<Float>, _ c3: SIMD3<Float>,
+                            _ col0: SIMD4<Float>, _ col1: SIMD4<Float>, _ col2: SIMD4<Float>, _ col3: SIMD4<Float>) {
+                appendQuadUV(image, transform, c0, c1, c2, c3, col0, col1, col2, col3)
+            }
 
             func projectCorner(_ local: SIMD3<Float>) -> SIMD3<Float> {
                 guard perspective else { return local }
@@ -569,8 +580,7 @@ struct SceneParticleSystem {
                 let depth = 1000 - world4.z
                 guard depth > 10 else { return local }
                 let perspectiveScale = 1000 / depth
-                let center = SIMD2<Float>(960, 540)
-                let projected = center + (SIMD2<Float>(world4.x, world4.y) - center) * perspectiveScale
+                let projected = canvasCenter + (SIMD2<Float>(world4.x, world4.y) - canvasCenter) * perspectiveScale
                 let local4 = world.inverse * SIMD4(projected.x, projected.y, 0, 1)
                 return SIMD3(local4.x, local4.y, local4.z)
             }
@@ -635,32 +645,57 @@ struct SceneParticleSystem {
 
             if (mode == "rope" || mode == "ropetrail"), ropeSamples.count > 1 {
                 let first = frameFor(particles[0], sequence: sequence)
+                let segmentCount = ropeSamples.count - 1
+                let subdivisions = max(1, renderer.subdivision)
+                let totalSteps = Float(segmentCount * subdivisions)
+                let uvSpan = max(0.25, renderer.uvScale * max(0.5, sequenceMultiplier))
                 func point(_ i: Int) -> SIMD3<Float> { ropeSamples[min(ropeSamples.count - 1, max(0, i))].position }
                 func sample(_ i: Int) -> (position: SIMD3<Float>, color: SIMD4<Float>, width: Float) { ropeSamples[min(ropeSamples.count - 1, max(0, i))] }
-                for i in 0..<(ropeSamples.count - 1) {
-                    let subdivisions = max(1, renderer.subdivision)
-                    var leftEdge: SIMD3<Float>?, rightEdge: SIMD3<Float>?, leftColor = SIMD4<Float>.zero, rightColor = SIMD4<Float>.zero
-                    for s in 0...subdivisions {
+                var prevLeft: SIMD3<Float>?, prevRight: SIMD3<Float>?
+                var prevColor = SIMD4<Float>.zero
+                var prevV: Float = 0
+                var lastNormal = baseRight
+                for i in 0..<segmentCount {
+                    let p0 = point(i - 1), p1 = point(i), p2 = point(i + 1), p3 = point(i + 2)
+                    let a = sample(i), b = sample(i + 1)
+                    // Precompute Catmull-Rom polynomial coefficients once per segment.
+                    let k0: SIMD3<Float> = p1 * 2
+                    let k1: SIMD3<Float> = p2 - p0
+                    let k2: SIMD3<Float> = p0 * 2 - p1 * 5 + p2 * 4 - p3
+                    let k3: SIMD3<Float> = (p1 - p2) * 3 + p3 - p0
+                    let startSub = (i == 0) ? 0 : 1
+                    for s in startSub...subdivisions {
                         let u = Float(s) / Float(subdivisions)
-                        let p0 = point(i - 1), p1 = point(i), p2 = point(i + 1), p3 = point(i + 2)
                         let u2 = u * u, u3 = u2 * u
-                        let c0 = 2 * p1
-                        let c1 = (-p0 + p2) * u
-                        let c2 = (2 * p0 - 5 * p1 + 4 * p2 - p3) * u2
-                        let c3 = (-p0 + 3 * p1 - 3 * p2 + p3) * u3
-                        let position = (c0 + c1 + c2 + c3) * 0.5
-                        let a = sample(i), b = sample(i + 1)
-                        let color = a.color + (b.color - a.color) * u
-                        let width = a.width + (b.width - a.width) * u
-                        let tangentInput = point(i + 1) - point(max(0, i - 1))
-                        let tx = simd_dot(tangentInput, baseRight), ty = simd_dot(tangentInput, baseUp)
-                        let tangentLength = max(0.0001, hypot(tx, ty))
-                        let normal = baseRight * (-ty / tangentLength) + baseUp * (tx / tangentLength)
-                        let left = position - normal * width * 0.5, right = position + normal * width * 0.5
-                        if let l0 = leftEdge, let r0 = rightEdge {
-                            appendQuad(first.image, first.uv, l0, r0, right, left, leftColor, rightColor, color, color)
+                        let position: SIMD3<Float> = (k0 + k1 * u + k2 * u2 + k3 * u3) * 0.5
+                        // True analytical Catmull-Rom tangent for smooth, kink-free smoke ribbons.
+                        let tangent: SIMD3<Float> = (k1 + k2 * (2 * u) + k3 * (3 * u2)) * 0.5
+                        let tx = simd_dot(tangent, baseRight), ty = simd_dot(tangent, baseUp)
+                        let tangentLength = hypot(tx, ty)
+                        let normal: SIMD3<Float>
+                        if tangentLength > 0.001 {
+                            let invLen: Float = 1 / tangentLength
+                            let nx: Float = -ty * invLen
+                            let ny: Float = tx * invLen
+                            normal = baseRight * nx + baseUp * ny
+                            lastNormal = normal
+                        } else {
+                            normal = lastNormal
                         }
-                        leftEdge = left; rightEdge = right; leftColor = color; rightColor = color
+                        let globalFrac = (Float(i * subdivisions + s)) / max(1, totalSteps)
+                        // Soft end-cap fade so smoke plumes dissolve smoothly at both ends.
+                        let endFade = min(1, globalFrac / 0.12) * min(1, (1 - globalFrac) / 0.15)
+                        var color = a.color + (b.color - a.color) * u
+                        color.w *= endFade
+                        // In WPE rope shaders, particle size represents the spline half-width radius.
+                        let halfWidth = a.width + (b.width - a.width) * u
+                        let left = projectCorner(position - normal * halfWidth)
+                        let right = projectCorner(position + normal * halfWidth)
+                        let vCoord = globalFrac * uvSpan
+                        if let l0 = prevLeft, let r0 = prevRight {
+                            appendQuadUV(first.image, first.uv, l0, r0, right, left, prevColor, prevColor, color, color, v0: prevV, v1: vCoord)
+                        }
+                        prevLeft = left; prevRight = right; prevColor = color; prevV = vCoord
                     }
                 }
             }

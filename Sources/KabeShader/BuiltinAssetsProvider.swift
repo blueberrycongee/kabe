@@ -314,7 +314,11 @@ public struct BuiltinAssetsProvider: VFSMount, Sendable {
         void main() { gl_Position = ProjectVertex(g_ModelViewProjectionMatrix,a_Position); v_TexCoord=a_TexCoord; v_Color=a_Color; }
         """, """
         uniform sampler2D g_Texture0; varying vec2 v_TexCoord; varying vec4 v_Color;
-        void main() { gl_FragColor=texSample2D(g_Texture0,v_TexCoord)*v_Color; }
+        uniform float g_Overbright; // {"material":"ui_editor_properties_overbright","default":1.0}
+        void main() {
+            vec4 c = texSample2D(g_Texture0, v_TexCoord) * v_Color;
+            gl_FragColor = vec4(c.rgb * max(0.0, g_Overbright), c.a);
+        }
         """)
         shader("generic3d", meshVertex, """
         uniform sampler2D g_Texture0; varying vec2 v_TexCoord; varying vec3 v_Normal;
@@ -366,20 +370,31 @@ public struct BuiltinAssetsProvider: VFSMount, Sendable {
         let noiseTex = noiseTexture(size: 128)
         files["materials/util/noise.tex"] = noiseTex
         files["materials/util/clouds_256.tex"] = noiseTex
-        let softDot = softParticleTexture(size: 32)
-        let ribbonTex = beamRibbonTexture(width: 32, height: 32)
-        let haloTex = haloTexture(size: 64)
-        let shaftTex = lightShaftTexture(width: 64, height: 128)
+        let softDot = BuiltinParticleTextures.softParticleTexture()
+        let ribbonTex = BuiltinParticleTextures.beamSmokeRibbonTexture()
+        let debrisTex = BuiltinParticleTextures.debrisSpritesheet()
+        let petalsTex = BuiltinParticleTextures.petalsSpritesheet()
+        let fog1Tex = BuiltinParticleTextures.fogTexture(variant: 0)
+        let fog3Tex = BuiltinParticleTextures.fogTexture(variant: 1)
+        let fireTex = BuiltinParticleTextures.fireTexture()
+        let dropTex = BuiltinParticleTextures.raindropTexture()
+        let haloTex = BuiltinParticleTextures.haloTexture(sharpCore: false)
+        let haloSparkTex = BuiltinParticleTextures.haloTexture(sharpCore: true)
+        let shaftTex = BuiltinParticleTextures.lightShaftTexture()
         files["materials/particle/soft.tex"] = softDot
+        files["materials/particle/particle_soft.tex"] = softDot
+        files["materials/particle/circle.tex"] = softDot
         files["materials/particle/halo.tex"] = haloTex
+        files["materials/particle/halo_2.tex"] = haloSparkTex
+        files["materials/particle/beam/beam_1.tex"] = ribbonTex
+        files["materials/particle/debris/debris1.tex"] = debrisTex
+        files["materials/particle/nature/rosepetals.tex"] = petalsTex
+        files["materials/particle/fog/fog1.tex"] = fog1Tex
+        files["materials/particle/fog/fog3.tex"] = fog3Tex
+        files["materials/particle/smoke.tex"] = fog1Tex
+        files["materials/particle/fire/fire1.tex"] = fireTex
+        files["materials/particle/drop.tex"] = dropTex
         files["materials/particle/light_shafts.tex"] = shaftTex
-        for pTex in ["particle/beam/beam_1", "particle/debris/debris1", "particle/particle_soft", "particle/circle", "particle/smoke", "particle/halo_2"] {
-            if pTex.contains("beam") {
-                files["materials/\(pTex).tex"] = ribbonTex
-            } else {
-                files["materials/\(pTex).tex"] = pTex.contains("halo") ? haloTex : softDot
-            }
-        }
         files["materials/particle/light/light_shafts_6.tex"] = shaftTex
         return MemoryVFSMount(name: "kabe-builtin", files: files)
     }()
@@ -481,49 +496,6 @@ public struct BuiltinAssetsProvider: VFSMount, Sendable {
         return d
     }
 
-    private static func softParticleTexture(size: Int) -> Data {
-        var d = Data("TEXV0005\0TEXI0001\0".utf8)
-        func ints(_ a: [Int32]) { for n in a { withUnsafeBytes(of: n.littleEndian) { d.append(contentsOf: $0) } } }
-        let s = Int32(size)
-        ints([0, 2, s, s, s, s, 0])
-        d.append(contentsOf: "TEXB0001\0".utf8)
-        ints([1, 1, s, s, s * s * 4])
-        var pixels: [UInt8] = []
-        pixels.reserveCapacity(size * size * 4)
-        let half = Double(size - 1) * 0.5
-        for y in 0..<size {
-            for x in 0..<size {
-                let dx = (Double(x) - half) / half, dy = (Double(y) - half) / half
-                let r = min(1.0, (dx * dx + dy * dy).squareRoot())
-                let alpha = UInt8(max(0, min(255, Int(((1.0 - r) * (1.0 - r) * 255.0).rounded()))))
-                pixels.append(contentsOf: [255, 255, 255, alpha])
-            }
-        }
-        d.append(contentsOf: pixels)
-        return d
-    }
-
-    private static func beamRibbonTexture(width: Int, height: Int) -> Data {
-        var d = Data("TEXV0005\0TEXI0001\0".utf8)
-        func ints(_ a: [Int32]) { for n in a { withUnsafeBytes(of: n.littleEndian) { d.append(contentsOf: $0) } } }
-        let w = Int32(width), h = Int32(height)
-        ints([0, 2, w, h, w, h, 0])
-        d.append(contentsOf: "TEXB0001\0".utf8)
-        ints([1, 1, w, h, w * h * 4])
-        var pixels: [UInt8] = []
-        pixels.reserveCapacity(width * height * 4)
-        for _ in 0..<height {
-            for x in 0..<width {
-                let u = abs(Double(x) / Double(max(1, width - 1)) * 2.0 - 1.0)
-                let falloff = pow(max(0.0, 1.0 - u), 2.2)
-                let alpha = UInt8(max(0, min(255, Int((falloff * 255.0).rounded()))))
-                pixels.append(contentsOf: [255, 255, 255, alpha])
-            }
-        }
-        d.append(contentsOf: pixels)
-        return d
-    }
-
     private static func noiseTexture(size: Int) -> Data {
         var d = Data("TEXV0005\0TEXI0001\0".utf8)
         func ints(_ a: [Int32]) { for n in a { withUnsafeBytes(of: n.littleEndian) { d.append(contentsOf: $0) } } }
@@ -542,53 +514,6 @@ public struct BuiltinAssetsProvider: VFSMount, Sendable {
             state = state &* 6364136223846793005 &+ 1442695040888963407
             let b = UInt8((state >> 56) & 0xFF)
             pixels.append(contentsOf: [r, g, b, 255])
-        }
-        d.append(contentsOf: pixels)
-        return d
-    }
-
-    private static func haloTexture(size: Int) -> Data {
-        var d = Data("TEXV0005\0TEXI0001\0".utf8)
-        func ints(_ a: [Int32]) { for n in a { withUnsafeBytes(of: n.littleEndian) { d.append(contentsOf: $0) } } }
-        let s = Int32(size)
-        ints([0, 2, s, s, s, s, 0])
-        d.append(contentsOf: "TEXB0001\0".utf8)
-        ints([1, 1, s, s, s * s * 4])
-        var pixels: [UInt8] = []
-        pixels.reserveCapacity(size * size * 4)
-        let half = Double(size - 1) * 0.5
-        for y in 0..<size {
-            for x in 0..<size {
-                let dx = (Double(x) - half) / half, dy = (Double(y) - half) / half
-                let r = min(1.0, (dx * dx + dy * dy).squareRoot())
-                let core = exp(-r * r * 14.0) * 0.9
-                let aura = pow(max(0.0, 1.0 - r), 3.5) * 0.35
-                let a = UInt8(max(0, min(255, Int((min(1.0, core + aura) * 255.0).rounded()))))
-                pixels.append(contentsOf: [255, 255, 255, a])
-            }
-        }
-        d.append(contentsOf: pixels)
-        return d
-    }
-
-    private static func lightShaftTexture(width: Int, height: Int) -> Data {
-        var d = Data("TEXV0005\0TEXI0001\0".utf8)
-        func ints(_ a: [Int32]) { for n in a { withUnsafeBytes(of: n.littleEndian) { d.append(contentsOf: $0) } } }
-        let w = Int32(width), h = Int32(height)
-        ints([0, 2, w, h, w, h, 0])
-        d.append(contentsOf: "TEXB0001\0".utf8)
-        ints([1, 1, w, h, w * h * 4])
-        var pixels: [UInt8] = []
-        pixels.reserveCapacity(width * height * 4)
-        for y in 0..<height {
-            let v = Double(y) / Double(max(1, height - 1))
-            let vFade = sin(v * .pi)
-            for x in 0..<width {
-                let u = abs(Double(x) / Double(max(1, width - 1)) * 2.0 - 1.0)
-                let hFade = pow(max(0.0, 1.0 - u), 2.5)
-                let a = UInt8(max(0, min(255, Int((hFade * vFade * 255.0).rounded()))))
-                pixels.append(contentsOf: [255, 255, 255, a])
-            }
         }
         d.append(contentsOf: pixels)
         return d

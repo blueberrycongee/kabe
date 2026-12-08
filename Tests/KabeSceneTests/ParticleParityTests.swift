@@ -1,4 +1,5 @@
 import Foundation
+import KabeAssets
 import KabeShader
 import Metal
 import Testing
@@ -206,6 +207,29 @@ import simd
         #expect(system.count <= initialCount)
         system.advance(0.6, cursor: .zero, emitter: matrix_identity_float4x4)
         #expect(system.count == 0)
+    }
+
+    @Test func builtinParticleSpritesheetsAndOrganicTexturesParseCleanly() throws {
+        let builtin = BuiltinAssetsProvider()
+        for spritesheet in ["materials/particle/debris/debris1.tex", "materials/particle/nature/rosepetals.tex"] {
+            let tex = try TexParser.parse(try builtin.readData(spritesheet))
+            let anim = try #require(tex.animation)
+            #expect(anim.frames.count == 8)
+            #expect(anim.gifWidth == 64 && anim.gifHeight == 64)
+        }
+        for single in [
+            "materials/particle/fog/fog1.tex",
+            "materials/particle/fog/fog3.tex",
+            "materials/particle/fire/fire1.tex",
+            "materials/particle/beam/beam_1.tex",
+            "materials/particle/drop.tex",
+            "materials/particle/halo.tex",
+            "materials/particle/halo_2.tex",
+            "materials/particle/light/light_shafts_6.tex",
+        ] {
+            let tex = try TexParser.parse(try builtin.readData(single))
+            #expect(tex.textureWidth >= 32 && tex.textureHeight >= 64)
+        }
     }
 
 }

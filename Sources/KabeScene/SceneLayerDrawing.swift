@@ -204,7 +204,8 @@ extension SceneRenderer {
         if l.isPlaying { particles[l.id]!.advance(frame.dt, cursor: cursor, emitter: world, audio: frame.audio) }
         let sequence = try assets.sequence(pass.textures.first?.text ?? "util/white")
         if !pass.textures.isEmpty { pass.textures[0] = .null }
-        let batches = particles[l.id]!.batches(right: rightAxis, up: upAxis, sequence: sequence, world: world)
+        let batches = particles[l.id]!.batches(
+            right: rightAxis, up: upAxis, sequence: sequence, world: world, canvasCenter: camera.canvas * 0.5)
         for batch in batches {
             let image = sequence.sprite == nil ? sequence.sample(elapsed) : sequence.images[batch.image]
             try graph.draw(
@@ -312,7 +313,8 @@ extension SceneRenderer {
                 let childCursor = SIMD3(cursorLocal4.x, cursorLocal4.y, cursorLocal4.z)
                 if l.isPlaying { childParticles[key]!.advance(frame.dt, cursor: childCursor, emitter: childWorld, audio: frame.audio) }
                 if type == "eventdeath" { childParticles[key]!.emissionEnabled = false }
-                let childBatches = childParticles[key]!.batches(right: rightAxis, up: upAxis, sequence: childSeq, world: childWorld)
+                let childBatches = childParticles[key]!.batches(
+                    right: rightAxis, up: upAxis, sequence: childSeq, world: childWorld, canvasCenter: camera.canvas * 0.5)
                 for batch in childBatches {
                     let image = childSeq.sprite == nil ? childSeq.sample(elapsed) : childSeq.images[batch.image]
                     try graph.draw(
@@ -359,7 +361,8 @@ extension SceneRenderer {
         pass.override(l.bag.fields)
         let sequence = try assets.sequence(pass.textures.first?.text ?? "util/white")
         if !pass.textures.isEmpty { pass.textures[0] = .null }
-        let batches = particles[l.id]!.batches(right: rightAxis, up: upAxis, sequence: sequence, world: world)
+        let batches = particles[l.id]!.batches(
+            right: rightAxis, up: upAxis, sequence: sequence, world: world, canvasCenter: camera.canvas * 0.5)
         if batches.isEmpty {
             try graph.clear(source)
         } else {
