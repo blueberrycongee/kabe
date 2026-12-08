@@ -5,6 +5,11 @@ import KabeCore
 /// Forwards all wallpaper, property, and power commands over local Unix-socket IPC to the
 /// lightweight background Kabe desktop engine process so closing the Control Center window
 /// immediately terminates the UI process and returns 100% of SwiftUI/WKWebView RAM to macOS.
+private struct IPCBridgeError: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
 @MainActor
 public final class IPCWallpaperRuntimeBridge: WallpaperRuntimeBridge {
     private let client: KabeIPCClient
@@ -57,6 +62,7 @@ public final class IPCWallpaperRuntimeBridge: WallpaperRuntimeBridge {
             ),
             timeout: 30.0
         )
+        try Task.checkCancellation()
         switch response {
         case .ok:
             activeDisplayIDs.insert(displayID)
@@ -68,8 +74,10 @@ public final class IPCWallpaperRuntimeBridge: WallpaperRuntimeBridge {
             if !properties.isEmpty {
                 await updateUserProperties(properties, forWallpaper: item.id, onDisplay: displayID)
             }
+        case .cancelled:
+            throw CancellationError()
         case .error(let message):
-            throw KabeError.invalidFormat(message)
+            throw IPCBridgeError(message: message)
         case .pong:
             break
         }

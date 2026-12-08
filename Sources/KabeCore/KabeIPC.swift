@@ -217,6 +217,7 @@ public enum KabeIPCResponse: Codable, Sendable, Equatable {
     case ok
     case pong(pid: Int32)
     case snapshot(KabeIPCWallpaperSnapshot)
+    case cancelled
     case error(String)
 }
 

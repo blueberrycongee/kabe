@@ -687,9 +687,12 @@ public final class KabeAppState {
                     try Task.checkCancellation()
                     self.activeWallpapersByDisplay[screen.id] = ref
                     self.recordRecent(item.id)
+                    self.errorMessage = nil
                     self.statusMessage = "已应用「\(self.displayTitle(for: item))」"
                 } catch is CancellationError {} catch {
-                    self.errorMessage = "无法应用到 \(screen.name)：\(error.localizedDescription)"
+                    if !Task.isCancelled {
+                        self.errorMessage = "无法应用到 \(screen.name)：\(error.localizedDescription)"
+                    }
                 }
                 await self.refreshMetrics()
             }
@@ -925,6 +928,8 @@ public final class KabeAppState {
                     await scanLibrary()
                 }
                 return .snapshot(await makeIPCSnapshot())
+            } catch is CancellationError {
+                return .cancelled
             } catch {
                 return .error(error.localizedDescription)
             }
