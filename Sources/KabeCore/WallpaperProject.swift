@@ -676,6 +676,45 @@ public struct UserPropertySet: Codable, Sendable, Equatable {
         return localized
     }
 
+    /// Resolves all visible property keys and their dynamically evaluated localized labels in one
+    /// pass, sharing a single JSContext across JS-based Wallpaper Engine conditions for fast UI updates.
+    public func resolvedVisibleProperties(locale: String? = nil) -> [(key: String, text: String?)] {
+        let values = effectiveValues
+        let texts = localizedTextsMap(locale: locale)
+        var jsContext: JSContext?
+        var results: [(key: String, text: String?)] = []
+        results.reserveCapacity(orderedKeys.count)
+
+        for key in orderedKeys {
+            guard let definition = definitions[key] else { continue }
+            let baseText = texts[key]
+            guard let condition = definition.condition?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !condition.isEmpty else {
+                results.append((key: key, text: baseText))
+                continue
+            }
+            if !condition.contains("?"), !condition.contains(".text"),
+               let fast = UserPropertyConditionEvaluator.evaluateFast(condition, values: values) {
+                if fast {
+                    results.append((key: key, text: baseText))
+                }
+                continue
+            }
+            if jsContext == nil {
+                jsContext = UserPropertyConditionEvaluator.makeJavaScriptContext(values: values, texts: texts)
+            }
+            if let ctx = jsContext {
+                let evaluated = UserPropertyConditionEvaluator.evaluateInContext(
+                    ctx, condition: condition, key: key, originalText: baseText
+                )
+                if evaluated.visible {
+                    results.append((key: key, text: evaluated.updatedText ?? baseText))
+                }
+            }
+        }
+        return results
+    }
+
     private func localizedTextsMap(locale: String? = nil) -> [String: String] {
         var result: [String: String] = [:]
         result.reserveCapacity(definitions.count)
@@ -740,16 +779,21 @@ public enum UserPropertyConditionEvaluator {
         return evaluateJavaScriptCondition(trimmed, key: key, values: values, texts: texts)
     }
 
-    private static func evaluateJavaScriptCondition(
-        _ condition: String,
-        key: String?,
+    fileprivate static func evaluateFast(_ trimmed: String, values: [String: UserPropertyValue]) -> Bool? {
+        do {
+            let tokens = try ConditionLexer.lex(trimmed)
+            var parser = ConditionParser(tokens: tokens, values: values)
+            return try parser.parse()
+        } catch {
+            return nil
+        }
+    }
+
+    fileprivate static func makeJavaScriptContext(
         values: [String: UserPropertyValue],
         texts: [String: String]
-    ) -> (visible: Bool, updatedText: String?) {
-        guard let context = JSContext() else { return (false, nil) }
-        var didThrow = false
-        context.exceptionHandler = { _, _ in didThrow = true }
-
+    ) -> JSContext? {
+        guard let context = JSContext() else { return nil }
         var allKeys = Set(values.keys)
         allKeys.formUnion(texts.keys)
         for propKey in allKeys {
@@ -769,7 +813,17 @@ public enum UserPropertyConditionEvaluator {
             }
             context.setObject(entry, forKeyedSubscript: propKey as NSString)
         }
+        return context
+    }
 
+    fileprivate static func evaluateInContext(
+        _ context: JSContext,
+        condition: String,
+        key: String?,
+        originalText: String?
+    ) -> (visible: Bool, updatedText: String?) {
+        var didThrow = false
+        context.exceptionHandler = { _, _ in didThrow = true }
         guard let result = context.evaluateScript("(\(condition))"), !didThrow else {
             return (false, nil)
         }
@@ -777,11 +831,21 @@ public enum UserPropertyConditionEvaluator {
         var updatedText: String?
         if let key, let obj = context.objectForKeyedSubscript(key), !obj.isUndefined, !obj.isNull {
             let textValue = obj.forProperty("text")
-            if let textValue, textValue.isString, let str = textValue.toString(), str != texts[key] {
+            if let textValue, textValue.isString, let str = textValue.toString(), str != originalText {
                 updatedText = str
             }
         }
         return (visible, updatedText)
+    }
+
+    private static func evaluateJavaScriptCondition(
+        _ condition: String,
+        key: String?,
+        values: [String: UserPropertyValue],
+        texts: [String: String]
+    ) -> (visible: Bool, updatedText: String?) {
+        guard let context = makeJavaScriptContext(values: values, texts: texts) else { return (false, nil) }
+        return evaluateInContext(context, condition: condition, key: key, originalText: key.flatMap { texts[$0] })
     }
 }
 

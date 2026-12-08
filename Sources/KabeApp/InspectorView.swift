@@ -217,9 +217,10 @@ public struct InspectorView: View {
 
     private func filteredPropertyEntries(from propertySet: UserPropertySet) -> [CleanedPropertyEntry] {
         var rawEntries: [CleanedPropertyEntry] = []
-        for key in propertySet.visibleKeys {
+        for item in propertySet.resolvedVisibleProperties() {
+            let key = item.key
             guard let definition = propertySet.definitions[key] else { continue }
-            let rawLabel = propertySet.localizedText(for: key) ?? definition.text ?? key
+            let rawLabel = item.text ?? definition.text ?? key
             let cleanedLabel = KabeAppState.cleanPropertyLabel(rawLabel)
             let stringValue: String? = {
                 if case .string(let s)? = propertySet.value(for: key) { return s }

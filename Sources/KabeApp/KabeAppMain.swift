@@ -10,7 +10,8 @@ extension Notification.Name {
 public final class KabeAppDelegate: NSObject, NSApplicationDelegate {
     private static weak var appState: KabeAppState?
 
-    private var mainWindow: NSWindow?
+    private weak var mainWindow: NSWindow?
+    private var openMainWindowAction: (() -> Void)?
     private var mainWindowOpen = true
     private var mainWindowVisible = true
     private var didInstallWindowObservers = false
@@ -23,14 +24,34 @@ public final class KabeAppDelegate: NSObject, NSApplicationDelegate {
         self.appState = appState
     }
 
+    static func registerOpenMainWindow(_ action: @escaping @MainActor () -> Void) {
+        guard let delegate = NSApp.delegate as? KabeAppDelegate else { return }
+        delegate.openMainWindowAction = action
+    }
+
     static func refreshActivationPolicy() {
         guard let delegate = NSApp.delegate as? KabeAppDelegate else { return }
         delegate.updateActivationPolicy()
     }
 
     static func activateForMainWindowPresentation() {
-        NSApp.setActivationPolicy(.regular)
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+        NSRunningApplication.current.activate(options: [.activateAllWindows])
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    static func presentMainWindow(openAction: (@MainActor () -> Void)? = nil) {
+        guard let delegate = NSApp.delegate as? KabeAppDelegate else {
+            activateForMainWindowPresentation()
+            openAction?()
+            return
+        }
+        if let openAction {
+            delegate.openMainWindowAction = openAction
+        }
+        delegate.presentMainWindowInternal()
     }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
@@ -40,20 +61,63 @@ public final class KabeAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        Self.activateForMainWindowPresentation()
-        if hasVisibleWindows {
-            return true
-        }
-        if let mainWindow {
-            if mainWindow.isMiniaturized {
-                mainWindow.deminiaturize(nil)
-            }
-            mainWindow.makeKeyAndOrderFront(nil)
-            markMainWindowVisible(true, window: mainWindow)
-        } else {
-            NotificationCenter.default.post(name: .kabeOpenMainWindowRequested, object: nil)
-        }
+        // Desktop wallpaper windows are always visible NSWindows, so `hasVisibleWindows`
+        // is true even when the control-center window is closed. Always surface the main window.
+        presentMainWindowInternal()
         return false
+    }
+
+    private func presentMainWindowInternal() {
+        mainWindowOpen = true
+        Self.activateForMainWindowPresentation()
+
+        // Dismiss the MenuBarExtra popover if it is currently key so macOS doesn't swallow focus.
+        if let keyWindow = NSApp.keyWindow, !isMainWindowCandidate(keyWindow),
+           keyWindow.level != NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow))) {
+            keyWindow.orderOut(nil)
+        }
+
+        if let existing = resolveMainWindow(), existing.isVisible || existing.isMiniaturized {
+            if existing.isMiniaturized {
+                existing.deminiaturize(nil)
+            }
+            existing.makeKeyAndOrderFront(nil)
+            existing.orderFrontRegardless()
+            markMainWindowVisible(true, window: existing)
+            return
+        }
+
+        // Open via SwiftUI's OpenWindowAction after switching activationPolicy to .regular.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            Self.activateForMainWindowPresentation()
+            if let openAction = self.openMainWindowAction {
+                openAction()
+            } else {
+                NotificationCenter.default.post(name: .kabeOpenMainWindowRequested, object: nil)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                Self.activateForMainWindowPresentation()
+                if let win = self.resolveMainWindow() {
+                    if win.isMiniaturized { win.deminiaturize(nil) }
+                    win.makeKeyAndOrderFront(nil)
+                    win.orderFrontRegardless()
+                    self.markMainWindowVisible(true, window: win)
+                }
+            }
+        }
+    }
+
+    private func resolveMainWindow() -> NSWindow? {
+        if let mainWindow, NSApp.windows.contains(where: { $0 === mainWindow }) {
+            return mainWindow
+        }
+        if let found = NSApp.windows.first(where: { isMainWindowCandidate($0) }) {
+            mainWindow = found
+            return found
+        }
+        return nil
     }
 
     private func installWindowObservers() {
@@ -72,7 +136,9 @@ public final class KabeAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func handleWindowWillClose(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow, window === mainWindow else { return }
+        guard let window = notification.object as? NSWindow,
+              window === mainWindow || isMainWindowCandidate(window) else { return }
+        mainWindow = nil
         mainWindowOpen = false
         markMainWindowVisible(false)
     }
@@ -103,11 +169,10 @@ public final class KabeAppDelegate: NSObject, NSApplicationDelegate {
         if let identifier = window.identifier?.rawValue.lowercased(), identifier.contains("main") {
             return true
         }
-        return window.title == "Kabe" || window.title.isEmpty
+        return window.title == "Kabe"
     }
 
     private func captureMainWindow(_ window: NSWindow) {
-        window.isReleasedWhenClosed = false
         mainWindow = window
     }
 
@@ -144,7 +209,7 @@ public struct KabeApp: App {
     }
 
     public var body: some Scene {
-        WindowGroup("Kabe", id: "main") {
+        Window("Kabe", id: "main") {
             ControlCenterRootView(state: state)
                 .frame(minWidth: 960, minHeight: 620)
         }
@@ -252,6 +317,9 @@ private struct ControlCenterRootView: View {
         }
         .onAppear {
             state.setMainWindowVisible(true)
+            KabeAppDelegate.registerOpenMainWindow {
+                openWindow(id: "main")
+            }
         }
         .onDisappear {
             state.setMainWindowVisible(false)
@@ -590,8 +658,9 @@ private struct MenuBarPopoverView: View {
 
                 HStack {
                     Button {
-                        openWindow(id: "main")
-                        KabeAppDelegate.activateForMainWindowPresentation()
+                        KabeAppDelegate.presentMainWindow {
+                            openWindow(id: "main")
+                        }
                     } label: {
                         Label("打开主窗口", systemImage: "macwindow")
                     }
@@ -612,6 +681,9 @@ private struct MenuBarPopoverView: View {
         }
         .onAppear {
             state.setMenuBarPopoverVisible(true)
+            KabeAppDelegate.registerOpenMainWindow {
+                openWindow(id: "main")
+            }
         }
         .onDisappear {
             state.setMenuBarPopoverVisible(false)
