@@ -54,6 +54,16 @@ final class SceneTransientBufferPool: Sendable {
     func clear() { storage.withLock { $0.removeAll() } }
 }
 
+final class PersistentEffectTargetStore {
+    struct Key: Hashable {
+        let layerID: Int
+        let effectID: ObjectIdentifier
+        let name: String
+    }
+    var textures: [Key: any MTLTexture] = [:]
+    func clear() { textures.removeAll() }
+}
+
 final class SceneRenderGraph {
     let commands: any MTLCommandBuffer
     let gpu: SceneGPU
@@ -63,6 +73,7 @@ final class SceneRenderGraph {
     var globals: SceneFrameUniforms
     let onWarning: ((String, String) -> Void)?
     private let pool: SceneTargetPool
+    private let persistentTargets: PersistentEffectTargetStore
     private var free: SceneTargetPool.List
     private var used = Set<ObjectIdentifier>()
     private var videoFrames: [ObjectIdentifier: VideoFrame] = [:]
@@ -79,9 +90,11 @@ final class SceneRenderGraph {
         commands: any MTLCommandBuffer, gpu: SceneGPU, assets: SceneResources, pool: SceneTargetPool,
         width: Int, height: Int, colorFormat: MTLPixelFormat = .rgba16Float, globals: SceneFrameUniforms,
         bufferPool: SceneTransientBufferPool = SceneTransientBufferPool(),
+        persistentTargets: PersistentEffectTargetStore = PersistentEffectTargetStore(),
         onWarning: ((String, String) -> Void)? = nil
     ) {
         self.commands = commands; self.gpu = gpu; self.assets = assets; self.pool = pool
+        self.persistentTargets = persistentTargets
         self.width = width; self.height = height; self.colorFormat = colorFormat; self.globals = globals
         self.bufferPool = bufferPool; self.onWarning = onWarning
         free = pool.acquire(width: width, height: height)
@@ -108,8 +121,8 @@ final class SceneRenderGraph {
         let w = quarter ? max(1, width / 4) : width, h = quarter ? max(1, height / 4) : height
         return try take(width: w, height: h, depth: depth)
     }
-    func take(width w: Int, height h: Int, depth: Bool = false) throws -> any MTLTexture {
-        let format: MTLPixelFormat = depth ? .depth32Float : colorFormat
+    func take(width w: Int, height h: Int, format overrideFormat: MTLPixelFormat? = nil, depth: Bool = false) throws -> any MTLTexture {
+        let format: MTLPixelFormat = depth ? .depth32Float : (overrideFormat ?? colorFormat)
         if let i = free.firstIndex(where: { $0.width == w && $0.height == h && $0.pixelFormat == format }) {
             return free.remove(at: i)
         }
@@ -175,14 +188,16 @@ final class SceneRenderGraph {
         _ pass: ScenePass, to target: any MTLTexture, inputs: [Int: SceneTexture] = [:],
         vertices: (any MTLBuffer)? = nil, vertexValues: [KabeShaderVertex]? = nil,
         indices: (any MTLBuffer)? = nil, count: Int = 6,
-        transform: simd_float4x4? = nil, palette: (any MTLBuffer)? = nil, load: Bool = false,
+        transform: simd_float4x4? = nil, effectLayerTransform: simd_float4x4? = nil,
+        palette: (any MTLBuffer)? = nil, load: Bool = false,
         alpha: Bool = false, blendPreset: SceneGPU.BlendPreset? = nil, depth: (any MTLTexture)? = nil,
         preResolvedPipeline: SceneGPU.Pipeline? = nil
     ) throws {
         let slots = SceneTextureSlots(inputs)
         try drawSlots(
             pass, to: target, inputs: slots, vertices: vertices, vertexValues: vertexValues,
-            indices: indices, count: count, transform: transform, palette: palette, load: load,
+            indices: indices, count: count, transform: transform, effectLayerTransform: effectLayerTransform,
+            palette: palette, load: load,
             alpha: alpha, blendPreset: blendPreset, depth: depth, preResolvedPipeline: preResolvedPipeline)
     }
 
@@ -190,7 +205,8 @@ final class SceneRenderGraph {
         _ pass: ScenePass, to target: any MTLTexture, inputs: SceneTextureSlots,
         vertices: (any MTLBuffer)? = nil, vertexValues: [KabeShaderVertex]? = nil,
         indices: (any MTLBuffer)? = nil, count: Int = 6,
-        transform: simd_float4x4? = nil, palette: (any MTLBuffer)? = nil, load: Bool = false,
+        transform: simd_float4x4? = nil, effectLayerTransform: simd_float4x4? = nil,
+        palette: (any MTLBuffer)? = nil, load: Bool = false,
         alpha: Bool = false, blendPreset: SceneGPU.BlendPreset? = nil, depth: (any MTLTexture)? = nil,
         preResolvedPipeline: SceneGPU.Pipeline? = nil
     ) throws {
@@ -199,13 +215,15 @@ final class SceneRenderGraph {
             try vertexValues.withUnsafeBytes { bytes in
                 try drawEncoded(
                     pass, to: target, inputs: inputs, vertexBuffer: nil, vertexBytes: bytes, indices: indices,
-                    count: count, transform: transform, palette: palette, load: load, alpha: alpha,
+                    count: count, transform: transform, effectLayerTransform: effectLayerTransform,
+                    palette: palette, load: load, alpha: alpha,
                     blendPreset: blendPreset, depth: depth, preResolvedPipeline: preResolvedPipeline)
             }
         } else {
             try drawEncoded(
                 pass, to: target, inputs: inputs, vertexBuffer: vertices ?? gpu.clip, vertexBytes: nil,
-                indices: indices, count: count, transform: transform, palette: palette, load: load,
+                indices: indices, count: count, transform: transform, effectLayerTransform: effectLayerTransform,
+                palette: palette, load: load,
                 alpha: alpha, blendPreset: blendPreset, depth: depth, preResolvedPipeline: preResolvedPipeline)
         }
     }
@@ -214,7 +232,7 @@ final class SceneRenderGraph {
         _ pass: ScenePass, to target: any MTLTexture, inputs: SceneTextureSlots,
         vertexBuffer: (any MTLBuffer)?, vertexBytes: UnsafeRawBufferPointer?,
         indices: (any MTLBuffer)?, count: Int,
-        transform: simd_float4x4?, palette: (any MTLBuffer)?, load: Bool,
+        transform: simd_float4x4?, effectLayerTransform: simd_float4x4?, palette: (any MTLBuffer)?, load: Bool,
         alpha: Bool, blendPreset: SceneGPU.BlendPreset?, depth: (any MTLTexture)?,
         preResolvedPipeline: SceneGPU.Pipeline?
     ) throws {
@@ -262,7 +280,8 @@ final class SceneRenderGraph {
         try frameScratch.withUnsafeMutableBytes { buf in
             globals.write(
                 into: buf, textures: bindings, subset: pipeline.globalSubset,
-                transformOverride: transform, useIdentityViewProjection: transform == nil)
+                transformOverride: transform, useIdentityViewProjection: transform == nil,
+                effectLayerTransform: effectLayerTransform)
             try bindBuffer(buf.baseAddress!, frameSize, 1)
         }
         if pipeline.usesMaterialBuffer {
@@ -293,22 +312,57 @@ final class SceneRenderGraph {
     }
 
     /// Filter a single layer and return ownership of the final target. Passes never sample their own attachment.
-    func effects(_ layer: SceneLayer, source: any MTLTexture, background: any MTLTexture) throws -> any MTLTexture {
+    func effects(
+        _ layer: SceneLayer,
+        source: any MTLTexture,
+        background: any MTLTexture,
+        layerTransform: simd_float4x4? = nil
+    ) throws -> any MTLTexture {
         var current = source
         for effect in layer.effects where effect.visible && effect.alpha > 0 {
             let initial = current, partial = effect.alpha < 1
+            let effectID = ObjectIdentifier(effect)
             var named: [String: any MTLTexture] = [:]
             var targetSequenceInput: (any MTLTexture)?
             var retired: [ObjectIdentifier: any MTLTexture] = [:]
-            func retire(_ texture: any MTLTexture) { retired[ObjectIdentifier(texture)] = texture }
+            func isPersisted(_ texture: any MTLTexture) -> Bool {
+                let id = ObjectIdentifier(texture)
+                return persistentTargets.textures.values.contains { ObjectIdentifier($0) == id }
+            }
+            func retire(_ texture: any MTLTexture) {
+                guard !isPersisted(texture) else { return }
+                retired[ObjectIdentifier(texture)] = texture
+            }
             func sweepRetired(protecting protected: Set<ObjectIdentifier> = []) {
-                for (id, texture) in Array(retired) where texture !== current && !protected.contains(id) {
+                for (id, texture) in Array(retired)
+                where texture !== current && !protected.contains(id) && !isPersisted(texture) {
                     give(texture)
                     retired.removeValue(forKey: id)
                 }
             }
             do {
-                for var pass in try assets.effects(effect, layer: layer) {
+                let plan = try assets.effectPlan(effect, layer: layer)
+                let allTargets = Set(plan.passes.compactMap { pass -> String? in
+                    guard let t = pass.target, !t.isEmpty else { return nil }
+                    return t
+                })
+                var writtenBefore = Set<String>()
+                var feedbackTargets = Set<String>()
+                for pass in plan.passes {
+                    var passSlots = pass.bindings
+                    for (slot, name) in gpu.textureDefaults(for: pass.shader)
+                    where passSlots[slot] == nil && name.hasPrefix("_rt_") {
+                        passSlots[slot] = name
+                    }
+                    for (i, value) in pass.textures.enumerated() where passSlots[i] == nil {
+                        if let name = value.text, name.hasPrefix("_rt_") { passSlots[i] = name }
+                    }
+                    for name in passSlots.values where allTargets.contains(name) && !writtenBefore.contains(name) {
+                        feedbackTargets.insert(name)
+                    }
+                    if let t = pass.target, !t.isEmpty { writtenBefore.insert(t) }
+                }
+                for var pass in plan.passes {
                     let writesTarget = pass.target?.isEmpty == false
                     if writesTarget, targetSequenceInput == nil { targetSequenceInput = current }
                     let previous = targetSequenceInput ?? current
@@ -326,6 +380,23 @@ final class SceneRenderGraph {
                         let lower = name.lowercased()
                         if let t = named[name] {
                             texture = t
+                        } else if feedbackTargets.contains(name) {
+                            let spec = plan.fbos[name] ?? EffectFBOSpec()
+                            let dims = spec.resolvedSize(sourceWidth: source.width, sourceHeight: source.height)
+                            let fmt = spec.format ?? colorFormat
+                            let pKey = PersistentEffectTargetStore.Key(layerID: layer.id, effectID: effectID, name: name)
+                            if let existing = persistentTargets.textures[pKey],
+                               existing.width == dims.width, existing.height == dims.height, existing.pixelFormat == fmt {
+                                texture = existing
+                            } else {
+                                if let stale = persistentTargets.textures.removeValue(forKey: pKey) {
+                                    retire(stale)
+                                }
+                                let fresh = try take(width: dims.width, height: dims.height, format: fmt)
+                                try clear(fresh, MTLClearColorMake(0, 0, 0, 0))
+                                persistentTargets.textures[pKey] = fresh
+                                texture = fresh
+                            }
                         } else if lower == "previous" {
                             texture = previous
                         } else if lower == "original" || lower == "_rt_default" {
@@ -342,12 +413,21 @@ final class SceneRenderGraph {
                         inputs[slot] = SceneTexture(texture)
                         if pass.textures.indices.contains(slot) { pass.textures[slot] = .null }
                     }
-                    let next = try take(
-                        width: max(1, Int(Float(source.width) / pass.targetScale)),
-                        height: max(1, Int(Float(source.height) / pass.targetScale)))
-                    try draw(pass, to: next, inputs: inputs)
+                    let targetSpec = EffectFBOSpec(scale: pass.targetScale, fit: pass.targetFit, format: pass.targetFormat)
+                    let targetDims = targetSpec.resolvedSize(sourceWidth: source.width, sourceHeight: source.height)
+                    let next = try take(width: targetDims.width, height: targetDims.height, format: pass.targetFormat)
+                    try draw(pass, to: next, inputs: inputs, effectLayerTransform: layerTransform)
                     if let name = pass.target, !name.isEmpty {
-                        if let old = named.updateValue(next, forKey: name) { retire(old) }
+                        if feedbackTargets.contains(name) {
+                            let pKey = PersistentEffectTargetStore.Key(layerID: layer.id, effectID: effectID, name: name)
+                            let oldPersisted = persistentTargets.textures.updateValue(next, forKey: pKey)
+                            if let oldPersisted, oldPersisted !== next { retire(oldPersisted) }
+                            if let oldNamed = named.updateValue(next, forKey: name), oldNamed !== oldPersisted {
+                                retire(oldNamed)
+                            }
+                        } else if let old = named.updateValue(next, forKey: name) {
+                            retire(old)
+                        }
                     }
                     retire(current)
                     current = next

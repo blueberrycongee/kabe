@@ -143,7 +143,7 @@ final class SceneResources {
         let definitionBag: SceneBag
         let definitionRevision: UInt64
         let materialDependencies: [BagRevisionDependency]
-        let passes: [ScenePass]
+        let plan: EffectPassPlan
     }
     private var effectPassCache: [EffectPassCacheKey: EffectPassCacheEntry] = [:]
     private var vfsExistsCache: [String: Bool] = [:]
@@ -386,6 +386,51 @@ func buffer<T>(_ values: [T], _ device: any MTLDevice) throws -> any MTLBuffer {
     }
 }
 
+struct EffectFBOSpec: Equatable {
+    var scale: Float = 1
+    var fit: Int = 0
+    var format: MTLPixelFormat?
+
+    func resolvedSize(sourceWidth: Int, sourceHeight: Int) -> (width: Int, height: Int) {
+        if fit > 0 {
+            let longest = max(1, max(sourceWidth, sourceHeight))
+            let ratio = Float(fit) / Float(longest)
+            return (
+                width: max(1, Int((Float(sourceWidth) * ratio).rounded())),
+                height: max(1, Int((Float(sourceHeight) * ratio).rounded()))
+            )
+        }
+        let s = max(1, scale)
+        return (
+            width: max(1, Int(Float(sourceWidth) / s)),
+            height: max(1, Int(Float(sourceHeight) / s))
+        )
+    }
+
+    static func parseFormat(_ raw: String?) -> MTLPixelFormat? {
+        guard let lower = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !lower.isEmpty else {
+            return nil
+        }
+        switch lower {
+        case "rgba8888", "argb8888", "bgra8888", "rgba8":
+            return .rgba8Unorm
+        case "rgba16161616f", "rgba16f", "rgba16float":
+            return .rgba16Float
+        case "r8":
+            return .r8Unorm
+        case "rg88":
+            return .rg8Unorm
+        default:
+            return nil
+        }
+    }
+}
+
+struct EffectPassPlan: Equatable {
+    var passes: [ScenePass]
+    var fbos: [String: EffectFBOSpec]
+}
+
 struct ScenePass: Equatable {
     var shader: String
     var combos: [String: Int] = [:]
@@ -395,6 +440,8 @@ struct ScenePass: Equatable {
     var depthTest = true
     var target: String?
     var targetScale: Float = 1
+    var targetFit: Int = 0
+    var targetFormat: MTLPixelFormat?
     var bindings: [Int: String] = [:]
 
     mutating func override(_ f: SceneFields) {
@@ -500,6 +547,9 @@ extension SceneResources {
         return result
     }
     func effects(_ effect: SceneEffect, layer: SceneLayer) throws -> [ScenePass] {
+        try effectPlan(effect, layer: layer).passes
+    }
+    func effectPlan(_ effect: SceneEffect, layer: SceneLayer) throws -> EffectPassPlan {
         let file = effect.bag.get("file", "")
         let path = resolveFirstCached([file, "effects/\(file)/effect.json"], key: "eff:\(file)") ?? "effects/\(file)/effect.json"
         let definitionBag = try json(path, layer: layer, effect: effect)
@@ -508,11 +558,20 @@ extension SceneResources {
            cached.effectRevision == effect.bag.revision,
            cached.definitionRevision == cached.definitionBag.revision,
            cached.materialDependencies.allSatisfy({ $0.revision == $0.bag.revision }) {
-            return cached.passes
+            return cached.plan
         }
         let definition = definitionBag.fields
         let entries = definition.entries("passes")
         let overrides = effect.bag.fields.entries("passes")
+        var fboSpecs: [String: EffectFBOSpec] = [:]
+        for fbo in definition.entries("fbos") {
+            guard let name = fbo["name"]?.text, !name.isEmpty else { continue }
+            fboSpecs[name] = EffectFBOSpec(
+                scale: max(1, fbo.get("scale", Float(1))),
+                fit: max(0, fbo.get("fit", 0)),
+                format: EffectFBOSpec.parseFormat(fbo["format"]?.text)
+            )
+        }
         var result: [ScenePass] = []
         var materialBags: [ObjectIdentifier: SceneBag] = [:]
         for entry in entries {
@@ -525,21 +584,22 @@ extension SceneResources {
             for i in passes.indices {
                 passes[i].override(entry)
                 if overrides.indices.contains(result.count) { passes[i].override(overrides[result.count]) }
-                if let target = passes[i].target,
-                    let fbo = definition.entries("fbos").first(where: { $0["name"]?.text == target })
-                {
-                    passes[i].targetScale = max(1, fbo.get("scale", Float(1)))
+                if let target = passes[i].target, let spec = fboSpecs[target] {
+                    passes[i].targetScale = spec.scale
+                    passes[i].targetFit = spec.fit
+                    passes[i].targetFormat = spec.format
                 }
                 passes[i].constants.merge(effect.bag.fields) { _, new in new }
                 result.append(passes[i])
             }
         }
+        let plan = EffectPassPlan(passes: result, fbos: fboSpecs)
         effectPassCache[key] = EffectPassCacheEntry(
             effectRevision: effect.bag.revision,
             definitionBag: definitionBag,
             definitionRevision: definitionBag.revision,
             materialDependencies: materialBags.values.map { BagRevisionDependency(bag: $0, revision: $0.revision) },
-            passes: result)
-        return result
+            plan: plan)
+        return plan
     }
 }

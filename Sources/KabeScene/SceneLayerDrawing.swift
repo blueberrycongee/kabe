@@ -120,7 +120,7 @@ extension SceneRenderer {
             graph.give(surface); surface = next
         }
         if local {
-            surface = try graph.effects(l, source: surface, background: background)
+            surface = try graph.effects(l, source: surface, background: background, layerTransform: m)
             try graph.draw(.init(shader: "genericimage2"), to: source, inputs: [0: SceneTexture(surface)], transform: m)
             graph.give(surface)
         } else {

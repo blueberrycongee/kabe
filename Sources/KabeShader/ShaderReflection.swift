@@ -101,6 +101,7 @@ public enum ShaderABI: Sendable {
         for n in ["Time", "Daytime", "Frametime", "FrameTime"] { add("g_" + n, .float) }
         add("g_Screen", .vec3); add("g_TexelSize", .vec2); add("g_TexelSizeHalf", .vec2)
         add("g_PointerPosition", .vec2); add("g_PointerPositionLast", .vec2); add("g_ParallaxPosition", .vec2)
+        add("g_PointerState", .vec4)
         for i in 0..<10 {
             add("g_Texture\(i)Resolution", .vec4)
             add("g_Texture\(i)Rotation", .vec4)

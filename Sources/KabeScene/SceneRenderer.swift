@@ -23,6 +23,7 @@ import simd
     let gpu: SceneGPU
     private let pool = SceneTargetPool()
     private let bufferPool = SceneTransientBufferPool()
+    private let persistentEffectTargets = PersistentEffectTargetStore()
     var camera = SceneCamera()
     var frame = SceneFrameUniforms()
     var elapsed: Double = 0
@@ -38,6 +39,7 @@ import simd
     private var topologyRevision: UInt64 = 0
     private var leftDown = false
     private var pointerDirty = false
+    private var hasReceivedPointer = false
     private var hoveredLayerID: Int?
     private var pressedLayerID: Int?
     struct EvaluatedPuppetPose {
@@ -179,7 +181,15 @@ import simd
     /// Both axes are normalized; (0, 0) is the lower-left corner of the viewport.
     public func updatePointer(normalized: SIMD2<Float>, leftDown: Bool) {
         guard normalized.x.isFinite, normalized.y.isFinite else { return }
-        frame.pointer = simd_clamp(normalized, .zero, .one); self.leftDown = leftDown; pointerDirty = true
+        let clamped = simd_clamp(normalized, .zero, .one)
+        if !hasReceivedPointer {
+            frame.last = clamped
+            hasReceivedPointer = true
+        }
+        frame.pointer = clamped
+        frame.pointerState = SIMD4<Float>(clamped.x, 1 - clamped.y, leftDown ? 1 : 0, 0)
+        self.leftDown = leftDown
+        pointerDirty = true
     }
     public func updateAudioSpectrum(_ snapshot: AudioSpectrumSnapshot) {
         frame.audio = snapshot; bridge.engine?.updateAudioSpectrum(snapshot)
@@ -227,6 +237,7 @@ import simd
         childParticles.removeAll()
         texts.removeAll()
         directImageCache.removeAll()
+        persistentEffectTargets.clear()
         pool.clear()
         bufferPool.clear()
     }
@@ -305,6 +316,7 @@ import simd
         let graph = SceneRenderGraph(
             commands: commandBuffer, gpu: gpu, assets: assets, pool: pool, width: w, height: h,
             colorFormat: useHDR ? .rgba16Float : .rgba8Unorm, globals: frame, bufferPool: bufferPool,
+            persistentTargets: persistentEffectTargets,
             onWarning: { [bridge] key, message in bridge.recordWarning(key: key, message: message) })
         var dest = try graph.take()
         try graph.clear(dest, MTLClearColorMake(c.x, c.y, c.z, state.clearEnabled ? 1 : 0))

@@ -45,13 +45,14 @@ struct SceneTextureSlots {
 struct SceneFrameUniforms {
     var time: Float = 0, dt: Float = 0, daytime: Float = 0
     var screen = SIMD2<Float>.one, pointer = SIMD2<Float>(repeating: 0.5), last = SIMD2<Float>(repeating: 0.5)
+    var pointerState = SIMD4<Float>.zero
     var audio = AudioSpectrumSnapshot.silent
     var model = matrix_identity_float4x4, view = matrix_identity_float4x4, projection = matrix_identity_float4x4
 
     enum FieldKind {
         case model, modelInverse, normalModel, view, projection, viewProjection, mvp, mvpInverse
-        case effectModel, effectMvp, effectMvpInverse, layerModel
-        case time, dt, daytime, screen, texelSize, texelSizeHalf, pointer, last, parallax
+        case effectModel, effectMvp, effectMvpInverse, effectTextureMvp, effectTextureMvpInverse, layerModel
+        case time, dt, daytime, screen, texelSize, texelSizeHalf, pointer, last, parallax, pointerState
         case texResolution(Int), texRotation(Int), texTranslation(Int), texel(Int), mipMapInfo(Int)
         case audio(count: Int, left: Bool, size: Int)
     }
@@ -67,6 +68,8 @@ struct SceneFrameUniforms {
         let needsNormalModel: Bool
         let needsMVP: Bool
         let needsMVPInverse: Bool
+        let needsEffectTextureMVP: Bool
+        let needsEffectTextureMVPInverse: Bool
     }
 
     private static let compiledFieldsByName: [String: FieldSlot] = {
@@ -86,8 +89,10 @@ struct SceneFrameUniforms {
         case "g_ViewMatrix": kind = .view
         case "g_ProjectionMatrix": kind = .projection
         case "g_ViewProjectionMatrix": kind = .viewProjection
-        case "g_ModelViewProjectionMatrix", "g_EffectTextureProjectionMatrix": kind = .mvp
-        case "g_ModelViewProjectionMatrixInverse", "g_EffectTextureProjectionMatrixInverse": kind = .mvpInverse
+        case "g_ModelViewProjectionMatrix": kind = .mvp
+        case "g_ModelViewProjectionMatrixInverse": kind = .mvpInverse
+        case "g_EffectTextureProjectionMatrix": kind = .effectTextureMvp
+        case "g_EffectTextureProjectionMatrixInverse": kind = .effectTextureMvpInverse
         case "g_EffectModelMatrix": kind = .effectModel
         case "g_EffectModelViewProjectionMatrix": kind = .effectMvp
         case "g_EffectModelViewProjectionMatrixInverse": kind = .effectMvpInverse
@@ -101,6 +106,7 @@ struct SceneFrameUniforms {
         case "g_PointerPosition": kind = .pointer
         case "g_PointerPositionLast": kind = .last
         case "g_ParallaxPosition": kind = .parallax
+        case "g_PointerState": kind = .pointerState
         default:
             if f.name.hasPrefix("g_Texture"), let i = f.name.dropFirst(9).first?.wholeNumberValue {
                 if f.name.hasSuffix("Resolution") { kind = .texResolution(i) }
@@ -128,22 +134,28 @@ struct SceneFrameUniforms {
 
     private static func makeSubset(_ slots: [FieldSlot]) -> CompiledSubset {
         var needsModelInverse = false, needsNormalModel = false, needsMVP = false, needsMVPInverse = false
+        var needsEffectTextureMVP = false, needsEffectTextureMVPInverse = false
         for slot in slots {
             switch slot.kind {
             case .modelInverse: needsModelInverse = true
             case .normalModel: needsNormalModel = true
             case .mvp, .effectMvp: needsMVP = true
             case .mvpInverse, .effectMvpInverse: needsMVP = true; needsMVPInverse = true
+            case .effectTextureMvp: needsEffectTextureMVP = true
+            case .effectTextureMvpInverse: needsEffectTextureMVP = true; needsEffectTextureMVPInverse = true
             default: break
             }
         }
         return CompiledSubset(
             fields: slots, needsModelInverse: needsModelInverse, needsNormalModel: needsNormalModel,
-            needsMVP: needsMVP, needsMVPInverse: needsMVPInverse)
+            needsMVP: needsMVP, needsMVPInverse: needsMVPInverse,
+            needsEffectTextureMVP: needsEffectTextureMVP, needsEffectTextureMVPInverse: needsEffectTextureMVPInverse)
     }
 
     func write(into dst: UnsafeMutableRawBufferPointer, textures: [Int: SceneTexture]) {
-        write(into: dst, textures: SceneTextureSlots(textures), subset: Self.allFieldsSubset, transformOverride: nil, useIdentityViewProjection: false)
+        write(
+            into: dst, textures: SceneTextureSlots(textures), subset: Self.allFieldsSubset,
+            transformOverride: nil, useIdentityViewProjection: false, effectLayerTransform: nil)
     }
 
     func write(
@@ -151,7 +163,8 @@ struct SceneFrameUniforms {
         textures: SceneTextureSlots,
         subset: CompiledSubset,
         transformOverride: simd_float4x4?,
-        useIdentityViewProjection: Bool
+        useIdentityViewProjection: Bool,
+        effectLayerTransform: simd_float4x4? = nil
     ) {
         guard let base = dst.baseAddress else { return }
         let m: simd_float4x4
@@ -169,6 +182,17 @@ struct SceneFrameUniforms {
         let viewProjection = useIdentityViewProjection ? matrix_identity_float4x4 : (p * v)
         let mvp = subset.needsMVP ? (useIdentityViewProjection ? matrix_identity_float4x4 : (viewProjection * m)) : matrix_identity_float4x4
         let mvpInv = subset.needsMVPInverse ? mvp.inverse : matrix_identity_float4x4
+        let effectTexMVP: simd_float4x4
+        if subset.needsEffectTextureMVP {
+            if let effectLayerTransform {
+                effectTexMVP = (projection * view) * effectLayerTransform
+            } else {
+                effectTexMVP = useIdentityViewProjection ? matrix_identity_float4x4 : (viewProjection * m)
+            }
+        } else {
+            effectTexMVP = matrix_identity_float4x4
+        }
+        let effectTexMVPInv = subset.needsEffectTextureMVPInverse ? effectTexMVP.inverse : matrix_identity_float4x4
         let modelInv = subset.needsModelInverse ? m.inverse : matrix_identity_float4x4
         let normalModel: simd_float3x3
         if subset.needsNormalModel {
@@ -193,19 +217,22 @@ struct SceneFrameUniforms {
             case .viewProjection: put(viewProjection, at: slot.offset)
             case .mvp: put(mvp, at: slot.offset)
             case .mvpInverse: put(mvpInv, at: slot.offset)
-            case .effectModel: put(m, at: slot.offset)
+            case .effectModel: put(effectLayerTransform ?? m, at: slot.offset)
             case .effectMvp: put(mvp, at: slot.offset)
             case .effectMvpInverse: put(mvpInv, at: slot.offset)
-            case .layerModel: put(m, at: slot.offset)
+            case .effectTextureMvp: put(effectTexMVP, at: slot.offset)
+            case .effectTextureMvpInverse: put(effectTexMVPInv, at: slot.offset)
+            case .layerModel: put(effectLayerTransform ?? m, at: slot.offset)
             case .time: put(time, at: slot.offset)
             case .dt: put(dt, at: slot.offset)
             case .daytime: put(daytime, at: slot.offset)
             case .screen: put(SIMD3(screen, screen.x / max(screen.y, 0.00001)), at: slot.offset)
             case .texelSize: put(SIMD2(1 / screen.x, 1 / screen.y), at: slot.offset)
             case .texelSizeHalf: put(SIMD2(0.5 / screen.x, 0.5 / screen.y), at: slot.offset)
-            case .pointer: put(pointer, at: slot.offset)
-            case .last: put(last, at: slot.offset)
+            case .pointer: put(SIMD2<Float>(pointer.x, 1 - pointer.y), at: slot.offset)
+            case .last: put(SIMD2<Float>(last.x, 1 - last.y), at: slot.offset)
             case .parallax: put(SIMD2<Float>(repeating: 0.5), at: slot.offset)
+            case .pointerState: put(pointerState, at: slot.offset)
             case .texResolution(let i):
                 put(textures[i]?.resolution ?? .one, at: slot.offset)
             case .texRotation(let i):
