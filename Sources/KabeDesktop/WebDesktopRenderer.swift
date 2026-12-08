@@ -2,24 +2,38 @@ import AppKit
 import Foundation
 import KabeCore
 import KabeWeb
+import QuartzCore
 
 @MainActor
 public final class WebDesktopRenderer: DesktopSurfaceRenderer {
     public let engine: WebWallpaperEngine
+    private let telemetry: TelemetryCollector?
 
     public var view: NSView { engine.webView }
     public private(set) var targetFPS = 60
 
-    public init(engine: WebWallpaperEngine) {
+    public init(engine: WebWallpaperEngine, telemetry: TelemetryCollector? = nil) {
         self.engine = engine
+        self.telemetry = telemetry
+        if let telemetry {
+            engine.onFramesRendered = { frames, elapsedMs in
+                let now = CACurrentMediaTime()
+                let perFrameMs = elapsedMs / Double(max(1, frames))
+                let stepSeconds = (elapsedMs / 1000.0) / Double(max(1, frames))
+                for i in 0..<frames {
+                    let ts = now - stepSeconds * Double(frames - 1 - i)
+                    telemetry.recordFrame(durationMilliseconds: perFrameMs, timestamp: ts)
+                }
+            }
+        }
     }
 
-    public convenience init(frame: CGRect = .zero, vfs: any VirtualFileSystem) {
-        self.init(engine: WebWallpaperEngine(frame: frame, vfs: vfs))
+    public convenience init(frame: CGRect = .zero, vfs: any VirtualFileSystem, telemetry: TelemetryCollector? = nil) {
+        self.init(engine: WebWallpaperEngine(frame: frame, vfs: vfs), telemetry: telemetry)
     }
 
-    public convenience init(frame: CGRect = .zero, directoryURL: URL) throws {
-        self.init(engine: try WebWallpaperEngine(frame: frame, directoryURL: directoryURL))
+    public convenience init(frame: CGRect = .zero, directoryURL: URL, telemetry: TelemetryCollector? = nil) throws {
+        self.init(engine: try WebWallpaperEngine(frame: frame, directoryURL: directoryURL), telemetry: telemetry)
     }
 
     @discardableResult

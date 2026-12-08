@@ -582,8 +582,9 @@
     },
     applyGeneralProperties: function (properties) {
       if (!properties) { return; }
-      if (properties.fps && properties.fps.value !== undefined) {
-        var fps = Number(properties.fps.value);
+      if (properties.fps !== undefined) {
+        var rawFps = typeof properties.fps === 'object' && properties.fps !== null ? properties.fps.value : properties.fps;
+        var fps = Number(rawFps);
         state.fpsCap = Number.isFinite(fps) && fps > 0 ? fps : 0;
       }
     },

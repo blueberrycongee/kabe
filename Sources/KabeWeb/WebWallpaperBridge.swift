@@ -59,7 +59,9 @@ public struct WebWallpaperBridge: Sendable, Equatable {
         if let fps {
             merged["fps"] = .number(Double(max(0, fps)))
         }
-        let json = try wrappedPropertiesJSON(merged)
+        // Wallpaper Engine's applyGeneralProperties delivers unwrapped values (e.g. { fps: 30 }),
+        // unlike applyUserProperties which wraps each property in { value: ... }.
+        let json = try unwrappedPropertiesJSON(merged)
         return invocationScript(method: "applyGeneralProperties", payloadJSON: json)
     }
 
@@ -110,6 +112,16 @@ public struct WebWallpaperBridge: Sendable, Equatable {
         for key in properties.keys.sorted() {
             guard let value = properties[key] else { continue }
             object[key] = ["value": javaScriptValue(for: value)]
+        }
+        return try serializedJSON(object)
+    }
+
+    /// Converts general properties into Wallpaper Engine's unwrapped `{ key: value }` shape.
+    public static func unwrappedPropertiesJSON(_ properties: [String: UserPropertyValue]) throws -> String {
+        var object: [String: Any] = [:]
+        for key in properties.keys.sorted() {
+            guard let value = properties[key] else { continue }
+            object[key] = javaScriptValue(for: value)
         }
         return try serializedJSON(object)
     }
@@ -195,8 +207,13 @@ public struct WebWallpaperBridge: Sendable, Equatable {
 
             function applyGeneralProperties(properties) {
                 pendingGeneralProperties = properties || {};
-                if (pendingGeneralProperties.fps && typeof pendingGeneralProperties.fps.value === 'number' && window.__kabeSetTargetFPS) {
-                    window.__kabeSetTargetFPS(pendingGeneralProperties.fps.value);
+                var fpsValue = (typeof pendingGeneralProperties.fps === 'number')
+                    ? pendingGeneralProperties.fps
+                    : (pendingGeneralProperties.fps && typeof pendingGeneralProperties.fps.value === 'number'
+                        ? pendingGeneralProperties.fps.value
+                        : null);
+                if (fpsValue !== null && window.__kabeSetTargetFPS) {
+                    window.__kabeSetTargetFPS(fpsValue);
                 }
                 callPropertyListener('applyGeneralProperties', [pendingGeneralProperties]);
                 dispatchCustomEvent('kabe:generalproperties', pendingGeneralProperties);
@@ -326,6 +343,14 @@ public struct WebWallpaperBridge: Sendable, Equatable {
                 };
             };
 
+            if (typeof window.wallpaperRequestRandomFileForProperty !== 'function') {
+                window.wallpaperRequestRandomFileForProperty = function(propertyName, callback) {
+                    if (typeof callback === 'function') {
+                        try { callback(propertyName, ''); } catch (_) {}
+                    }
+                };
+            }
+
         \(media)
 
         \(rafHook)
@@ -400,6 +425,40 @@ public struct WebWallpaperBridge: Sendable, Equatable {
                 var rafPaused = false;
                 var targetFPS = 0;
                 var lastDispatchTime = 0;
+                var telemetryFrameCount = 0;
+                var telemetryWindowStart = performance.now();
+
+                function reportTelemetry(frames, elapsedMs) {
+                    if (!frames || frames <= 0 || !elapsedMs || elapsedMs <= 0) { return; }
+                    try {
+                        if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.kabeTelemetry) {
+                            window.webkit.messageHandlers.kabeTelemetry.postMessage({ frames: frames, elapsedMs: elapsedMs });
+                        }
+                    } catch (_) {}
+                }
+
+                function recordTelemetryFrame(timestamp) {
+                    var now = timestamp || performance.now();
+                    telemetryFrameCount += 1;
+                    var elapsed = now - telemetryWindowStart;
+                    if (elapsed >= 500) {
+                        var count = telemetryFrameCount;
+                        telemetryFrameCount = 0;
+                        telemetryWindowStart = now;
+                        reportTelemetry(count, elapsed);
+                    }
+                }
+
+                // Fallback 1 Hz sampler for setTimeout/CreateJS-driven web wallpapers that do not use requestAnimationFrame.
+                window.setInterval(function() {
+                    if (rafPaused || telemetryFrameCount > 0) { return; }
+                    if (window.createjs && window.createjs.Ticker && typeof window.createjs.Ticker.getMeasuredFPS === 'function') {
+                        var measured = Number(window.createjs.Ticker.getMeasuredFPS());
+                        if (isFinite(measured) && measured > 0.5) {
+                            reportTelemetry(Math.max(1, Math.round(measured)), 1000);
+                        }
+                    }
+                }, 1000);
 
                 function runCallback(id, timestamp) {
                     var callback = callbacks[id];
@@ -408,6 +467,7 @@ public struct WebWallpaperBridge: Sendable, Equatable {
                     delete timeoutIDs[id];
                     if (callback) {
                         lastDispatchTime = timestamp || performance.now();
+                        recordTelemetryFrame(lastDispatchTime);
                         callback(timestamp);
                     }
                 }

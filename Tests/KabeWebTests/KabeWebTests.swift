@@ -131,7 +131,7 @@ final class WebWallpaperBridgeTests: XCTestCase {
 
         let general = try WebWallpaperBridge.applyGeneralPropertiesScript(fps: 24)
         XCTAssertTrue(general.contains("applyGeneralProperties"))
-        XCTAssertTrue(general.contains("\"fps\":{\"value\":24}"))
+        XCTAssertTrue(general.contains("\"fps\":24"))
 
         XCTAssertTrue(WebWallpaperBridge.setPausedScript(true).contains("setPaused(true)"))
         let spectrum = WebWallpaperBridge.audioSpectrumScript(Array(repeating: 0.5, count: 128))
@@ -181,7 +181,7 @@ final class WebWallpaperEngineIntegrationTests: XCTestCase {
         )
 
         try engine.applyGeneralProperties(fps: 24)
-        try await waitForJavaScriptTrue(engine: engine, expression: "window.receivedGeneral && window.receivedGeneral.fps.value === 24")
+        try await waitForJavaScriptTrue(engine: engine, expression: "window.receivedGeneral && window.receivedGeneral.fps === 24")
 
         engine.pushAudioSpectrum(Array(repeating: 0.5, count: 128), timestamp: 0)
         try await waitForJavaScriptTrue(engine: engine, expression: "window.audioLengths.length === 1 && window.audioLengths[0] === 128")
@@ -217,6 +217,65 @@ final class WebWallpaperEngineIntegrationTests: XCTestCase {
         let mediaScript = WebWallpaperBridge.mediaListenerScript(kind: .status, payloadJSON: "{\"playing\":true}")
         engine.evaluate(mediaScript)
         try await waitForJavaScriptTrue(engine: engine, expression: "window.mediaStatus && window.mediaStatus.playing === true")
+    }
+
+    func testPropertiesDeliveredBeforeLoadFinishAreReplayedAfterNavigationCompletes() async throws {
+        let html = """
+        <!doctype html><html><head><meta charset="utf-8"></head><body>
+        <script>
+        window.appliedUser = null;
+        window.appliedGeneral = null;
+        window.wallpaperPropertyListener = {
+            applyUserProperties: function(properties) { window.appliedUser = properties; },
+            applyGeneralProperties: function(properties) { window.appliedGeneral = properties; }
+        };
+        </script>
+        </body></html>
+        """
+        let vfs = CompositeVFS(mounts: [MemoryVFSMount(files: ["index.html": Data(html.utf8)])])
+        let engine = WebWallpaperEngine(frame: CGRect(x: 0, y: 0, width: 640, height: 360), vfs: vfs)
+        defer { engine.teardown() }
+
+        // Simulate DesktopWallpaperCoordinator.install calling updateUserProperties & applyGeneralProperties
+        // synchronously before WKWebView finishes loading kabe-local://wallpaper/index.html.
+        _ = try engine.load()
+        try engine.updateUserProperties(["clock_enable": .bool(true), "speed": .number(1.5)])
+        try engine.applyGeneralProperties(fps: 30)
+
+        try await engine.waitForLoad(timeout: 10)
+        try await waitForJavaScriptTrue(
+            engine: engine,
+            expression: "window.appliedUser && window.appliedUser.clock_enable.value === true && window.appliedUser.speed.value === 1.5 && window.appliedGeneral && window.appliedGeneral.fps === 30"
+        )
+    }
+
+    func testRealWorkshopModuleVisualizerInitializesWithoutErrorsWhenEnabled() async throws {
+        let dir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Kabe/Workshops/1081733658", isDirectory: true)
+        guard FileManager.default.fileExists(atPath: dir.appendingPathComponent("project.json").path) else {
+            throw XCTSkip("Workshop 1081733658 not present locally")
+        }
+        let project = try WallpaperProject(contentsOf: dir.appendingPathComponent("project.json"))
+        let propertySet = UserPropertySet(project: project)
+        XCTAssertTrue(propertySet.visibleKeys.contains("clock_enable"), "Top-level module toggles must be visible")
+        XCTAssertTrue(propertySet.visibleKeys.contains("visual_bar_enabled"), "Top-level visualizer toggle must be visible")
+
+        let engine = try WebWallpaperEngine(frame: CGRect(x: 0, y: 0, width: 1280, height: 720), directoryURL: dir)
+        defer { engine.teardown() }
+
+        var props = propertySet.effectiveValues
+        props["clock_enable"] = .bool(true)
+        props["visual_bar_enabled"] = .bool(true)
+
+        _ = try engine.loadWallpaper(project: project)
+        try engine.updateUserProperties(props)
+        try engine.applyGeneralProperties(fps: 30)
+        try await engine.waitForLoad(timeout: 10)
+
+        try await waitForJavaScriptTrue(
+            engine: engine,
+            expression: "document.getElementById('warning') === null && document.body.style.backgroundColor === 'black' && Number.isFinite(createjs.Ticker.getFPS()) && Math.round(createjs.Ticker.getFPS()) === 30 && !!WALLPAPER.clock_digital && !!WALLPAPER.visual_bar"
+        )
     }
 
     private func waitForJavaScriptTrue(engine: WebWallpaperEngine, expression: String) async throws {

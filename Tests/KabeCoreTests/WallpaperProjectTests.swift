@@ -146,6 +146,39 @@ final class WallpaperProjectTests: XCTestCase {
         XCTAssertTrue(UserPropertyConditionEvaluator.evaluate("truthyString.value == true", values: values))
     }
 
+    func testJavaScriptTernaryAndTextMutationConditions() {
+        let toggleCondition =
+            "clock_enable.value ? clock_enable.text = clock_enable.text.replace('Disabled','Enabled') : clock_enable.text = clock_enable.text.replace('Enabled','Disabled')"
+        let childCondition =
+            "background_enable.value && !(background_type.value == 1) ? background_effect.value ? background_effect.text = background_effect.text.replace('Disabled','Enabled') : background_effect.text = background_effect.text.replace('Enabled','Disabled') : false"
+
+        let texts = [
+            "clock_enable": "Clock : Disabled",
+            "background_effect": "Effects : Disabled",
+        ]
+        let offValues: [String: UserPropertyValue] = [
+            "clock_enable": .bool(false),
+            "background_enable": .bool(false),
+            "background_type": .number(2),
+            "background_effect": .bool(false),
+        ]
+        XCTAssertTrue(UserPropertyConditionEvaluator.evaluate(toggleCondition, values: offValues, texts: texts))
+        XCTAssertFalse(UserPropertyConditionEvaluator.evaluate(childCondition, values: offValues, texts: texts))
+
+        let onValues: [String: UserPropertyValue] = [
+            "clock_enable": .bool(true),
+            "background_enable": .bool(true),
+            "background_type": .number(2),
+            "background_effect": .bool(true),
+        ]
+        let evaluated = UserPropertyConditionEvaluator.evaluateWithText(
+            toggleCondition, key: "clock_enable", values: onValues, texts: texts
+        )
+        XCTAssertTrue(evaluated.visible)
+        XCTAssertEqual(evaluated.updatedText, "Clock : Enabled")
+        XCTAssertTrue(UserPropertyConditionEvaluator.evaluate(childCondition, values: onValues, texts: texts))
+    }
+
     static let completeProjectJSON = #"""
     {
       "title": "Complete Test Wallpaper",

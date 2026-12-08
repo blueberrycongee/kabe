@@ -1,4 +1,5 @@
 import Foundation
+import JavaScriptCore
 
 public enum UserPropertyType: String, Codable, Sendable, Equatable {
     case slider
@@ -647,12 +648,43 @@ public struct UserPropertySet: Codable, Sendable, Equatable {
         guard let condition = definition.condition?.trimmingCharacters(in: .whitespacesAndNewlines), !condition.isEmpty else {
             return true
         }
-        return UserPropertyConditionEvaluator.evaluate(condition, values: effectiveValues)
+        return UserPropertyConditionEvaluator.evaluate(
+            condition,
+            values: effectiveValues,
+            texts: localizedTextsMap()
+        )
     }
 
     public func localizedText(for key: String, locale: String? = nil) -> String? {
-        guard let canonicalKey = canonicalKey(for: key), let text = definitions[canonicalKey]?.text else { return nil }
-        return localizedString(text, locale: locale)
+        guard let canonicalKey = canonicalKey(for: key), let definition = definitions[canonicalKey], let text = definition.text else {
+            return nil
+        }
+        let localized = localizedString(text, locale: locale)
+        if let condition = definition.condition?.trimmingCharacters(in: .whitespacesAndNewlines),
+           condition.contains(".text") {
+            let texts = localizedTextsMap(locale: locale)
+            let evaluated = UserPropertyConditionEvaluator.evaluateWithText(
+                condition,
+                key: canonicalKey,
+                values: effectiveValues,
+                texts: texts
+            )
+            if let updated = evaluated.updatedText, !updated.isEmpty {
+                return updated
+            }
+        }
+        return localized
+    }
+
+    private func localizedTextsMap(locale: String? = nil) -> [String: String] {
+        var result: [String: String] = [:]
+        result.reserveCapacity(definitions.count)
+        for (key, def) in definitions {
+            if let raw = def.text {
+                result[key] = localizedString(raw, locale: locale)
+            }
+        }
+        return result
     }
 
     public func localizedOptionLabel(for option: UserPropertyOption, locale: String? = nil) -> String {
@@ -679,16 +711,77 @@ public struct UserPropertySet: Codable, Sendable, Equatable {
 }
 
 public enum UserPropertyConditionEvaluator {
-    public static func evaluate(_ condition: String, values: [String: UserPropertyValue]) -> Bool {
+    public static func evaluate(
+        _ condition: String,
+        values: [String: UserPropertyValue],
+        texts: [String: String] = [:]
+    ) -> Bool {
+        evaluateWithText(condition, key: nil, values: values, texts: texts).visible
+    }
+
+    public static func evaluateWithText(
+        _ condition: String,
+        key: String?,
+        values: [String: UserPropertyValue],
+        texts: [String: String] = [:]
+    ) -> (visible: Bool, updatedText: String?) {
         let trimmed = condition.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return true }
-        do {
-            let tokens = try ConditionLexer.lex(trimmed)
-            var parser = ConditionParser(tokens: tokens, values: values)
-            return try parser.parse()
-        } catch {
-            return false
+        guard !trimmed.isEmpty else { return (true, nil) }
+        if !trimmed.contains("?"), !trimmed.contains(".text") {
+            do {
+                let tokens = try ConditionLexer.lex(trimmed)
+                var parser = ConditionParser(tokens: tokens, values: values)
+                return (try parser.parse(), nil)
+            } catch {
+                // Fall through to JavaScriptCore for valid Wallpaper Engine JS conditions
+                // (e.g., ternary expressions or string method checks).
+            }
         }
+        return evaluateJavaScriptCondition(trimmed, key: key, values: values, texts: texts)
+    }
+
+    private static func evaluateJavaScriptCondition(
+        _ condition: String,
+        key: String?,
+        values: [String: UserPropertyValue],
+        texts: [String: String]
+    ) -> (visible: Bool, updatedText: String?) {
+        guard let context = JSContext() else { return (false, nil) }
+        var didThrow = false
+        context.exceptionHandler = { _, _ in didThrow = true }
+
+        var allKeys = Set(values.keys)
+        allKeys.formUnion(texts.keys)
+        for propKey in allKeys {
+            var entry: [String: Any] = ["text": texts[propKey] ?? ""]
+            if let value = values[propKey] {
+                switch value {
+                case .bool(let b): entry["value"] = b
+                case .number(let n): entry["value"] = n
+                case .string(let s): entry["value"] = s
+                case .color(let r, let g, let b):
+                    entry["value"] = [
+                        UserPropertyValueCoercion.formatNumber(r),
+                        UserPropertyValueCoercion.formatNumber(g),
+                        UserPropertyValueCoercion.formatNumber(b),
+                    ].joined(separator: " ")
+                }
+            }
+            context.setObject(entry, forKeyedSubscript: propKey as NSString)
+        }
+
+        guard let result = context.evaluateScript("(\(condition))"), !didThrow else {
+            return (false, nil)
+        }
+        let visible = result.toBool()
+        var updatedText: String?
+        if let key, let obj = context.objectForKeyedSubscript(key), !obj.isUndefined, !obj.isNull {
+            let textValue = obj.forProperty("text")
+            if let textValue, textValue.isString, let str = textValue.toString(), str != texts[key] {
+                updatedText = str
+            }
+        }
+        return (visible, updatedText)
     }
 }
 

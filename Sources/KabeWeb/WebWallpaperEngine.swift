@@ -36,6 +36,15 @@ public final class WebWallpaperEngine: NSObject {
     private var lastPointerPoint: CGPoint?
     private var pointerLeftDown = false
 
+    private var storedUserProperties: [String: UserPropertyValue] = [:]
+    private var hasStoredUserProperties = false
+    private var storedGeneralFPS: Int?
+    private var storedGeneralProperties: [String: UserPropertyValue] = [:]
+    private var hasStoredGeneralProperties = false
+    private var telemetryHandler: WeakScriptMessageHandler?
+
+    public var onFramesRendered: (@MainActor (Int, Double) -> Void)?
+
     public private(set) var audioPushCountForTesting: Int = 0
     public private(set) var pointerMovePushCountForTesting: Int = 0
 
@@ -50,6 +59,7 @@ public final class WebWallpaperEngine: NSObject {
         let configuration = configuration ?? WKWebViewConfiguration()
         self.webView = Self.makeWebView(frame: frame, configuration: configuration, schemeHandler: schemeHandler, bridge: bridge)
         super.init()
+        installTelemetryHandler()
         webView.navigationDelegate = self
     }
 
@@ -78,7 +88,15 @@ public final class WebWallpaperEngine: NSObject {
         let configuration = configuration ?? WKWebViewConfiguration()
         self.webView = Self.makeWebView(frame: frame, configuration: configuration, schemeHandler: schemeHandler, bridge: bridge)
         super.init()
+        installTelemetryHandler()
         webView.navigationDelegate = self
+    }
+
+    private func installTelemetryHandler() {
+        let handler = WeakScriptMessageHandler(target: self)
+        telemetryHandler = handler
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "kabeTelemetry")
+        webView.configuration.userContentController.add(handler, name: "kabeTelemetry")
     }
 
     private static func makeWebView(
@@ -96,8 +114,8 @@ public final class WebWallpaperEngine: NSObject {
         // no longer exposed in the Swift SDK overlay; use key-value coding for the documented legacy key.
         webView.setValue(false, forKey: "drawsBackground")
         webView.wantsLayer = true
-        webView.layer?.backgroundColor = NSColor.clear.cgColor
-        webView.layer?.isOpaque = false
+        webView.layer?.backgroundColor = NSColor.black.cgColor
+        webView.layer?.isOpaque = true
         return webView
     }
 
@@ -157,12 +175,21 @@ public final class WebWallpaperEngine: NSObject {
 
     public func updateUserProperties(_ properties: [String: UserPropertyValue]) throws {
         guard !isTornDown else { return }
-        evaluate(try WebWallpaperBridge.applyUserPropertiesScript(properties))
+        storedUserProperties.merge(properties) { _, new in new }
+        hasStoredUserProperties = true
+        if loadingState == .loaded {
+            evaluate(try WebWallpaperBridge.applyUserPropertiesScript(properties))
+        }
     }
 
     public func applyGeneralProperties(fps: Int? = nil, properties: [String: UserPropertyValue] = [:]) throws {
         guard !isTornDown else { return }
-        evaluate(try WebWallpaperBridge.applyGeneralPropertiesScript(fps: fps, properties: properties))
+        if let fps { storedGeneralFPS = fps }
+        storedGeneralProperties.merge(properties) { _, new in new }
+        hasStoredGeneralProperties = true
+        if loadingState == .loaded {
+            evaluate(try WebWallpaperBridge.applyGeneralPropertiesScript(fps: fps, properties: properties))
+        }
     }
 
     /// Pushes Wallpaper Engine's 128-bin format: left 64 followed by right 64.
@@ -247,13 +274,17 @@ public final class WebWallpaperEngine: NSObject {
             lastAudioPushTimestamp = nil
             webView.pauseAllMediaPlayback()
         }
-        evaluate(WebWallpaperBridge.setPausedScript(paused))
+        if loadingState == .loaded {
+            evaluate(WebWallpaperBridge.setPausedScript(paused))
+        }
     }
 
     public func setMuted(_ muted: Bool) {
         guard !isTornDown else { return }
         isMuted = muted
-        evaluate(WebWallpaperBridge.setMutedScript(muted))
+        if loadingState == .loaded {
+            evaluate(WebWallpaperBridge.setMutedScript(muted))
+        }
     }
 
     /// Evaluates a script and intentionally ignores ordinary cancellation errors. Bridge errors
@@ -280,15 +311,53 @@ public final class WebWallpaperEngine: NSObject {
         webView.loadHTMLString("", baseURL: nil)
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "kabeTelemetry")
         webView.configuration.userContentController.removeAllUserScripts()
+        telemetryHandler = nil
+        onFramesRendered = nil
         webView.removeFromSuperview()
         webView.loadHTMLString("", baseURL: nil)
+    }
+
+    private func replayStateAfterLoad() {
+        guard !isTornDown else { return }
+        if hasStoredUserProperties, let script = try? WebWallpaperBridge.applyUserPropertiesScript(storedUserProperties) {
+            evaluate(script)
+        }
+        if hasStoredGeneralProperties,
+           let script = try? WebWallpaperBridge.applyGeneralPropertiesScript(fps: storedGeneralFPS, properties: storedGeneralProperties) {
+            evaluate(script)
+        }
+        if isMuted {
+            evaluate(WebWallpaperBridge.setMutedScript(true))
+        }
+        evaluate(WebWallpaperBridge.setPausedScript(isPaused))
+    }
+}
+
+private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var target: WebWallpaperEngine?
+
+    init(target: WebWallpaperEngine) {
+        self.target = target
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == "kabeTelemetry",
+              let dict = message.body as? [String: Any],
+              let frames = dict["frames"] as? NSNumber,
+              let elapsedMs = dict["elapsedMs"] as? NSNumber,
+              frames.intValue > 0, elapsedMs.doubleValue > 0 else {
+            return
+        }
+        target?.onFramesRendered?(frames.intValue, elapsedMs.doubleValue)
     }
 }
 
 extension WebWallpaperEngine: WKNavigationDelegate {
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         loadingState = .loaded
+        replayStateAfterLoad()
     }
 
     public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) {

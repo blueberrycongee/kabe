@@ -21,6 +21,7 @@ public struct DefaultDesktopSurfaceRendererProvider: DesktopWallpaperRendererPro
     public var ffmpegPath: String?
     private let configStore: KabeConfigStore?
     private let assetsPath: URL?
+    private let telemetryCollector: TelemetryCollector
 
     public init(
         sceneFactory: SceneSurfaceRendererFactory? = nil, ffmpegPath: String? = nil,
@@ -29,6 +30,7 @@ public struct DefaultDesktopSurfaceRendererProvider: DesktopWallpaperRendererPro
     ) {
         self.assetsPath = assetsPath
         self.configStore = configStore
+        self.telemetryCollector = telemetryCollector
         self.sceneFactory = sceneFactory ?? SceneSurfaceRendererFactory { project, display, resources in
             try await SceneDesktopRenderer(
                 project: project, display: display, resourceProvider: resources,
@@ -45,7 +47,11 @@ public struct DefaultDesktopSurfaceRendererProvider: DesktopWallpaperRendererPro
         switch project.type {
         case .web:
             let vfs = try resourceProvider.makeRuntimeVFS(assetsPath: assetsPath ?? configStore?.configuration.assetsPath)
-            let renderer = WebDesktopRenderer(frame: CGRect(origin: .zero, size: display.frame.size), vfs: vfs)
+            let renderer = WebDesktopRenderer(
+                frame: CGRect(origin: .zero, size: display.frame.size),
+                vfs: vfs,
+                telemetry: telemetryCollector
+            )
             do {
                 try renderer.loadWallpaper(project: project)
                 return renderer
@@ -254,10 +260,12 @@ public final class DesktopWallpaperCoordinator {
         }
 
         windowManager.setContentView(renderer.view, for: displayID)
+        var effectiveProperties = project.map { UserPropertySet(project: $0).effectiveValues } ?? [:]
         if let wallpaperID, let overrides = configStore?.configuration.propertyOverrides(for: wallpaperID), !overrides.isEmpty {
-            renderer.updateUserProperties(overrides)
-        } else if let project {
-            renderer.updateUserProperties(UserPropertySet(project: project).effectiveValues)
+            effectiveProperties.merge(overrides) { _, new in new }
+        }
+        if !effectiveProperties.isEmpty {
+            renderer.updateUserProperties(effectiveProperties)
         }
 
         oldRenderer?.teardown()
