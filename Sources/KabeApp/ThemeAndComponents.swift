@@ -111,6 +111,7 @@ extension PlaybackState {
         case .pausedByUser: return "已暂停"
         case .pausedByFullscreen: return "全屏暂停"
         case .pausedByOcclusion: return "遮挡暂停"
+        case .pausedByFocusedApp: return "前台暂停"
         case .pausedByBattery: return "省电暂停"
         case .pausedByLockScreen: return "锁屏暂停"
         case .stopped: return "空闲"
@@ -120,7 +121,7 @@ extension PlaybackState {
     public var tintColor: Color {
         switch self {
         case .playing: return .green
-        case .pausedByUser, .pausedByFullscreen, .pausedByOcclusion, .pausedByBattery, .pausedByLockScreen:
+        case .pausedByUser, .pausedByFullscreen, .pausedByOcclusion, .pausedByFocusedApp, .pausedByBattery, .pausedByLockScreen:
             return .orange
         case .stopped: return .secondary
         }

@@ -167,6 +167,11 @@ internal enum SceneScriptStdlib {
     Vec2.prototype.copy = function() {
         return new Vec2(this.x, this.y);
     };
+    Vec2.prototype.clone = Vec2.prototype.copy;
+    Vec2.prototype.floor = function() { return new Vec2(Math.floor(this.x), Math.floor(this.y)); };
+    Vec2.prototype.ceil = function() { return new Vec2(Math.ceil(this.x), Math.ceil(this.y)); };
+    Vec2.prototype.round = function() { return new Vec2(Math.round(this.x), Math.round(this.y)); };
+    Vec2.prototype.toArray = function() { return [this.x, this.y]; };
     Vec2.prototype.equals = function(other, epsilon) {
         if (!(other instanceof Vec2)) return false;
         var eps = epsilon !== undefined ? epsilon : 0.00001;
@@ -330,6 +335,11 @@ internal enum SceneScriptStdlib {
     Vec3.prototype.copy = function() {
         return new Vec3(this.x, this.y, this.z);
     };
+    Vec3.prototype.clone = Vec3.prototype.copy;
+    Vec3.prototype.floor = function() { return new Vec3(Math.floor(this.x), Math.floor(this.y), Math.floor(this.z)); };
+    Vec3.prototype.ceil = function() { return new Vec3(Math.ceil(this.x), Math.ceil(this.y), Math.ceil(this.z)); };
+    Vec3.prototype.round = function() { return new Vec3(Math.round(this.x), Math.round(this.y), Math.round(this.z)); };
+    Vec3.prototype.toArray = function() { return [this.x, this.y, this.z]; };
     Vec3.prototype.equals = function(other, epsilon) {
         if (!(other instanceof Vec3)) return false;
         var eps = epsilon !== undefined ? epsilon : 0.00001;
@@ -495,6 +505,11 @@ internal enum SceneScriptStdlib {
     Vec4.prototype.copy = function() {
         return new Vec4(this.x, this.y, this.z, this.w);
     };
+    Vec4.prototype.clone = Vec4.prototype.copy;
+    Vec4.prototype.floor = function() { return new Vec4(Math.floor(this.x), Math.floor(this.y), Math.floor(this.z), Math.floor(this.w)); };
+    Vec4.prototype.ceil = function() { return new Vec4(Math.ceil(this.x), Math.ceil(this.y), Math.ceil(this.z), Math.ceil(this.w)); };
+    Vec4.prototype.round = function() { return new Vec4(Math.round(this.x), Math.round(this.y), Math.round(this.z), Math.round(this.w)); };
+    Vec4.prototype.toArray = function() { return [this.x, this.y, this.z, this.w]; };
     Vec4.prototype.equals = function(other, epsilon) {
         if (!other || typeof other !== 'object') return false;
         if (epsilon !== undefined && epsilon > 0) {
@@ -892,6 +907,10 @@ internal enum SceneScriptStdlib {
                 addText: function(def) { return addEntry(def); },
                 addFile: function(def) { return addEntry(def); },
                 addDirectory: function(def) { return addEntry(def); },
+                addTexture: function(def) { return addEntry(def); },
+                addSceneProperty: function(def) { return addEntry(def); },
+                addGroup: function(def) { return builder; },
+                addSeparator: function() { return builder; },
                 finish: function() {
                     if (overrides && typeof overrides === 'object') {
                         var keys = Object.keys(overrides);
@@ -1023,6 +1042,18 @@ internal enum SceneScriptStdlib {
             pause: function() { bridge.layerPause(handle); },
             stop: function() { bridge.layerStop(handle); },
             getParent: function() { return _wrapLayer(bridge.layerGetParent(handle)); },
+            setParent: function(parentLayer) { bridge.layerSetParent(handle, parentLayer ? (parentLayer.__handle || 0) : 0); },
+            getChildren: function() {
+                var handles = bridge.layerGetChildren(handle);
+                if (!handles || !handles.length) return [];
+                var out = [];
+                for (var c = 0; c < handles.length; c++) {
+                    var child = _wrapLayer(handles[c]);
+                    if (child) out.push(child);
+                }
+                return out;
+            },
+            getContentSize: function() { return bridge.layerGetSize(handle); },
             getEffect: function(nameOrIndex) {
                 if (typeof nameOrIndex === 'number') {
                     return _wrapEffect(bridge.layerGetEffectByIndex(handle, nameOrIndex | 0));
@@ -1156,6 +1187,21 @@ internal enum SceneScriptStdlib {
         getCameraTransforms: function() {
             return bridge.sceneGetCameraTransforms();
         },
+        getCameraPosition: function() {
+            var t = bridge.sceneGetCameraTransforms();
+            return t ? t.eye : new Vec3(0, 0, 0);
+        },
+        getCameraCenter: function() {
+            var t = bridge.sceneGetCameraTransforms();
+            return t ? t.center : new Vec3(0, 0, -1);
+        },
+        getCameraUp: function() {
+            var t = bridge.sceneGetCameraTransforms();
+            return t ? t.up : new Vec3(0, 1, 0);
+        },
+        getAsset: function(path) {
+            return bridge.engineRegisterAsset(String(path));
+        },
         setCameraTransforms: function(transforms) {
             if (transforms && typeof transforms === 'object') {
                 bridge.sceneSetCameraTransforms(transforms.eye, transforms.center, transforms.up);
@@ -1236,8 +1282,19 @@ internal enum SceneScriptStdlib {
         get timeOfDay() { return bridge.engineGetTimeOfDay(); },
         registerAsset: function(path) { return bridge.engineRegisterAsset(String(path)); },
         isWallpaper: function() { return Boolean(bridge.engineIsWallpaper()); },
+        isScreensaver: function() { return false; },
         isDesktopDevice: function() { return Boolean(bridge.engineIsDesktopDevice()); },
         isRunningInEditor: function() { return Boolean(bridge.engineIsRunningInEditor()); },
+        isPortrait: function() {
+            var r = bridge.engineGetScreenResolution();
+            return r ? r.y > r.x : false;
+        },
+        isLandscape: function() {
+            var r = bridge.engineGetScreenResolution();
+            return r ? r.x >= r.y : true;
+        },
+        get vram() { return 4096; },
+        openUserShortcut: function() {},
         registerAudioBuffers: function(resolution) {
             return _createAudioBuffer(resolution);
         },

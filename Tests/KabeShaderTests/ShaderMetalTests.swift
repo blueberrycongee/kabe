@@ -227,6 +227,33 @@ struct ShaderMetalTests {
         let compiledRefract = try await compiler.compile(refractProgram)
         _ = try await compiler.makeRenderPipeline(for: compiledRefract)
     }
+
+    @Test func hlslDialectHelpersAndExtraCommonHeadersCompileOnMetal() async throws {
+        let compiler = ShaderCompiler(device: try #require(MTLCreateSystemDefaultDevice()), cacheDirectory: nil)
+        let vfs = CompositeVFS(mounts: [BuiltinAssetsProvider()])
+        let t = ShaderTranspiler(vfs: vfs)
+        let vert = try String(decoding: vfs.readData("shaders/passthrough.vert"), as: UTF8.self)
+        let frag = """
+        #include "common_particles.h"
+        #include "common_lighting.h"
+        #include "common_foliage.h"
+        uniform sampler2D g_Texture0;
+        varying vec2 v_TexCoord;
+        void main() {
+            vec2 off = ComputeFoliageOffset(v_TexCoord, g_Time, 1.0, 0.01);
+            float ang = atan(off.y, off.x + 0.001);
+            float m = fmod(abs(ang), 1.0);
+            float r = rcp(1.0 + m);
+            float k = mad(r, 0.5, 0.5);
+            vec4 c = texSample2D(g_Texture0, v_TexCoord + off);
+            clip(c.a - 0.01);
+            gl_FragColor = vec4(srgb2linear(c.rgb) * k, c.a);
+        }
+        """
+        let p = try t.transpile(vertexSource: vert, fragmentSource: frag)
+        let compiled = try await compiler.compile(p)
+        _ = try await compiler.makeRenderPipeline(for: compiled)
+    }
 }
 
 private struct Effect: Decodable {

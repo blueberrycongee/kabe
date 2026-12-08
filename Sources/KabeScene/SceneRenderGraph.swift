@@ -61,6 +61,7 @@ final class SceneRenderGraph {
     let width, height: Int
     let colorFormat: MTLPixelFormat
     var globals: SceneFrameUniforms
+    let onWarning: ((String, String) -> Void)?
     private let pool: SceneTargetPool
     private var free: SceneTargetPool.List
     private var used = Set<ObjectIdentifier>()
@@ -77,11 +78,12 @@ final class SceneRenderGraph {
     init(
         commands: any MTLCommandBuffer, gpu: SceneGPU, assets: SceneResources, pool: SceneTargetPool,
         width: Int, height: Int, colorFormat: MTLPixelFormat = .rgba16Float, globals: SceneFrameUniforms,
-        bufferPool: SceneTransientBufferPool = SceneTransientBufferPool()
+        bufferPool: SceneTransientBufferPool = SceneTransientBufferPool(),
+        onWarning: ((String, String) -> Void)? = nil
     ) {
         self.commands = commands; self.gpu = gpu; self.assets = assets; self.pool = pool
         self.width = width; self.height = height; self.colorFormat = colorFormat; self.globals = globals
-        self.bufferPool = bufferPool
+        self.bufferPool = bufferPool; self.onWarning = onWarning
         free = pool.acquire(width: width, height: height)
     }
     private func endActiveEncoder() {
@@ -305,64 +307,75 @@ final class SceneRenderGraph {
                     retired.removeValue(forKey: id)
                 }
             }
-            for var pass in try assets.effects(effect, layer: layer) {
-                let writesTarget = pass.target?.isEmpty == false
-                if writesTarget, targetSequenceInput == nil { targetSequenceInput = current }
-                let previous = targetSequenceInput ?? current
-                var inputs = [0: SceneTexture(current)]
-                var slots = pass.bindings
-                for (slot, name) in gpu.textureDefaults(for: pass.shader)
-                where slots[slot] == nil && name.hasPrefix("_rt_") {
-                    slots[slot] = name
-                }
-                for (i, value) in pass.textures.enumerated() where slots[i] == nil {
-                    if let name = value.text, name.hasPrefix("_rt_") || named[name] != nil { slots[i] = name }
-                }
-                for (slot, name) in slots {
-                    let texture: any MTLTexture
-                    let lower = name.lowercased()
-                    if let t = named[name] {
-                        texture = t
-                    } else if lower == "previous" {
-                        texture = previous
-                    } else if lower == "original" || lower == "_rt_default" {
-                        texture = initial
-                    } else if lower.hasPrefix("_rt_imagelayercomposite") {
-                        texture = slot == 0 ? current : initial
-                    } else if lower.hasPrefix("_rt_fullframebuffer") || lower == "_rt_scene" {
-                        texture = background
-                    } else if lower.hasPrefix("_rt_") {
-                        texture = initial
-                    } else {
-                        throw KabeError.invalidFormat("Unknown effect target \(name)")
+            do {
+                for var pass in try assets.effects(effect, layer: layer) {
+                    let writesTarget = pass.target?.isEmpty == false
+                    if writesTarget, targetSequenceInput == nil { targetSequenceInput = current }
+                    let previous = targetSequenceInput ?? current
+                    var inputs = [0: SceneTexture(current)]
+                    var slots = pass.bindings
+                    for (slot, name) in gpu.textureDefaults(for: pass.shader)
+                    where slots[slot] == nil && name.hasPrefix("_rt_") {
+                        slots[slot] = name
                     }
-                    inputs[slot] = SceneTexture(texture)
-                    if pass.textures.indices.contains(slot) { pass.textures[slot] = .null }
+                    for (i, value) in pass.textures.enumerated() where slots[i] == nil {
+                        if let name = value.text, name.hasPrefix("_rt_") || named[name] != nil { slots[i] = name }
+                    }
+                    for (slot, name) in slots {
+                        let texture: any MTLTexture
+                        let lower = name.lowercased()
+                        if let t = named[name] {
+                            texture = t
+                        } else if lower == "previous" {
+                            texture = previous
+                        } else if lower == "original" || lower == "_rt_default" {
+                            texture = initial
+                        } else if lower.hasPrefix("_rt_imagelayercomposite") {
+                            texture = slot == 0 ? current : initial
+                        } else if lower.hasPrefix("_rt_fullframebuffer") || lower == "_rt_scene" {
+                            texture = background
+                        } else if lower.hasPrefix("_rt_") {
+                            texture = initial
+                        } else {
+                            throw KabeError.invalidFormat("Unknown effect target \(name)")
+                        }
+                        inputs[slot] = SceneTexture(texture)
+                        if pass.textures.indices.contains(slot) { pass.textures[slot] = .null }
+                    }
+                    let next = try take(
+                        width: max(1, Int(Float(source.width) / pass.targetScale)),
+                        height: max(1, Int(Float(source.height) / pass.targetScale)))
+                    try draw(pass, to: next, inputs: inputs)
+                    if let name = pass.target, !name.isEmpty {
+                        if let old = named.updateValue(next, forKey: name) { retire(old) }
+                    }
+                    retire(current)
+                    current = next
+                    if !writesTarget { targetSequenceInput = nil }
+                    var protected = Set(named.values.map { ObjectIdentifier($0) })
+                    protected.insert(ObjectIdentifier(initial))
+                    if let targetSequenceInput { protected.insert(ObjectIdentifier(targetSequenceInput)) }
+                    sweepRetired(protecting: protected)
                 }
-                let next = try take(
-                    width: max(1, Int(Float(source.width) / pass.targetScale)),
-                    height: max(1, Int(Float(source.height) / pass.targetScale)))
-                try draw(pass, to: next, inputs: inputs)
-                if let name = pass.target, !name.isEmpty {
-                    if let old = named.updateValue(next, forKey: name) { retire(old) }
+                named.values.forEach(retire)
+                if partial, current !== initial {
+                    let next = try take(width: source.width, height: source.height)
+                    try draw(
+                        .init(shader: "#mix", constants: ["strength": .number(effect.alpha)]), to: next,
+                        inputs: [0: SceneTexture(initial), 1: SceneTexture(current)])
+                    retire(initial); retire(current); current = next
                 }
-                retire(current)
-                current = next
-                if !writesTarget { targetSequenceInput = nil }
-                var protected = Set(named.values.map { ObjectIdentifier($0) })
-                protected.insert(ObjectIdentifier(initial))
-                if let targetSequenceInput { protected.insert(ObjectIdentifier(targetSequenceInput)) }
-                sweepRetired(protecting: protected)
+                sweepRetired()
+            } catch {
+                // Fault isolation: skip only the failing effect and keep the layer's pre-effect image intact.
+                named.values.forEach(retire)
+                if current !== initial { retire(current) }
+                current = initial
+                sweepRetired()
+                onWarning?(
+                    "effect:\(layer.id):\(effect.name)",
+                    "Effect '\(effect.name)' on '\(layer.name)' skipped: \(error.localizedDescription)")
             }
-            named.values.forEach(retire)
-            if partial, current !== initial {
-                let next = try take(width: source.width, height: source.height)
-                try draw(
-                    .init(shader: "#mix", constants: ["strength": .number(effect.alpha)]), to: next,
-                    inputs: [0: SceneTexture(initial), 1: SceneTexture(current)])
-                retire(initial); retire(current); current = next
-            }
-            sweepRetired()
         }
         return current
     }

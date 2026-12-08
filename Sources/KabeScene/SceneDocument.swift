@@ -249,7 +249,7 @@ public struct SceneDocument: Decodable, Sendable {
         return .group
     }
 
-    public init(data: Data) throws { self = try JSONDecoder().decode(Self.self, from: data) }
+    public init(data: Data) throws { self = try JSONDecoder().decode(Self.self, from: VFSPath.stripUTF8BOM(data)) }
     public init(vfs: any VirtualFileSystem, path: String = "scene.json") throws {
         let root = try Self(data: vfs.readData(path))
         general = root.general; camera = root.camera
@@ -261,7 +261,9 @@ public struct SceneDocument: Decodable, Sendable {
                 name.lowercased().hasSuffix(".json")
             else { return }
             let folder = (file as NSString).deletingLastPathComponent as NSString
-            let childPath = vfs.exists(name) ? name : folder.appendingPathComponent(name)
+            let childPath = vfs.exists(name)
+                ? name
+                : (vfs.resolveWorkshopAsset(name) ?? folder.appendingPathComponent(name))
             let key = VFSPath.normalize(childPath).lowercased()
             guard stack.count < 64, !stack.contains(key), expanded.count < 100_000 else {
                 throw KabeError.invalidFormat("Recursive or oversized composition \(childPath)")

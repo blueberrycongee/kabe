@@ -46,6 +46,19 @@ public struct BuiltinAssetsProvider: VFSMount, Sendable {
             vec3 p = abs(frac(c.xxx + K.xyz) * 6.0 - K.www);
             return c.z * lerp(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
         }
+        vec3 srgb2linear(vec3 c) { return pow(max(c, vec3(0.0)), vec3(2.2)); }
+        vec3 linear2srgb(vec3 c) { return pow(max(c, vec3(0.0)), vec3(1.0 / 2.2)); }
+        vec3 rgb2hsl(vec3 c) {
+            vec3 hsv = rgb2hsv(c);
+            float l = hsv.z * (1.0 - hsv.y * 0.5);
+            float s = (l <= 0.0001 || l >= 0.9999) ? 0.0 : (hsv.z - l) / min(l, 1.0 - l);
+            return vec3(hsv.x, s, l);
+        }
+        vec3 hsl2rgb(vec3 c) {
+            float v = c.z + c.y * min(c.z, 1.0 - c.z);
+            float s = v <= 0.0001 ? 0.0 : 2.0 * (1.0 - c.z / v);
+            return hsv2rgb(vec3(c.x, s, v));
+        }
         float kHash(vec2 p) { return frac(sin(dot(p,vec2(127.1,311.7))) * 43758.5453); }
         float kNoise(vec2 p) {
             vec2 i = floor(p), f = frac(p); f = f*f*(3.0-2.0*f);
@@ -71,6 +84,48 @@ public struct BuiltinAssetsProvider: VFSMount, Sendable {
         }
         """)
         put("shaders/common.hlsli", """
+        #pragma once
+        #include "common.h"
+        """)
+        put("shaders/common_color.h", """
+        #pragma once
+        #include "common.h"
+        """)
+        put("shaders/common_particles.h", """
+        #pragma once
+        #include "common.h"
+        vec2 ComputeParticleUV(vec2 uv, vec4 rotation, vec2 translation) {
+            return vec2(uv.x * rotation.x + uv.y * rotation.z,
+                        uv.x * rotation.y + uv.y * rotation.w) + translation;
+        }
+        vec3 ApplyParticleLighting(vec3 color, vec3 ambient) {
+            return color * max(ambient, vec3(0.0));
+        }
+        """)
+        put("shaders/common_lighting.h", """
+        #pragma once
+        #include "common.h"
+        vec3 ComputeLambert(vec3 normal, vec3 lightDir, vec3 lightColor) {
+            return lightColor * max(dot(normalize(normal), normalize(lightDir)), 0.0);
+        }
+        """)
+        put("shaders/common_pbr.h", """
+        #pragma once
+        #include "common_lighting.h"
+        """)
+        put("shaders/common_shadows.h", """
+        #pragma once
+        #include "common.h"
+        float ComputeShadowFactor(vec2 uv) { return 1.0; }
+        """)
+        put("shaders/common_foliage.h", """
+        #pragma once
+        #include "common.h"
+        vec2 ComputeFoliageOffset(vec2 uv, float time, float speed, float strength) {
+            return vec2(sin(time * speed + uv.y * 6.2831853), cos(time * speed * 0.7 + uv.x * 6.2831853)) * strength;
+        }
+        """)
+        put("shaders/common_audio.h", """
         #pragma once
         #include "common.h"
         """)
@@ -422,6 +477,9 @@ public struct BuiltinAssetsProvider: VFSMount, Sendable {
         put("models/util/solidlayer.json", #"{"material":"materials/util/solidlayer.json","autosize":true,"solid":true}"#)
         put("models/util/fullscreenlayer.json", #"{"material":"materials/util/fullscreenlayer.json","fullscreen":true}"#)
         put("models/util/composelayer.json", #"{"material":"materials/util/composelayer.json","autosize":true}"#)
+        put("models/util/textlayer.json", #"{"material":"materials/util/solidlayer.json","autosize":true}"#)
+        put("models/util/quad.json", #"{"material":"materials/util/solidlayer.json","autosize":true}"#)
+        put("models/util/plane.json", #"{"material":"materials/util/solidlayer.json","autosize":true}"#)
         put("materials/util/composelayer.json", #"{"passes":[{"shader":"genericimage2","blending":"normal","cullmode":"nocull","depthtest":"disabled","depthwrite":"disabled","textures":[null]}]}"#)
         put("materials/util/solidlayer.json", #"{"passes":[{"shader":"genericimage2","blending":"normal","cullmode":"nocull","depthtest":"disabled","depthwrite":"disabled","textures":["util/white"]}]}"#)
         put("materials/util/solidlayer_instance.json", #"{"passes":[{"shader":"genericimage2","blending":"normal","cullmode":"nocull","depthtest":"disabled","depthwrite":"disabled","textures":["util/white"]}]}"#)
@@ -429,6 +487,8 @@ public struct BuiltinAssetsProvider: VFSMount, Sendable {
         for (name, rgb) in ["white": [255,255,255], "black": [0,0,0], "normal": [128,128,255], "noflow": [128,128,0]] {
             files["materials/util/\(name).tex"] = solidTexture(rgb.map(UInt8.init))
         }
+        files["materials/util/transparent.tex"] = solidTextureRGBA([0, 0, 0, 0])
+        files["materials/util/black_transparent.tex"] = solidTextureRGBA([0, 0, 0, 0])
         let noiseTex = noiseTexture(size: 128)
         files["materials/util/noise.tex"] = noiseTex
         files["materials/util/clouds_256.tex"] = noiseTex
@@ -553,11 +613,15 @@ public struct BuiltinAssetsProvider: VFSMount, Sendable {
     }
 
     private static func solidTexture(_ rgb: [UInt8]) -> Data {
+        solidTextureRGBA(rgb + [255])
+    }
+
+    private static func solidTextureRGBA(_ rgba: [UInt8]) -> Data {
         var d = Data("TEXV0005\0TEXI0001\0".utf8)
         func ints(_ a: [Int32]) { for n in a { withUnsafeBytes(of: n.littleEndian) { d.append(contentsOf: $0) } } }
         ints([0, 2, 1, 1, 1, 1, 0])
         d.append(contentsOf: "TEXB0001\0".utf8)
-        ints([1, 1, 1, 1, 4]); d.append(contentsOf: rgb + [255])
+        ints([1, 1, 1, 1, 4]); d.append(contentsOf: rgba)
         return d
     }
 

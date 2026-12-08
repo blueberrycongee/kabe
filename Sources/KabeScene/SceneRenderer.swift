@@ -16,6 +16,8 @@ import simd
     public let device: any MTLDevice
     public var aspectMode: SceneAspectMode = .cover
     public private(set) var resolutionScale: Float = 1
+    public var runtimeWarnings: [String] { bridge.warnings }
+    private var failedLayerRevisions: [Int: UInt64] = [:]
     let bridge: SceneScriptBridge
     let assets: SceneResources
     let gpu: SceneGPU
@@ -89,50 +91,66 @@ import simd
         for layer in bridge.layers {
             try Task.checkCancellation()
             await Task.yield()
-            var material = layer.bag["material"]?.text, fallback = "genericimage2", meshPasses: [ScenePass]? = nil
-            var imageDescriptor: SceneFields = [:], imageTexture: String?
-            if [.image, .fullscreen, .model].contains(layer.kind) {
-                let image = try assets.imageSource(layer)
-                material = image.material
-                imageDescriptor = image.descriptor
-                imageTexture = image.texture
-                if let model = image.model {
-                    layer.installTracks(
-                        model.animations.enumerated().map { index, clip in
-                            [
-                                "name": .string(clip.name), "animation": .number(Double(clip.id)),
-                                "framecount": .number(Double(clip.frameCount)), "visible": .bool(index == 0)
-                            ]
-                        })
-                    meshPasses = try model.meshes.flatMap { try assets.meshPasses($0, material: material, layer: layer) }
+            do {
+                var material = layer.bag["material"]?.text, fallback = "genericimage2", meshPasses: [ScenePass]? = nil
+                var imageDescriptor: SceneFields = [:], imageTexture: String?
+                if [.image, .fullscreen, .model].contains(layer.kind) {
+                    let image = try assets.imageSource(layer)
+                    material = image.material
+                    imageDescriptor = image.descriptor
+                    imageTexture = image.texture
+                    if let model = image.model {
+                        layer.installTracks(
+                            model.animations.enumerated().map { index, clip in
+                                [
+                                    "name": .string(clip.name), "animation": .number(Double(clip.id)),
+                                    "framecount": .number(Double(clip.frameCount)), "visible": .bool(index == 0)
+                                ]
+                            })
+                        meshPasses = try model.meshes.flatMap { try assets.meshPasses($0, material: material, layer: layer) }
+                    }
+                    if layer.kind == .fullscreen { fallback = "passthrough" }
+                } else if layer.kind == .particle {
+                    fallback = "genericparticle"
+                    if let path = layer.bag["particle"]?.text {
+                        let definition = try assets.json(path, layer: layer)
+                        material = material ?? definition["material"]?.text
+                    }
+                } else if layer.kind == .text {
+                    layerFallbackSizes[layer.id] = [512, 128]
                 }
-                if layer.kind == .fullscreen { fallback = "passthrough" }
-            } else if layer.kind == .particle {
-                fallback = "genericparticle"
-                if let path = layer.bag["particle"]?.text {
-                    let definition = try assets.json(path, layer: layer)
-                    material = material ?? definition["material"]?.text
+                let preparedPasses = try meshPasses ?? assets.passes(material: material, defaultShader: fallback, layer: layer)
+                if [.image, .fullscreen, .model].contains(layer.kind) {
+                    if let w = imageDescriptor["width"].flatMap(Float.decodeSceneValue),
+                       let h = imageDescriptor["height"].flatMap(Float.decodeSceneValue) {
+                        layerFallbackSizes[layer.id] = [w, h]
+                    } else if let texName = imageTexture ?? preparedPasses.first?.textures.first?.text,
+                              let tex = try? assets.texture(texName) {
+                        layerFallbackSizes[layer.id] = tex.logicalSize
+                    } else if layer.kind == .image, let tex = try? assets.texture("util/white") {
+                        layerFallbackSizes[layer.id] = tex.logicalSize
+                    }
                 }
-            } else if layer.kind == .text {
-                layerFallbackSizes[layer.id] = [512, 128]
-            }
-            let preparedPasses = try meshPasses ?? assets.passes(material: material, defaultShader: fallback, layer: layer)
-            if [.image, .fullscreen, .model].contains(layer.kind) {
-                if let w = imageDescriptor["width"].flatMap(Float.decodeSceneValue),
-                   let h = imageDescriptor["height"].flatMap(Float.decodeSceneValue) {
-                    layerFallbackSizes[layer.id] = [w, h]
-                } else if let texName = imageTexture ?? preparedPasses.first?.textures.first?.text,
-                          let tex = try? assets.texture(texName) {
-                    layerFallbackSizes[layer.id] = tex.logicalSize
-                } else if layer.kind == .image, let tex = try? assets.texture("util/white") {
-                    layerFallbackSizes[layer.id] = tex.logicalSize
+                for pass in preparedPasses {
+                    try await gpu.prepare(pass)
                 }
-            }
-            for pass in preparedPasses {
-                try await gpu.prepare(pass)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                bridge.recordWarning(
+                    key: "prewarm:layer:\(layer.id)",
+                    message: "Layer '\(layer.name)' prewarm skipped: \(error.localizedDescription)")
             }
             for effect in layer.effects {
-                for pass in try assets.effects(effect, layer: layer) { try await gpu.prepare(pass) }
+                do {
+                    for pass in try assets.effects(effect, layer: layer) { try await gpu.prepare(pass) }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    bridge.recordWarning(
+                        key: "prewarm:effect:\(layer.id):\(effect.name)",
+                        message: "Effect '\(effect.name)' on '\(layer.name)' prewarm skipped: \(error.localizedDescription)")
+                }
             }
         }
     }
@@ -286,7 +304,8 @@ import simd
         let useHDR = state.bloom || bridge.general.get("hdr", false)
         let graph = SceneRenderGraph(
             commands: commandBuffer, gpu: gpu, assets: assets, pool: pool, width: w, height: h,
-            colorFormat: useHDR ? .rgba16Float : .rgba8Unorm, globals: frame, bufferPool: bufferPool)
+            colorFormat: useHDR ? .rgba16Float : .rgba8Unorm, globals: frame, bufferPool: bufferPool,
+            onWarning: { [bridge] key, message in bridge.recordWarning(key: key, message: message) })
         var dest = try graph.take()
         try graph.clear(dest, MTLClearColorMake(c.x, c.y, c.z, state.clearEnabled ? 1 : 0))
         evaluatedPoses.removeAll(keepingCapacity: true)
@@ -318,30 +337,51 @@ import simd
                 while let p = ancestor, p.visible { ancestor = p.parent.withLock { $0 } }
                 if ancestor != nil { continue }
                 if l.kind == .sound {
-                    if soundEnabled && props.isPlaying { try sound(l); audibleScratch.insert(l.id) }
+                    if soundEnabled && props.isPlaying {
+                        do {
+                            try sound(l); audibleScratch.insert(l.id)
+                        } catch {
+                            bridge.recordWarning(
+                                key: "sound:\(l.id):\(l.bag.assetRevision)",
+                                message: "Sound '\(l.name)' skipped: \(error.localizedDescription)")
+                        }
+                    }
                     continue
                 }
                 if l.kind == .light || l.kind == .group { continue }
+                if failedLayerRevisions[l.id] == l.bag.assetRevision { continue }
                 if l.kind == .image {
                     // Zero-scale or zero-alpha image layers rasterize zero pixels.
                     if props.alpha <= 0.0001 || props.scale.x == 0 || props.scale.y == 0 {
                         if !l.effects.contains(where: { $0.visible && $0.alpha > 0 }) { continue }
                     }
                 }
-                if l.kind != .composition, try tryDrawLayerDirectly(l, world: world(l), dest: dest, graph: graph) {
-                    continue
+                do {
+                    if l.kind != .composition, try tryDrawLayerDirectly(l, world: world(l), dest: dest, graph: graph) {
+                        continue
+                    }
+                    var source = try graph.take(), blend = l.bag.get("blending", "normal")
+                    var filtered = false
+                    do {
+                        if l.kind == .composition {
+                            try graph.clear(source)
+                            try drawLayers(children[l.id] ?? [], &source)
+                        } else {
+                            filtered = try drawLayer(l, world: world(l), source: &source, background: dest, blend: &blend, graph: graph)
+                        }
+                        if !filtered { source = try graph.effects(l, source: source, background: dest) }
+                        blend = Self.resolveColorBlendMode(l.bag["colorBlendMode"] ?? l.bag["colorblendmode"], fallback: blend)
+                        dest = try graph.composite(l, over: dest, source: source, blend: blend)
+                    } catch {
+                        graph.give(source)
+                        throw error
+                    }
+                } catch {
+                    failedLayerRevisions[l.id] = l.bag.assetRevision
+                    bridge.recordWarning(
+                        key: "layer:\(l.id):\(l.bag.assetRevision)",
+                        message: "Layer '\(l.name)' skipped: \(error.localizedDescription)")
                 }
-                var source = try graph.take(), blend = l.bag.get("blending", "normal")
-                var filtered = false
-                if l.kind == .composition {
-                    try graph.clear(source)
-                    try drawLayers(children[l.id] ?? [], &source)
-                } else {
-                    filtered = try drawLayer(l, world: world(l), source: &source, background: dest, blend: &blend, graph: graph)
-                }
-                if !filtered { source = try graph.effects(l, source: source, background: dest) }
-                blend = Self.resolveColorBlendMode(l.bag["colorBlendMode"] ?? l.bag["colorblendmode"], fallback: blend)
-                dest = try graph.composite(l, over: dest, source: source, blend: blend)
             }
         }
         try drawLayers(roots, &dest)

@@ -428,7 +428,7 @@ public struct WallpaperProject: Codable, Sendable, Equatable {
 
     public init(data: Data) throws {
         do {
-            self = try JSONDecoder().decode(WallpaperProject.self, from: data)
+            self = try JSONDecoder().decode(WallpaperProject.self, from: VFSPath.stripUTF8BOM(data))
         } catch {
             throw KabeError.invalidFormat("Unable to parse project.json: \(error.localizedDescription)")
         }

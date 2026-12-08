@@ -505,6 +505,8 @@ public extension ScriptLayerProxy {
     func pause() {}
     func stop() {}
     func getParent() -> (any ScriptLayerProxy)? { nil }
+    func setParent(_ parent: (any ScriptLayerProxy)?) {}
+    func getChildren() -> [any ScriptLayerProxy] { [] }
     func getEffect(named name: String) -> (any ScriptEffectProxy)? { nil }
     func getEffect(at index: Int) -> (any ScriptEffectProxy)? { nil }
     var effectCount: Int { 0 }
@@ -543,6 +545,8 @@ public protocol SceneScriptHost: AnyObject, Sendable {
     func initialLayerConfig(at index: Int) -> ScriptValue
     /// Records an asset path registered via `engine.registerAsset(path)`.
     func registerAsset(_ path: String)
+    /// Resolves a Wallpaper Engine asset path, rewriting `<category>/<rest>` to `<category>/workshop/<workshopID>/<rest>` when needed.
+    func resolveAssetPath(_ path: String, workshopID: String?) -> String
     /// Moves an existing layer to a scene draw-order index. Optional no-op for static hosts.
     func sortLayer(_ layer: any ScriptLayerProxy, index: Int)
     /// Removes a dynamically created layer. Optional no-op for static hosts.
@@ -561,6 +565,7 @@ public extension SceneScriptHost {
     func initialLayerConfig(named name: String) -> ScriptValue { .null }
     func initialLayerConfig(at index: Int) -> ScriptValue { .null }
     func registerAsset(_ path: String) {}
+    func resolveAssetPath(_ path: String, workshopID: String?) -> String { path }
     func sortLayer(_ layer: any ScriptLayerProxy, index: Int) {}
     func destroyLayer(_ layer: any ScriptLayerProxy) {}
 }

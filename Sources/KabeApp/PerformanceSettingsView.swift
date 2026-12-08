@@ -329,6 +329,19 @@ public struct PerformanceSettingsView: View {
 
                 rowDivider
 
+                settingRow(title: "前台应用时") {
+                    Picker("前台应用时", selection: policyBinding(\.focusedAppAction)) {
+                        ForEach(pauseBehaviors, id: \.self) { behavior in
+                            Text(behavior.displayTitle).tag(behavior)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 210)
+                }
+
+                rowDivider
+
                 settingRow(title: "全屏时") {
                     Picker("全屏时", selection: policyBinding(\.fullscreenAction)) {
                         ForEach(pauseBehaviors, id: \.self) { behavior in

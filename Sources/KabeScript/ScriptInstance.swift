@@ -14,6 +14,7 @@ public enum ScriptObjectTarget: Sendable, Equatable {
 internal struct PreprocessedScript: Sendable {
     let wrappedSource: String
     let exportedBindings: [(exportName: String, localName: String)]
+    let workshopIDHint: String?
 }
 
 /// Lightweight ES-module preprocessor that isolates each SceneScript inside an IIFE closure
@@ -33,6 +34,7 @@ internal enum SceneScriptPreprocessor {
         "mediaStatusChanged",
         "mediaPropertiesChanged",
         "mediaThumbnailChanged",
+        "__workshopId",
     ]
 
     static func preprocess(_ source: String) -> PreprocessedScript {
@@ -245,19 +247,21 @@ internal enum SceneScriptPreprocessor {
                         continue
                     }
                 } else if matchKeyword("import", in: chars, at: i) {
-                    // Comment out ES `import ...` statements cleanly (not dynamic `import(`)
+                    // Rewrite ES imports of WPE stdlib modules (`WEMath`, `WEColor`, `WEVector`) and comment out unknown imports.
                     let afterImport = skipWhitespaceAndComments(in: chars, from: i + 6)
                     if afterImport < count, chars[afterImport] != "(" {
-                        output.append("/* ")
+                        let stmtStart = i
                         while i < count, chars[i] != ";", chars[i] != "\n" {
-                            output.unicodeScalars.append(chars[i])
                             i += 1
                         }
+                        let rawStmt = String(String.UnicodeScalarView(chars[stmtStart..<i]))
                         if i < count, chars[i] == ";" {
-                            output.append("; */")
                             i += 1
+                        }
+                        if let rewritten = rewriteStdlibImport(rawStmt) {
+                            output.append(rewritten)
                         } else {
-                            output.append(" */")
+                            output.append("/* \(rawStmt) */")
                         }
                         atStatementStart = true
                         continue
@@ -288,7 +292,56 @@ internal enum SceneScriptPreprocessor {
         })
         """
 
-        return PreprocessedScript(wrappedSource: wrapped, exportedBindings: exports)
+        let workshopIDHint = extractWorkshopIDHint(from: source)
+        return PreprocessedScript(wrappedSource: wrapped, exportedBindings: exports, workshopIDHint: workshopIDHint)
+    }
+
+    private static func extractWorkshopIDHint(from source: String) -> String? {
+        guard let range = source.range(of: "__workshopId") else { return nil }
+        let tail = source[range.upperBound...].drop(while: { $0 == " " || $0 == "\t" })
+        guard tail.first == "=" else { return nil }
+        let afterEq = tail.dropFirst().drop(while: { $0 == " " || $0 == "\t" })
+        guard let quote = afterEq.first, quote == "'" || quote == "\"" else {
+            let digits = afterEq.prefix(while: { $0.isNumber })
+            return digits.isEmpty ? nil : String(digits)
+        }
+        let body = afterEq.dropFirst()
+        guard let end = body.firstIndex(of: quote) else { return nil }
+        let value = String(body[..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
+    }
+
+    private static func rewriteStdlibImport(_ rawStatement: String) -> String? {
+        let knownModules = ["WEMath", "WEColor", "WEVector"]
+        guard let fromRange = rawStatement.range(of: " from ") else { return nil }
+        let modulePart = rawStatement[fromRange.upperBound...]
+            .trimmingCharacters(in: CharacterSet(charactersIn: " \t;'\""))
+        guard knownModules.contains(modulePart) else { return nil }
+        let bindingPart = rawStatement[..<fromRange.lowerBound]
+            .replacingOccurrences(of: "import", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if bindingPart.hasPrefix("* as ") {
+            let alias = bindingPart.dropFirst(5).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !alias.isEmpty else { return nil }
+            if alias == modulePart { return "/* \(rawStatement) */" }
+            return "const \(alias) = \(modulePart);"
+        }
+        if bindingPart.hasPrefix("{"), bindingPart.hasSuffix("}") {
+            let inner = bindingPart.dropFirst().dropLast()
+            let mapped = inner.split(separator: ",").map { piece -> String in
+                let trimmed = piece.trimmingCharacters(in: .whitespacesAndNewlines)
+                let parts = trimmed.components(separatedBy: " as ")
+                if parts.count == 2 {
+                    return "\(parts[0].trimmingCharacters(in: .whitespaces)): \(parts[1].trimmingCharacters(in: .whitespaces))"
+                }
+                return trimmed
+            }.joined(separator: ", ")
+            return "const { \(mapped) } = \(modulePart);"
+        }
+        if !bindingPart.isEmpty, bindingPart != modulePart {
+            return "const \(bindingPart) = \(modulePart);"
+        }
+        return nil
     }
 
     private static func isIdentifierStart(_ s: UnicodeScalar) -> Bool {
@@ -373,6 +426,7 @@ internal enum SceneScriptPreprocessor {
 public final class ScriptInstance: @unchecked Sendable {
     public let id: String
     public let layerID: Int?
+    public let workshopID: String?
 
     internal let updateFn: JSValue?
     internal let initFn: JSValue?
@@ -417,7 +471,8 @@ public final class ScriptInstance: @unchecked Sendable {
         engine: SceneScriptEngine,
         exportsValue: JSValue?,
         initialError: String?,
-        layer: (any ScriptLayerProxy)? = nil
+        layer: (any ScriptLayerProxy)? = nil,
+        workshopIDHint: String? = nil
     ) {
         let updateFn = Self.exportedFunction(named: "update", from: exportsValue, in: engine)
         let initFn = Self.exportedFunction(named: "init", from: exportsValue, in: engine)
@@ -436,6 +491,12 @@ public final class ScriptInstance: @unchecked Sendable {
         self.engine = engine
         self.boundLayer = layer
         self.layerID = layer?.id
+        if let rawWorkshop = exportsValue?.forProperty("__workshopId"), !rawWorkshop.isUndefined, !rawWorkshop.isNull {
+            let text = rawWorkshop.toString()?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            self.workshopID = text.isEmpty ? workshopIDHint : text
+        } else {
+            self.workshopID = workshopIDHint
+        }
         self.fallbackLayerName = layer?.name
         self.exportsValue = exportsValue
         self.lastCapturedError = initialError
@@ -495,6 +556,22 @@ public final class ScriptInstance: @unchecked Sendable {
                 return dict
             }
             return [:]
+        }
+    }
+
+    public func setScriptProperty(_ name: String, value: ScriptValue) {
+        guard let engine else { return }
+        engine.withLock {
+            guard let exportsValue,
+                  let propVal = exportsValue.forProperty("scriptProperties"),
+                  !propVal.isUndefined,
+                  !propVal.isNull else {
+                return
+            }
+            propVal.setObject(
+                ScriptValueBridge.jsValue(from: value, in: engine.context),
+                forKeyedSubscript: name as NSString
+            )
         }
     }
 
@@ -697,6 +774,9 @@ public final class ScriptInstance: @unchecked Sendable {
     }
 
     private func callSafely(_ fn: JSValue, arguments: [Any], functionName: String, in engine: SceneScriptEngine) -> JSValue? {
+        let previousWorkshopID = engine.activeWorkshopID
+        engine.activeWorkshopID = workshopID
+        defer { engine.activeWorkshopID = previousWorkshopID }
         engine.context.exception = nil
         let result = fn.call(withArguments: arguments)
         if let err = engine.consumeException(scriptID: id, contextLabel: functionName) {

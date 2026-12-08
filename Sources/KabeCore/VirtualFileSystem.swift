@@ -48,6 +48,43 @@ public enum VFSPath {
     public static func isSafeRelativePath(_ raw: String) -> Bool {
         strictNormalize(raw) != nil
     }
+
+    public static func stripUTF8BOM(_ data: Data) -> Data {
+        if data.count >= 3, data[data.startIndex] == 0xEF, data[data.startIndex + 1] == 0xBB, data[data.startIndex + 2] == 0xBF {
+            return data.dropFirst(3)
+        }
+        return data
+    }
+}
+
+public extension VirtualFileSystem {
+    /// Resolves a Wallpaper Engine asset path, falling back to `<category>/workshop/<id>/<rest>`
+    /// when an asset comes from a Workshop preset or script with `__workshopId`.
+    func resolveWorkshopAsset(_ rawPath: String, workshopID: String? = nil) -> String? {
+        let norm = VFSPath.normalize(rawPath)
+        guard !norm.isEmpty else { return nil }
+        if exists(norm) { return norm }
+
+        let categories = ["models", "materials", "shaders", "effects", "particles", "sounds", "fonts"]
+        let lower = norm.lowercased()
+        for category in categories {
+            let prefix = "\(category)/"
+            guard lower.hasPrefix(prefix) else { continue }
+            let rest = String(norm.dropFirst(prefix.count))
+            guard !rest.isEmpty, !rest.lowercased().hasPrefix("workshop/") else { return nil }
+            if let workshopID, !workshopID.isEmpty {
+                let candidate = "\(category)/workshop/\(workshopID)/\(rest)"
+                if exists(candidate) { return candidate }
+            }
+            let suffix = "/\(rest.lowercased())"
+            let workshopFiles = listFiles(prefix: "\(category)/workshop/")
+            if let matched = workshopFiles.first(where: { $0.lowercased().hasSuffix(suffix) }) {
+                return matched
+            }
+            return nil
+        }
+        return nil
+    }
 }
 
 public final class MemoryVFSMount: VFSMount, @unchecked Sendable {
@@ -133,7 +170,7 @@ public final class CompositeVFS: VirtualFileSystem, @unchecked Sendable {
     }
 
     public func readString(_ path: String) throws -> String {
-        let data = try readData(path)
+        let data = VFSPath.stripUTF8BOM(try readData(path))
         if let s = String(data: data, encoding: .utf8) {
             return s
         }

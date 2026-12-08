@@ -44,7 +44,7 @@ struct ShaderStage {
     }
 
     private mutating func declaration(_ raw: [String]) throws {
-        var t = raw.filter { !["highp", "mediump", "lowp", "smooth", "flat", "centroid"].contains($0) }
+        var t = raw.filter { !["highp", "mediump", "lowp", "smooth", "flat", "centroid", "noperspective", "invariant", "static"].contains($0) }
         if t.first == "layout", t.dropFirst().first == "(" {
             t.removeFirst(try ShaderTokens.arguments(t, open: 1).end)
         }
@@ -99,7 +99,8 @@ enum Dialect {
     ]
     static let names: [String: String] = {
         var map = ["frac": "fract", "lerp": "mix", "ddx": "dfdx", "ddy": "dfdy", "dFdx": "dfdx", "dFdy": "dfdy",
-                   "inversesqrt": "rsqrt", "mod": "kabeMod", "sampler2D": "KabeSampler2D", "discard": "discard_fragment()",
+                   "inversesqrt": "rsqrt", "mod": "kabeMod", "fmod": "kabeMod", "rcp": "kabeRcp", "mad": "fma",
+                   "sampler2D": "KabeSampler2D", "discard": "discard_fragment()",
                    "M_PI": "3.14159265359f", "M_PI_HALF": "1.57079632679f", "M_PI_2": "6.28318530718f",
                    "SQRT_2": "1.41421356237f", "SQRT_3": "1.73205080756f"]
         for type in UniformType.allCases { map[type.rawValue] = type.msl }
@@ -159,13 +160,18 @@ enum Dialect {
                 }
             }
             if i < tokens.count, tokens[i] == "(",
-               constructor || structs.contains(t) || ["mul", "saturate", "texSample2D", "texSample2DLod", "texSample2DBias", "texture2D"].contains(t) {
+               constructor || structs.contains(t) || ["mul", "saturate", "atan", "clip", "texSample2D", "texSample2DLod", "texSample2DBias", "texSample2DGrad", "texture2D"].contains(t) {
                 let (raw, end) = try ShaderTokens.arguments(tokens, open: i)
                 let a = try raw.map { try render($0, structs: structs, varWidths: widths, depth: depth + 1) }
                 i = end
                 switch t {
                 case "mul" where a.count == 2: result.append("kabeMul((\(a[0])), (\(a[1])))")
                 case "saturate" where a.count == 1: result.append("clamp(\(a[0]), 0.0f, 1.0f)")
+                case "atan" where a.count == 1: result.append("atan(\(a[0]))")
+                case "atan" where a.count == 2: result.append("atan2(\(a[0]), \(a[1]))")
+                case "clip" where a.count == 1: result.append("kabeClip(\(a[0]))")
+                case "texSample2DGrad" where a.count == 4:
+                    result.append("(\(a[0])).tex.sample((\(a[0])).smp, \(a[1]), gradient2d(\(a[2]), \(a[3])))")
                 case "texture2D", "texSample2D", "texSample2DLod", "texSample2DBias":
                     let plain = t == "texture2D" || t == "texSample2D"
                     if !plain, a.count == 2 {
@@ -226,6 +232,9 @@ enum Dialect {
         inline float4 kabeSamplePackedLod(KabeSampler2D t, float4 p) { return t.tex.sample(t.smp, p.xy, level(p.w)); }
         inline float4 kabeSamplePackedBias(KabeSampler2D t, float4 p) { return t.tex.sample(t.smp, p.xy, bias(p.w)); }
         template<typename T, typename U> inline T kabeMod(T x, U y) { return x - y * floor(x / y); }
+        template<typename T> inline T kabeRcp(T x) { return T(1.0f) / x; }
+        inline void kabeClip(float x) { if (x < 0.0f) discard_fragment(); }
+        template<typename T, int N> inline void kabeClip(vec<T, N> x) { if (any(x < T(0))) discard_fragment(); }
         template<typename A, typename B> inline auto kabeMul(A a, B b) -> decltype(b * a) { return b * a; }
         inline float4 kabeMul(float4 v, float4x4 m) { return m * v; }
         inline float3 kabeMul(float3 v, float3x3 m) { return m * v; }

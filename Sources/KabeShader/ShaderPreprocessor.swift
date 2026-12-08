@@ -119,7 +119,8 @@ private struct Preprocessing {
         guard bytesLeft >= 0 else { throw shaderError("Shader input limit at \(path)") }
         var branches: [Branch] = [], pending: [ExpansionToken] = [], blockComment = false
         var nextMaterial: [String: ShaderValue]?
-        let spliced = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\\\n", with: "")
+        let cleaned = text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
+        let spliced = cleaned.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\\\n", with: "")
         for (index, line) in spliced.components(separatedBy: "\n").enumerated() {
             let (code, comment) = Self.splitComments(line, block: &blockComment)
             let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -191,7 +192,9 @@ private struct Preprocessing {
                         let dir = path.split(separator: "/").dropLast().joined(separator: "/")
                         let paths = file.lowercased().hasPrefix("shaders/") ? [file, "\(dir)/\(file)"] : ["\(dir)/\(file)", "shaders/\(file)", file]
                         let candidates = paths.map(VFSPath.normalize)
-                        guard let found = candidates.first(where: vfs.exists) else { throw KabeError.fileNotFound(file) }
+                        let found = candidates.first(where: vfs.exists)
+                            ?? vfs.resolveWorkshopAsset(file.lowercased().hasPrefix("shaders/") ? file : "shaders/\(file)")
+                        guard let found else { throw KabeError.fileNotFound(file) }
                         try process(vfs.readString(found), found, stack: stack + [key])
                     case "pragma" where name == "once": once.insert(key)
                     case "version", "precision", "extension", "pragma", "line", "": break

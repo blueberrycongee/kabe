@@ -14,6 +14,7 @@ public struct WindowSnapshot: Sendable, Equatable {
     public var alpha: Double
     public var isOnScreen: Bool
     public var isRegularApplication: Bool
+    public var isFocusedApplication: Bool
 
     public init(
         windowID: UInt32 = 0,
@@ -24,7 +25,8 @@ public struct WindowSnapshot: Sendable, Equatable {
         layer: Int = 0,
         alpha: Double = 1,
         isOnScreen: Bool = true,
-        isRegularApplication: Bool = true
+        isRegularApplication: Bool = true,
+        isFocusedApplication: Bool = false
     ) {
         self.windowID = windowID
         self.ownerName = ownerName
@@ -35,6 +37,7 @@ public struct WindowSnapshot: Sendable, Equatable {
         self.alpha = alpha
         self.isOnScreen = isOnScreen
         self.isRegularApplication = isRegularApplication
+        self.isFocusedApplication = isFocusedApplication
     }
 }
 
@@ -54,6 +57,7 @@ public struct CGWindowSnapshotProvider: WindowSnapshotProvider {
         }
         let mainDisplayHeight = CGDisplayBounds(CGMainDisplayID()).height
         let currentProcessID = ProcessInfo.processInfo.processIdentifier
+        let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
         var runningApplications: [Int32: NSRunningApplication?] = [:]
         return rawWindows.compactMap { raw in
             guard let boundsDictionary = raw[kCGWindowBounds as String] as? [String: Any],
@@ -106,7 +110,8 @@ public struct CGWindowSnapshotProvider: WindowSnapshotProvider {
                 layer: Int(numericValue(raw[kCGWindowLayer as String]) ?? 0),
                 alpha: alpha,
                 isOnScreen: isOnScreen,
-                isRegularApplication: runningApp.map { $0.activationPolicy == .regular } ?? true
+                isRegularApplication: runningApp.map { $0.activationPolicy == .regular } ?? true,
+                isFocusedApplication: ownerPID > 0 && ownerPID == frontmostPID
             )
         }
     }
@@ -404,6 +409,7 @@ public struct DisplayOcclusionState: Sendable, Equatable {
     public var coverageRatio: Double
     public var hasFullscreenApplication: Bool
     public var isOccluded: Bool
+    public var hasFocusedApplication: Bool
     public var shouldPauseWallpaper: Bool
     public var alwaysPauseApplications: [String]
     public var keepRunningApplications: [String]
@@ -414,6 +420,7 @@ public struct DisplayOcclusionState: Sendable, Equatable {
         coverageRatio: Double = 0,
         hasFullscreenApplication: Bool = false,
         isOccluded: Bool = false,
+        hasFocusedApplication: Bool = false,
         shouldPauseWallpaper: Bool = false,
         alwaysPauseApplications: [String] = [],
         keepRunningApplications: [String] = [],
@@ -423,6 +430,7 @@ public struct DisplayOcclusionState: Sendable, Equatable {
         self.coverageRatio = coverageRatio
         self.hasFullscreenApplication = hasFullscreenApplication
         self.isOccluded = isOccluded
+        self.hasFocusedApplication = hasFocusedApplication
         self.shouldPauseWallpaper = shouldPauseWallpaper
         self.alwaysPauseApplications = alwaysPauseApplications
         self.keepRunningApplications = keepRunningApplications
@@ -454,6 +462,8 @@ public struct DisplayOcclusionAnalyzer: Sendable, Equatable {
         var allIntersectingRects: [CGRect] = []
         var ordinaryWindowRects: [CGRect] = []
         var hasFullscreen = false
+        var hasFocusedApplication = false
+        var sawTopmostNormalWindow = false
         var alwaysPauseApplications = Set<String>()
         var keepRunningApplications = Set<String>()
         var contributingWindowCount = 0
@@ -476,6 +486,22 @@ public struct DisplayOcclusionAnalyzer: Sendable, Equatable {
                 }
             }
 
+            let isSubstantialNormalWindow = window.layer == 0
+                && intersection.width >= 40 && intersection.height >= 40
+                && !(window.bounds.width < 120 && window.bounds.height < 60)
+            if isSubstantialNormalWindow {
+                let isFirstNormalWindow = !sawTopmostNormalWindow
+                sawTopmostNormalWindow = true
+                if window.isFocusedApplication {
+                    let isFinder = window.bundleIdentifier?.caseInsensitiveCompare("com.apple.finder") == .orderedSame
+                        || window.ownerName.caseInsensitiveCompare("Finder") == .orderedSame
+                    // Clicking the empty Desktop activates Finder without raising background Finder windows above other apps.
+                    if !isFinder || isFirstNormalWindow {
+                        hasFocusedApplication = true
+                    }
+                }
+            }
+
             allIntersectingRects.append(intersection)
             let intersectionRatio = Double(intersection.width * intersection.height) / displayArea
             let isFullscreenLike = intersectionRatio >= configuration.fullscreenCoverageThreshold ||
@@ -493,12 +519,13 @@ public struct DisplayOcclusionAnalyzer: Sendable, Equatable {
         let coverageRatio = min(1, coveredArea / displayArea)
         let ordinaryCoverageRatio = min(1, ordinaryCoveredArea / displayArea)
         let isOccluded = ordinaryCoverageRatio >= configuration.occlusionThreshold
-        let shouldPause = hasFullscreen || isOccluded || !alwaysPauseApplications.isEmpty
+        let shouldPause = hasFullscreen || isOccluded || hasFocusedApplication || !alwaysPauseApplications.isEmpty
         return DisplayOcclusionState(
             displayID: display.id,
             coverageRatio: coverageRatio,
             hasFullscreenApplication: hasFullscreen,
             isOccluded: isOccluded,
+            hasFocusedApplication: hasFocusedApplication,
             shouldPauseWallpaper: shouldPause,
             alwaysPauseApplications: alwaysPauseApplications.sorted(),
             keepRunningApplications: keepRunningApplications.sorted(),
@@ -640,6 +667,14 @@ public enum PowerPolicyEvaluator {
         if state == .playing, !occlusion.alwaysPauseApplications.isEmpty || occlusion.isOccluded {
             switch policy.occludedDesktopAction {
             case .pause: state = .pausedByOcclusion
+            case .throttleFPS: wantsThrottle = true
+            case .keepRunning: break
+            }
+        }
+
+        if state == .playing, occlusion.hasFocusedApplication {
+            switch policy.focusedAppAction {
+            case .pause: state = .pausedByFocusedApp
             case .throttleFPS: wantsThrottle = true
             case .keepRunning: break
             }

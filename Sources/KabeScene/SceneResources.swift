@@ -157,9 +157,10 @@ final class SceneResources {
         self.vfs = CompositeVFS(mounts: [SceneMount(source: vfs), BuiltinAssetsProvider()])
     }
     func json(_ path: String, layer: SceneLayer, effect: SceneEffect? = nil) throws -> SceneBag {
-        let key = JSONKey(layer: layer.id, effect: effect.map(ObjectIdentifier.init), path: path)
+        let resolved = resolveFirstCached([path], key: "json:\(path)") ?? vfs.resolveWorkshopAsset(path) ?? path
+        let key = JSONKey(layer: layer.id, effect: effect.map(ObjectIdentifier.init), path: resolved)
         if let existing = documents[key] { return existing }
-        let raw = try JSONDecoder().decode(SceneFields.self, from: vfs.readData(path))
+        let raw = try JSONDecoder().decode(SceneFields.self, from: VFSPath.stripUTF8BOM(try vfs.readData(resolved)))
         let bag = SceneBag(raw)
         try bridge.bind(bag, layer: layer, effect: effect, vfs: vfs)
         documents[key] = bag
@@ -212,6 +213,7 @@ final class SceneResources {
     func resolveFirstCached(_ candidates: [String], key: String) -> String? {
         if let hit = resolvedPathCache[key] { return hit.isEmpty ? nil : hit }
         let found = candidates.first(where: vfsExistsCached)
+            ?? candidates.lazy.compactMap { self.vfs.resolveWorkshopAsset($0) }.first
         resolvedPathCache[key] = found ?? ""
         return found
     }
@@ -498,7 +500,8 @@ extension SceneResources {
         return result
     }
     func effects(_ effect: SceneEffect, layer: SceneLayer) throws -> [ScenePass] {
-        let file = effect.bag.get("file", ""), path = vfsExistsCached(file) ? file : "effects/\(file)/effect.json"
+        let file = effect.bag.get("file", "")
+        let path = resolveFirstCached([file, "effects/\(file)/effect.json"], key: "eff:\(file)") ?? "effects/\(file)/effect.json"
         let definitionBag = try json(path, layer: layer, effect: effect)
         let key = EffectPassCacheKey(layer: layer.id, effect: ObjectIdentifier(effect))
         if let cached = effectPassCache[key],

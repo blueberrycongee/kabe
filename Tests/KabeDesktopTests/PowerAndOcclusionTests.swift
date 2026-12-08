@@ -184,6 +184,64 @@ final class PowerPolicyEvaluatorTests: XCTestCase {
         let unmuted = PowerPolicyEvaluator.evaluate(occlusion: occlusion(), policy: policy, isOtherAudioPlaying: true)
         XCTAssertFalse(unmuted.shouldMuteAudio)
     }
+
+    func testFocusedAppPausesWallpaperAndRespectsFinderDesktopRule() {
+        let display = TestFixtures.display(id: 1, x: 0, width: 1440, height: 900)
+        let analyzer = DisplayOcclusionAnalyzer()
+
+        // Non-fullscreen focused foreground app (only ~25% screen coverage) pauses wallpaper by default.
+        let focusedEditor = WindowSnapshot(
+            ownerName: "iTerm2",
+            bundleIdentifier: "com.googlecode.iterm2",
+            ownerPID: 500,
+            bounds: CGRect(x: 200, y: 150, width: 700, height: 450),
+            isFocusedApplication: true
+        )
+        let editorState = analyzer.analyze(display: display, windows: [focusedEditor])
+        XCTAssertFalse(editorState.hasFullscreenApplication)
+        XCTAssertFalse(editorState.isOccluded)
+        XCTAssertTrue(editorState.hasFocusedApplication)
+
+        let paused = PowerPolicyEvaluator.evaluate(occlusion: editorState, policy: .balanced)
+        XCTAssertEqual(paused.playbackState, .pausedByFocusedApp)
+        XCTAssertEqual(paused.effectiveFPS, 0)
+
+        var throttlePolicy = PowerPolicy.balanced
+        throttlePolicy.focusedAppAction = .throttleFPS
+        let throttled = PowerPolicyEvaluator.evaluate(occlusion: editorState, policy: throttlePolicy)
+        XCTAssertEqual(throttled.playbackState, .playing)
+        XCTAssertEqual(throttled.effectiveFPS, throttlePolicy.batteryFPS)
+
+        var keepRunningPolicy = PowerPolicy.balanced
+        keepRunningPolicy.focusedAppAction = .keepRunning
+        let running = PowerPolicyEvaluator.evaluate(occlusion: editorState, policy: keepRunningPolicy)
+        XCTAssertEqual(running.playbackState, .playing)
+        XCTAssertEqual(running.effectiveFPS, keepRunningPolicy.targetFPS)
+
+        // Clicking empty Desktop activates Finder without raising a background Finder window above Chrome -> must keep playing.
+        let chromeInFront = WindowSnapshot(
+            ownerName: "Google Chrome",
+            bundleIdentifier: "com.google.Chrome",
+            ownerPID: 600,
+            bounds: CGRect(x: 100, y: 100, width: 600, height: 400),
+            isFocusedApplication: false
+        )
+        let finderBehind = WindowSnapshot(
+            ownerName: "Finder",
+            bundleIdentifier: "com.apple.finder",
+            ownerPID: 700,
+            bounds: CGRect(x: 150, y: 150, width: 600, height: 400),
+            isFocusedApplication: true
+        )
+        let desktopClickedState = analyzer.analyze(display: display, windows: [chromeInFront, finderBehind])
+        XCTAssertFalse(desktopClickedState.hasFocusedApplication)
+        XCTAssertEqual(PowerPolicyEvaluator.evaluate(occlusion: desktopClickedState, policy: .balanced).playbackState, .playing)
+
+        // Raising Finder window to topmost DOES count as a focused foreground app.
+        let finderFocusedState = analyzer.analyze(display: display, windows: [finderBehind, chromeInFront])
+        XCTAssertTrue(finderFocusedState.hasFocusedApplication)
+        XCTAssertEqual(PowerPolicyEvaluator.evaluate(occlusion: finderFocusedState, policy: .balanced).playbackState, .pausedByFocusedApp)
+    }
 }
 
 @MainActor

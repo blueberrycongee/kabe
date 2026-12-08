@@ -329,4 +329,93 @@ extension KabeSceneTests {
         // Cloned layer starts red, then its cloned TintEffect pass script reads shared.tintAmount = 1.0 -> pure green!
         #expect(center.x < 15 && center.y > 240 && center.z < 15)
     }
+
+    @Test func workshopIdRemapsCreateLayerAndDynamicScriptPropertiesBindUser() async throws {
+        let barScript = """
+        'use strict';
+        export let __workshopId = '2652493753';
+        export var scriptProperties = createScriptProperties()
+            .addCheckbox({ name: 'useBlue', label: 'Blue', value: false })
+            .finish();
+        let spawned = null;
+        export function init(value) {
+            spawned = thisScene.createLayer('models/bar.json');
+            spawned.origin = new Vec3(48, 32, 0);
+            spawned.size = new Vec2(32, 32);
+            return value;
+        }
+        export function update(value) {
+            if (spawned) {
+                spawned.color = scriptProperties.useBlue ? new Vec3(0, 0, 1) : new Vec3(1, 0, 0);
+            }
+            return value;
+        }
+        """
+        let barModel = """
+        { "width": 32, "height": 32, "material": "materials/workshop/2652493753/bar.json" }
+        """
+        let barMaterial = """
+        { "passes": [{ "shader": "genericimage2", "blending": "normal", "cullmode": "nocull", "depthtest": "disabled", "depthwrite": "disabled", "textures": ["util/white"] }] }
+        """
+        let r = try await headless(
+            wallpaper([
+                [
+                    "id": 1,
+                    "name": "spawner",
+                    "origin": "0 0 0",
+                    "visible": [
+                        "script": barScript,
+                        "scriptproperties": [
+                            "useBlue": ["user": "altblue", "value": false]
+                        ],
+                        "value": true,
+                    ],
+                ],
+            ], files: [
+                "models/workshop/2652493753/bar.json": Data(barModel.utf8),
+                "materials/workshop/2652493753/bar.json": Data(barMaterial.utf8),
+            ]))
+        let redFrame = try pixels(r, dt: 0.016)
+        let red = rgb(redFrame, 48, 32)
+        #expect(red.x > 240 && red.y < 15 && red.z < 15)
+        #expect(r.renderer.runtimeWarnings.isEmpty)
+
+        // Toggle user property bound inside scriptproperties -> live update to blue!
+        r.renderer.updateUserProperties(["altblue": .bool(true)])
+        let blueFrame = try pixels(r, dt: 0.016)
+        let blue = rgb(blueFrame, 48, 32)
+        #expect(blue.x < 15 && blue.y < 15 && blue.z > 240)
+    }
+
+    @Test func brokenLayerEffectAndScriptAreIsolatedWithoutCrashingScene() async throws {
+        let r = try await headless(
+            wallpaper([
+                [
+                    "id": 1,
+                    "name": "backdrop",
+                    "image": "util/white",
+                    "origin": "48 32 0",
+                    "size": "96 64",
+                    "color": "0 1 0",
+                    "alpha": ["script": "this is invalid js {{{", "value": 1.0],
+                    "effects": [[
+                        "file": "effects/nonexistent_effect/effect.json",
+                        "name": "MissingEffect",
+                        "visible": true,
+                    ]],
+                ],
+                [
+                    "id": 2,
+                    "name": "broken_layer",
+                    "image": "models/completely_missing_model.json",
+                    "origin": "48 32 0",
+                    "size": "32 32",
+                ],
+            ]))
+        let frame = try pixels(r, dt: 0.016)
+        let center = rgb(frame, 48, 32)
+        // Scene still renders the healthy green backdrop cleanly despite the broken script, effect, and sibling layer!
+        #expect(center.x < 15 && center.y > 240 && center.z < 15)
+        #expect(r.renderer.runtimeWarnings.count >= 3)
+    }
 }

@@ -178,6 +178,7 @@ final class SceneLayer: ScriptLayerProxy {
     let textureAnimation = SceneAnimation([:])
     let videoTexture = Mutex<SceneVideoTextureProxy?>(nil)
     let parent = Mutex<SceneLayer?>(nil)
+    let childrenProvider = Mutex<(() -> [SceneLayer])?>(nil)
 
     func attachVideo(_ controller: VideoWallpaperController) {
         videoTexture.withLock { current in
@@ -323,6 +324,19 @@ final class SceneLayer: ScriptLayerProxy {
     func pause() { bag["playing"] = .bool(false); textureAnimation.pause() }
     func stop() { pause(); textureAnimation.stop() }
     func getParent() -> (any ScriptLayerProxy)? { parent.withLock { $0 } }
+    func setParent(_ newParent: (any ScriptLayerProxy)?) {
+        if let sceneParent = newParent as? SceneLayer {
+            guard sceneParent !== self else { return }
+            parent.withLock { $0 = sceneParent }
+            bag["parent"] = .number(Double(sceneParent.id))
+        } else {
+            parent.withLock { $0 = nil }
+            bag["parent"] = .null
+        }
+    }
+    func getChildren() -> [any ScriptLayerProxy] {
+        childrenProvider.withLock { $0?() ?? [] }
+    }
     func getEffect(named name: String) -> (any ScriptEffectProxy)? { effects.first { $0.name == name } }
     func getEffect(at index: Int) -> (any ScriptEffectProxy)? { effects.indices.contains(index) ? effects[index] : nil }
     var effectCount: Int { effects.count }
@@ -740,12 +754,20 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
     private var propertyAnimations: [PropertyKeyframeAnimation] = []
     private var propertyAnimationGroups: [ObjectIdentifier: [String: PropertyKeyframeAnimationProxy]] = [:]
     private var setters: [String: [(ScriptValue) -> Void]] = [:]
+    private(set) var warnings: [String] = []
+    private var seenWarningKeys = Set<String>()
+
+    func recordWarning(key: String, message: String) {
+        guard seenWarningKeys.insert(key).inserted else { return }
+        warnings.append(message)
+    }
 
     init(_ document: SceneDocument, users: [String: UserPropertyValue]) throws {
         self.users = users
         general = SceneBag(document.general); camera = SceneBag(document.camera)
         initialLayerConfigs = document.objects.map { ($0.name, $0.fields) }
         layers = document.objects.map(SceneLayer.init)
+        for l in layers { attachChildrenProvider(to: l) }
         try linkParents()
     }
     func linkParents() throws {
@@ -839,10 +861,37 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
                     let vm = engine ?? SceneScriptEngine(host: self)
                     engine = vm
                     let script = source.hasSuffix(".js") && vfs.exists(source) ? try vfs.readString(source) : source
+                    let scriptPropOverrides = bound.scriptProperties.mapValues { rawProp -> ScriptValue in
+                        if rawProp.envelope != nil, let boundProp = try? SceneBoundValue<ShaderValue>(raw: rawProp) {
+                            if let userKey = boundProp.user, let initialUser = users[userKey] {
+                                return self.conditionedScriptValue(ScriptValue(initialUser), condition: boundProp.userCondition)
+                            }
+                            return boundProp.value.scriptVectorOrValue
+                        }
+                        return rawProp.scriptVectorOrValue
+                    }
                     let instance = vm.loadScript(
                         script, layer: layer, effect: effect,
-                        scriptPropertyOverrides: bound.scriptProperties.mapValues(\.scriptVectorOrValue))
-                    guard instance.isValid else { throw KabeError.scriptExecutionFailed(instance.lastError ?? key) }
+                        scriptPropertyOverrides: scriptPropOverrides)
+                    guard instance.isValid else {
+                        let owner = layer?.name ?? "scene"
+                        recordWarning(
+                            key: "script:\(owner):\(key):\(instance.lastError ?? "")",
+                            message: "Script on '\(owner).\(key)' disabled: \(instance.lastError ?? "compile/load error")")
+                        return
+                    }
+                    for (propName, rawProp) in bound.scriptProperties {
+                        guard rawProp.envelope != nil,
+                              let boundProp = try? SceneBoundValue<ShaderValue>(raw: rawProp),
+                              let userKey = boundProp.user else { continue }
+                        let condition = boundProp.userCondition
+                        let propSetter: (ScriptValue) -> Void = { [weak self, weak instance] rawValue in
+                            guard let self, let instance, rawValue != .null else { return }
+                            let conditioned = self.conditionedScriptValue(rawValue, condition: condition)
+                            instance.setScriptProperty(propName, value: conditioned)
+                        }
+                        setters[userKey, default: []].append(propSetter)
+                    }
                     let get: () -> ScriptValue = {
                         let v = read()
                         return ["text", "font", "name"].contains(key) ? v.scriptValue : v.scriptVectorOrValue
@@ -911,19 +960,25 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
         return Self.rawScriptValue(.object(initialLayerConfigs[index].fields))
     }
 
+    func resolveAssetPath(_ path: String, workshopID: String?) -> String {
+        runtimeVFS?.resolveWorkshopAsset(path, workshopID: workshopID) ?? path
+    }
+
     func createLayer(path: String) -> (any ScriptLayerProxy)? {
+        let resolvedPath = resolveAssetPath(path, workshopID: nil)
         let id = (layers.map(\.id).max() ?? 0) + 1
         let fields: SceneFields = [
             "id": .number(Double(id)),
-            "image": .string(path),
+            "image": .string(resolvedPath),
             "origin": .string("0 0 0"),
             "scale": .string("1 1 1"),
             "angles": .string("0 0 0"),
             "visible": .bool(true),
             "alpha": .number(1),
-            "name": .string((path as NSString).lastPathComponent)
+            "name": .string((resolvedPath as NSString).lastPathComponent)
         ]
         let layer = SceneLayer(SceneObject(id: id, kind: .image, fields: fields))
+        attachChildrenProvider(to: layer)
         layers.append(layer)
         layerOrderRevision &+= 1
         if let vfs = runtimeVFS {
@@ -939,6 +994,7 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
         fields["id"] = .number(Double(id))
         let kind = SceneDocument.resolveKind(for: fields)
         let layer = SceneLayer(SceneObject(id: id, kind: kind, fields: fields))
+        attachChildrenProvider(to: layer)
         layers.append(layer)
         layerOrderRevision &+= 1
         if let vfs = runtimeVFS {
@@ -948,6 +1004,15 @@ final class SceneScriptBridge: SceneScriptHost, @unchecked Sendable {
             try? linkParents()
         }
         return layer
+    }
+
+    private func attachChildrenProvider(to layer: SceneLayer) {
+        layer.childrenProvider.withLock {
+            $0 = { [weak self, weak layer] in
+                guard let self, let layer else { return [] }
+                return self.layers.filter { $0.parent.withLock { $0 } === layer }
+            }
+        }
     }
 
     func sortLayer(_ proxy: any ScriptLayerProxy, index: Int) {

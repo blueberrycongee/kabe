@@ -312,6 +312,9 @@ enum RuntimeAndAudioCommands {
         }
         let url = URL(fileURLWithPath: outputPath)
         try renderer.writePNG(to: url)
+        for warning in renderer.renderer.runtimeWarnings {
+            fputs("[kabe warning] \(warning)\n", stderr)
+        }
         let output = RenderOutput(width: renderer.width, height: renderer.height, frames: frames,
                                   elapsedSeconds: CACurrentMediaTime() - start, outputPath: url.path, device: deviceName)
         if opts.json { try emitJSON(output) } else {

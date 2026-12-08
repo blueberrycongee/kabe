@@ -78,6 +78,7 @@ public final class SceneScriptEngine: @unchecked Sendable {
     private var orderedInstances: [ScriptInstance] = []
     internal private(set) var updateFastPathInstances: [ScriptInstance] = []
     private var capturedLogs: [ScriptLogMessage] = []
+    internal var activeWorkshopID: String?
 
     private var engineJSObject: JSValue?
     private let frametimePropertyName: JSStringRef = JSStringCreateWithUTF8CString("_frametime")
@@ -211,6 +212,8 @@ public final class SceneScriptEngine: @unchecked Sendable {
             )
             let jsCreateScriptProperties = makeCreateScriptPropertiesFunction(overrides: scriptPropertyOverrides)
 
+            let previousWorkshopID = activeWorkshopID
+            activeWorkshopID = preprocessed.workshopIDHint
             let exports = factory.call(withArguments: [
                 jsLayer,
                 jsObject,
@@ -218,14 +221,19 @@ public final class SceneScriptEngine: @unchecked Sendable {
                 jsScene,
                 jsCreateScriptProperties,
             ])
+            activeWorkshopID = previousWorkshopID
 
             if let runtimeError = consumeException(scriptID: id, contextLabel: "load") {
-                let instance = ScriptInstance(id: id, engine: self, exportsValue: nil, initialError: runtimeError, layer: layer)
+                let instance = ScriptInstance(
+                    id: id, engine: self, exportsValue: nil, initialError: runtimeError,
+                    layer: layer, workshopIDHint: preprocessed.workshopIDHint)
                 registerActiveInstance(instance)
                 return instance
             }
 
-            let instance = ScriptInstance(id: id, engine: self, exportsValue: exports, initialError: nil, layer: layer)
+            let instance = ScriptInstance(
+                id: id, engine: self, exportsValue: exports, initialError: nil,
+                layer: layer, workshopIDHint: preprocessed.workshopIDHint)
             registerActiveInstance(instance)
             return instance
         }
@@ -870,13 +878,13 @@ public final class SceneScriptEngine: @unchecked Sendable {
             return sec / 86400.0
         }
         let registerAsset: @convention(block) (String) -> String = { [weak self] path in
-            if let self {
-                if !self.registeredAssetsStorage.contains(path) {
-                    self.registeredAssetsStorage.append(path)
-                }
-                self.host?.registerAsset(path)
+            guard let self else { return path }
+            let resolved = self.host?.resolveAssetPath(path, workshopID: self.activeWorkshopID) ?? path
+            if !self.registeredAssetsStorage.contains(resolved) {
+                self.registeredAssetsStorage.append(resolved)
             }
-            return path
+            self.host?.registerAsset(resolved)
+            return resolved
         }
         let syncAudioBuffer: @convention(block) (JSValue) -> Void = { [weak self] buffer in
             self?.syncAudioBufferInPlace(buffer)
@@ -1109,12 +1117,18 @@ public final class SceneScriptEngine: @unchecked Sendable {
         }
         let sceneCreateLayer: @convention(block) (String) -> Int = { [weak self] path in
             guard let self else { return 0 }
-            return self.registerLayerHandle(self.host?.createLayer(path: path))
+            let resolved = self.host?.resolveAssetPath(path, workshopID: self.activeWorkshopID) ?? path
+            return self.registerLayerHandle(self.host?.createLayer(path: resolved))
         }
         let sceneCreateLayerFromConfig: @convention(block) (JSValue) -> Int = { [weak self] jsConfig in
             guard let self else { return 0 }
             let sv = ScriptValueBridge.scriptValue(from: jsConfig, in: self.context)
-            guard case .object(let dict) = sv else { return 0 }
+            guard case .object(var dict) = sv else { return 0 }
+            for key in ["image", "model", "particle", "material"] {
+                if case .string(let rawPath) = dict[key], !rawPath.isEmpty {
+                    dict[key] = .string(self.host?.resolveAssetPath(rawPath, workshopID: self.activeWorkshopID) ?? rawPath)
+                }
+            }
             return self.registerLayerHandle(self.host?.createLayer(config: dict))
         }
         let sceneGetInitialLayerConfigByName: @convention(block) (String) -> JSValue = { [weak self] name in
@@ -1282,6 +1296,17 @@ public final class SceneScriptEngine: @unchecked Sendable {
             guard let self else { return 0 }
             return self.registerLayerHandle(self.layerHandles[h]?.getParent())
         }
+        let layerSetParent: @convention(block) (Int, Int) -> Void = { [weak self] h, parentHandle in
+            guard let self, let layer = self.layerHandles[h] else { return }
+            let parentLayer = parentHandle == 0 ? nil : self.layerHandles[parentHandle]
+            layer.setParent(parentLayer)
+        }
+        let layerGetChildren: @convention(block) (Int) -> JSValue = { [weak self] h in
+            guard let self else { return JSValue(object: [], in: JSContext.current())! }
+            let children = self.layerHandles[h]?.getChildren() ?? []
+            let handles = children.map { self.registerLayerHandle($0) }
+            return JSValue(object: handles, in: self.context)
+        }
         let layerGetEffectByName: @convention(block) (Int, String) -> Int = { [weak self] h, name in
             guard let self else { return 0 }
             return self.registerEffectHandle(self.layerHandles[h]?.getEffect(named: name))
@@ -1349,6 +1374,8 @@ public final class SceneScriptEngine: @unchecked Sendable {
         bridge.setObject(unsafeBitCast(layerPause, to: AnyObject.self), forKeyedSubscript: "layerPause" as NSString)
         bridge.setObject(unsafeBitCast(layerStop, to: AnyObject.self), forKeyedSubscript: "layerStop" as NSString)
         bridge.setObject(unsafeBitCast(layerGetParent, to: AnyObject.self), forKeyedSubscript: "layerGetParent" as NSString)
+        bridge.setObject(unsafeBitCast(layerSetParent, to: AnyObject.self), forKeyedSubscript: "layerSetParent" as NSString)
+        bridge.setObject(unsafeBitCast(layerGetChildren, to: AnyObject.self), forKeyedSubscript: "layerGetChildren" as NSString)
         bridge.setObject(unsafeBitCast(layerGetEffectByName, to: AnyObject.self), forKeyedSubscript: "layerGetEffectByName" as NSString)
         bridge.setObject(unsafeBitCast(layerGetEffectByIndex, to: AnyObject.self), forKeyedSubscript: "layerGetEffectByIndex" as NSString)
         bridge.setObject(unsafeBitCast(layerGetEffectCount, to: AnyObject.self), forKeyedSubscript: "layerGetEffectCount" as NSString)

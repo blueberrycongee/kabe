@@ -187,6 +187,7 @@ public enum PlaybackState: String, Codable, Sendable, Equatable {
     case pausedByUser
     case pausedByFullscreen
     case pausedByOcclusion
+    case pausedByFocusedApp
     case pausedByBattery
     case pausedByLockScreen
     case stopped
@@ -198,6 +199,7 @@ public struct PowerPolicy: Codable, Sendable, Equatable {
     public var lowPowerModeAction: PauseBehavior
     public var fullscreenAction: PauseBehavior
     public var occludedDesktopAction: PauseBehavior
+    public var focusedAppAction: PauseBehavior
     public var muteWhenOtherAudioPlays: Bool
     public var resolutionScale: Float
 
@@ -213,6 +215,7 @@ public struct PowerPolicy: Codable, Sendable, Equatable {
         lowPowerModeAction: .pause,
         fullscreenAction: .pause,
         occludedDesktopAction: .pause,
+        focusedAppAction: .pause,
         muteWhenOtherAudioPlays: true,
         resolutionScale: 1.0
     )
@@ -223,6 +226,7 @@ public struct PowerPolicy: Codable, Sendable, Equatable {
         lowPowerModeAction: PauseBehavior = .pause,
         fullscreenAction: PauseBehavior = .pause,
         occludedDesktopAction: PauseBehavior = .pause,
+        focusedAppAction: PauseBehavior = .pause,
         muteWhenOtherAudioPlays: Bool = true,
         resolutionScale: Float = 1.0
     ) {
@@ -231,6 +235,7 @@ public struct PowerPolicy: Codable, Sendable, Equatable {
         self.lowPowerModeAction = lowPowerModeAction
         self.fullscreenAction = fullscreenAction
         self.occludedDesktopAction = occludedDesktopAction
+        self.focusedAppAction = focusedAppAction
         self.muteWhenOtherAudioPlays = muteWhenOtherAudioPlays
         self.resolutionScale = resolutionScale
     }
@@ -243,6 +248,7 @@ public struct PowerPolicy: Codable, Sendable, Equatable {
             lowPowerModeAction: try container.decodeIfPresent(PauseBehavior.self, forKey: .lowPowerModeAction) ?? .pause,
             fullscreenAction: try container.decodeIfPresent(PauseBehavior.self, forKey: .fullscreenAction) ?? .pause,
             occludedDesktopAction: try container.decodeIfPresent(PauseBehavior.self, forKey: .occludedDesktopAction) ?? .pause,
+            focusedAppAction: try container.decodeIfPresent(PauseBehavior.self, forKey: .focusedAppAction) ?? .pause,
             muteWhenOtherAudioPlays: try container.decodeIfPresent(Bool.self, forKey: .muteWhenOtherAudioPlays) ?? true,
             resolutionScale: try container.decodeIfPresent(Float.self, forKey: .resolutionScale) ?? 1.0
         )
