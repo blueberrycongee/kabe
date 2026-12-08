@@ -64,6 +64,19 @@ if [[ -d "${OUT_APP}/Contents/Frameworks" ]]; then
   done
 fi
 
+# 1b. Sign embedded KabeScreenSaver.saver inside-out before signing the outer app bundle
+SAVER_BUNDLE="${OUT_APP}/Contents/Resources/KabeScreenSaver.saver"
+SAVER_ENTITLEMENTS="${REPO_ROOT}/Resources/KabeScreenSaver.entitlements"
+if [[ -d "$SAVER_BUNDLE" ]]; then
+  echo "==> Signing embedded KabeScreenSaver.saver"
+  if [[ -d "${SAVER_BUNDLE}/Contents/Frameworks" ]]; then
+    find "${SAVER_BUNDLE}/Contents/Frameworks" -type f \( -name "*.dylib" -o -perm -111 \) -print0 | while IFS= read -r -d '' bin; do
+      codesign "${COMMON_SIGN_ARGS[@]}" "$bin"
+    done
+  fi
+  codesign "${COMMON_SIGN_ARGS[@]}" --entitlements "$SAVER_ENTITLEMENTS" "$SAVER_BUNDLE"
+fi
+
 # 2. Sign outer app bundle with Hardened Runtime entitlements
 codesign "${COMMON_SIGN_ARGS[@]}" --entitlements "$ENTITLEMENTS" "$OUT_APP"
 

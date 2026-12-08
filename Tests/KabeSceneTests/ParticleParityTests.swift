@@ -232,4 +232,74 @@ import simd
         }
     }
 
+    @Test func transparentAndDegenerateSpritesAreCulledFromBatches() throws {
+        var zeroAlphaDef = baseParticleDefinition(
+            initializers: [
+                ["name": "alpharandom", "min": 0.0, "max": 0.0],
+                ["name": "sizerandom", "min": 16, "max": 16],
+            ],
+            emitterExtra: ["instantaneous": 4]
+        )
+        zeroAlphaDef["maxcount"] = 4
+        var zeroAlphaSystem = SceneParticleSystem(definition: try bag(zeroAlphaDef), seed: 41)
+        zeroAlphaSystem.advance(1.0 / 60.0, cursor: .zero, emitter: matrix_identity_float4x4)
+        #expect(zeroAlphaSystem.count == 4)
+        #expect(zeroAlphaSystem.batches(right: [1, 0, 0], up: [0, 1, 0], sequence: try animatedWhite()).isEmpty)
+
+        var tinySizeDef = baseParticleDefinition(
+            initializers: [
+                ["name": "alpharandom", "min": 1.0, "max": 1.0],
+                ["name": "sizerandom", "min": 0.005, "max": 0.005],
+            ],
+            emitterExtra: ["instantaneous": 4]
+        )
+        tinySizeDef["maxcount"] = 4
+        var tinySizeSystem = SceneParticleSystem(definition: try bag(tinySizeDef), seed: 43)
+        tinySizeSystem.advance(1.0 / 60.0, cursor: .zero, emitter: matrix_identity_float4x4)
+        #expect(tinySizeSystem.count == 4)
+        #expect(tinySizeSystem.batches(right: [1, 0, 0], up: [0, 1, 0], sequence: try animatedWhite()).isEmpty)
+    }
+
+    @Test func perspectiveHighDensityParticleSystemRemainsExactAndBounded() throws {
+        var def = baseParticleDefinition(
+            operators: [
+                ["name": "movement", "gravity": "0 0 0"],
+                ["name": "oscillateposition", "frequencymin": 10, "frequencymax": 20, "scalemin": 5, "scalemax": 10, "mask": "75 75 25"],
+            ],
+            initializers: [
+                ["name": "lifetimerandom", "min": 0.8, "max": 0.8],
+                ["name": "sizerandom", "min": 75, "max": 100, "exponent": 30],
+                ["name": "alpharandom", "min": 0.5, "max": 0.7],
+                ["name": "velocityrandom", "min": "-500 -250 -500", "max": "500 -750 500"],
+            ],
+            emitterExtra: [
+                "name": "sphererandom",
+                "rate": 25000,
+                "instantaneous": 500,
+                "distancemin": 1,
+                "distancemax": 2000,
+                "directions": "1 1 0.3",
+            ]
+        )
+        def["maxcount"] = 25000
+        def["flags"] = 7 // worldspace | spritenoframeblending | perspective
+        def["animationmode"] = "randomframe"
+
+        var system = SceneParticleSystem(definition: try bag(def), seed: 45)
+        let world = translation(SIMD3<Float>(960, 540, 0))
+        let tex = try animatedWhite()
+        for _ in 0..<60 {
+            system.advance(1.0 / 60.0, cursor: .zero, emitter: world)
+        }
+        #expect(system.count > 15_000 && system.count <= 25_000)
+        let batches = system.batches(right: [1, 0, 0], up: [0, 1, 0], sequence: tex, world: world, canvasCenter: [960, 540])
+        #expect(batches.count == 1)
+        let verts = try #require(batches.first?.vertices)
+        #expect(verts.count > 0 && verts.count % 6 == 0)
+        for v in verts.prefix(120) {
+            #expect(v.position.x.isFinite && v.position.y.isFinite && v.position.z.isFinite)
+            #expect(v.color.w >= 0.49 && v.color.w <= 0.71)
+        }
+    }
+
 }

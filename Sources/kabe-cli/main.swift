@@ -37,6 +37,8 @@ enum KabeCLI {
                 try await RuntimeAndAudioCommands.runRender(args: rest)
             case "benchmark":
                 try await RuntimeAndAudioCommands.runBenchmark(args: rest)
+            case "audit":
+                try await AuditCommand.run(args: rest)
             case "run":
                 try RuntimeAndAudioCommands.runRun(args: rest)
             default:
@@ -71,6 +73,7 @@ enum KabeCLI {
           audio-check                       Self-test vDSP FFT spectrum analyzer & system audio status
           render <wallpaper-dir>            Render a scene to PNG with Metal
           benchmark <wallpaper-dir>         Measure Metal scene frame timings
+          audit <dir-or-root>               Batch-audit wallpapers and write parity metrics + PNGs
           run <wallpaper-dir>               Run a wallpaper on the macOS desktop
           version                           Print CLI version
 

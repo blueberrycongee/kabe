@@ -13,6 +13,52 @@ packages:
     path: .
 
 targets:
+  KabeScreenSaver:
+    type: bundle
+    platform: macOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: Sources/KabeScreenSaver
+    dependencies:
+      - package: Kabe
+        product: KabeCore
+      - package: Kabe
+        product: KabeScene
+      - package: Kabe
+        product: KabeVideo
+      - package: Kabe
+        product: KabeDesktop
+      - sdk: ScreenSaver.framework
+      - sdk: MetalKit.framework
+    settings:
+      base:
+        PRODUCT_NAME: KabeScreenSaver
+        PRODUCT_BUNDLE_IDENTIFIER: dev.blueberrycongee.kabe.screensaver
+        WRAPPER_EXTENSION: saver
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        ARCHS: arm64
+        ONLY_ACTIVE_ARCH: YES
+        MACOSX_DEPLOYMENT_TARGET: "15.0"
+        SWIFT_VERSION: "6.0"
+        SWIFT_STRICT_CONCURRENCY: complete
+        GENERATE_INFOPLIST_FILE: YES
+        ENABLE_HARDENED_RUNTIME: YES
+        CODE_SIGN_ENTITLEMENTS: Resources/KabeScreenSaver.entitlements
+        CODE_SIGN_STYLE: Automatic
+        SKIP_INSTALL: YES
+    info:
+      path: .kabe-cache/KabeScreenSaver-Info.plist
+      properties:
+        CFBundleName: Kabe
+        CFBundleDisplayName: Kabe
+        CFBundleIdentifier: dev.blueberrycongee.kabe.screensaver
+        CFBundlePackageType: BNDL
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+        LSMinimumSystemVersion: "15.0"
+        NSPrincipalClass: KabeScreenSaverView
+
   Kabe:
     type: application
     platform: macOS
@@ -23,6 +69,10 @@ targets:
       - path: Resources/AppIcon.icns
         buildPhase: resources
     dependencies:
+      - target: KabeScreenSaver
+        embed: true
+        copy:
+          destination: resources
       - package: Kabe
         product: KabeCore
       - package: Kabe

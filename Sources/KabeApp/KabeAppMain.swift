@@ -8,14 +8,21 @@ extension Notification.Name {
 
 @MainActor
 public final class KabeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private static weak var shared: KabeAppDelegate?
     private static weak var appState: KabeAppState?
+    static let isControlCenterProcess: Bool = CommandLine.arguments.contains("--control-center")
+    static let forceInProcessUI: Bool = CommandLine.arguments.contains("--in-process")
 
     private var mainWindowController: NSWindowController?
     private var mainWindowOpen = false
     private var mainWindowVisible = false
+    private var ipcServer: KabeIPCServer?
+    private var controlCenterProcess: Process?
+    private var terminationObserver: (any NSObjectProtocol)?
 
     public override init() {
         super.init()
+        Self.shared = self
     }
 
     static func attach(appState: KabeAppState) {
@@ -23,7 +30,7 @@ public final class KabeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     static func refreshActivationPolicy() {
-        guard let delegate = NSApp.delegate as? KabeAppDelegate else { return }
+        guard let delegate = Self.shared ?? (NSApp.delegate as? KabeAppDelegate) else { return }
         delegate.updateActivationPolicy()
     }
 
@@ -36,15 +43,55 @@ public final class KabeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     static func presentMainWindow() {
-        guard let delegate = NSApp.delegate as? KabeAppDelegate else {
+        guard let delegate = Self.shared ?? (NSApp.delegate as? KabeAppDelegate) else {
             activateForMainWindowPresentation()
             return
         }
         delegate.presentMainWindowInternal()
     }
 
+    private var shouldUseOutOfProcessControlCenter: Bool {
+        guard !Self.isControlCenterProcess, !Self.forceInProcessUI else { return false }
+        guard let execURL = Bundle.main.executableURL,
+              Bundle.main.bundleURL.pathExtension == "app",
+              FileManager.default.isExecutableFile(atPath: execURL.path) else {
+            return false
+        }
+        return ipcServer?.isRunning == true
+    }
+
     public func applicationDidFinishLaunching(_ notification: Notification) {
+        if Self.isControlCenterProcess {
+            presentMainWindowInProcess()
+            return
+        }
+
+        // Single-instance guard: if a Kabe engine daemon is already running, hand off and exit cleanly.
+        let probeClient = KabeIPCClient()
+        if !Self.forceInProcessUI, probeClient.isServerReachable(timeout: 0.25) {
+            Task {
+                _ = try? await probeClient.send(.openMainWindow, timeout: 1.0)
+                NSApp.terminate(nil)
+            }
+            return
+        }
+
+        startIPCServerIfNeeded()
+        updateActivationPolicy()
         presentMainWindowInternal()
+    }
+
+    public func applicationWillTerminate(_ notification: Notification) {
+        if let observer = terminationObserver {
+            NotificationCenter.default.removeObserver(observer)
+            terminationObserver = nil
+        }
+        if let child = controlCenterProcess, child.isRunning {
+            child.terminate()
+        }
+        controlCenterProcess = nil
+        ipcServer?.stop()
+        ipcServer = nil
     }
 
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
@@ -52,6 +99,83 @@ public final class KabeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         // is true even when the control-center window is closed. Always surface the main window.
         presentMainWindowInternal()
         return false
+    }
+
+    private func startIPCServerIfNeeded() {
+        guard ipcServer == nil else { return }
+        let server = KabeIPCServer { request in
+            await MainActor.run {
+                KabeAppDelegate.sharedIPCDispatch(request)
+            }.value
+        }
+        do {
+            try server.start()
+            ipcServer = server
+        } catch {
+            // Non-fatal: fall back to in-process window mode if socket cannot bind.
+            ipcServer = nil
+        }
+    }
+
+    private static func sharedIPCDispatch(_ request: KabeIPCRequest) -> Task<KabeIPCResponse, Never> {
+        Task { @MainActor in
+            guard let state = Self.appState else {
+                return .error("Kabe engine state unavailable")
+            }
+            return await state.handleIPCRequest(request) {
+                Self.presentMainWindow()
+            }
+        }
+    }
+
+    private func presentMainWindowInternal() {
+        if Self.isControlCenterProcess {
+            presentMainWindowInProcess()
+            return
+        }
+        if shouldUseOutOfProcessControlCenter {
+            launchOrFocusOutOfProcessControlCenter()
+            return
+        }
+        presentMainWindowInProcess()
+    }
+
+    private func launchOrFocusOutOfProcessControlCenter() {
+        // Dismiss the MenuBarExtra popover before activating the separate Control Center process.
+        let desktopLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)))
+        if let keyWindow = NSApp.keyWindow, keyWindow.level != desktopLevel {
+            keyWindow.orderOut(nil)
+        }
+
+        if let child = controlCenterProcess, child.isRunning {
+            if let running = NSRunningApplication(processIdentifier: child.processIdentifier) {
+                running.activate(options: [.activateAllWindows])
+            }
+            return
+        }
+
+        guard let execURL = Bundle.main.executableURL else {
+            presentMainWindowInProcess()
+            return
+        }
+        let process = Process()
+        process.executableURL = execURL
+        process.arguments = ["--control-center"]
+        process.terminationHandler = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.controlCenterProcess = nil
+                self?.mainWindowOpen = false
+                self?.updateActivationPolicy()
+            }
+        }
+        do {
+            try process.run()
+            controlCenterProcess = process
+            mainWindowOpen = true
+            updateActivationPolicy()
+        } catch {
+            presentMainWindowInProcess()
+        }
     }
 
     private func ensureMainWindow() -> NSWindow? {
@@ -83,7 +207,7 @@ public final class KabeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         return window
     }
 
-    private func presentMainWindowInternal() {
+    private func presentMainWindowInProcess() {
         mainWindowOpen = true
         Self.activateForMainWindowPresentation()
 
@@ -123,6 +247,18 @@ public final class KabeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         guard (notification.object as? NSWindow) === mainWindowController?.window else { return }
         mainWindowOpen = false
         markMainWindowVisible(false)
+        if Self.isControlCenterProcess {
+            // Dedicated UI process exits immediately when closed so macOS reclaims 100% of SwiftUI/WKWebView RAM.
+            Task { await PreviewImageCache.shared.clear() }
+            DispatchQueue.main.async {
+                NSApp.terminate(nil)
+            }
+        } else {
+            // In single-process fallback mode, tear down the hosting view and thumbnail cache on close.
+            mainWindowController?.window?.contentViewController = nil
+            mainWindowController = nil
+            Task { await PreviewImageCache.shared.clear() }
+        }
     }
 
     public func windowDidMiniaturize(_ notification: Notification) {
@@ -145,6 +281,19 @@ public final class KabeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     private func updateActivationPolicy() {
+        if Self.isControlCenterProcess {
+            if NSApp.activationPolicy() != .regular {
+                NSApp.setActivationPolicy(.regular)
+            }
+            return
+        }
+        if shouldUseOutOfProcessControlCenter {
+            // Engine host stays menu-bar-only (.accessory); the separate Control Center process owns the Dock icon while open.
+            if NSApp.activationPolicy() != .accessory {
+                NSApp.setActivationPolicy(.accessory)
+            }
+            return
+        }
         let hideWhenClosed = Self.appState?.hideDockIconWhenClosed ?? true
         let policy: NSApplication.ActivationPolicy = hideWhenClosed && !mainWindowOpen ? .accessory : .regular
         if NSApp.activationPolicy() != policy {
@@ -159,13 +308,16 @@ public struct KabeApp: App {
     @State private var state: KabeAppState
 
     public init() {
-        let appState = KabeAppState()
+        let isUI = KabeAppDelegate.isControlCenterProcess
+        let configStore = try? KabeConfigStore()
+        let bridge: (any WallpaperRuntimeBridge)? = isUI ? IPCWallpaperRuntimeBridge() : nil
+        let appState = KabeAppState(configStore: configStore, runtimeBridge: bridge, isControlCenterProcess: isUI)
         _state = State(initialValue: appState)
         KabeAppDelegate.attach(appState: appState)
     }
 
     public var body: some Scene {
-        MenuBarExtra("Kabe", systemImage: "sparkles.tv") {
+        MenuBarExtra("Kabe", systemImage: "sparkles.tv", isInserted: .constant(!KabeAppDelegate.isControlCenterProcess)) {
             MenuBarPopoverView(state: state)
         }
         .menuBarExtraStyle(.window)

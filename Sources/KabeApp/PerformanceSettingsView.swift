@@ -27,6 +27,7 @@ public struct PerformanceSettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 telemetryPills
+                lockScreenAndProcessGroup
                 steamResourcesGroup
                 generalPlaylistGroup
                 powerPolicyGroup
@@ -89,6 +90,116 @@ public struct PerformanceSettingsView: View {
         .padding(.vertical, 12)
         .frame(maxWidth: .infinity)
         .kabeGlass(in: Capsule())
+    }
+
+    private var lockScreenAndProcessGroup: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("锁屏动态壁纸与多进程架构")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.leading, 6)
+
+            VStack(spacing: 0) {
+                HStack(alignment: .center, spacing: 12) {
+                    Image(systemName: "lock.display")
+                        .font(.title3)
+                        .foregroundStyle(.blue)
+                        .frame(width: 28, height: 28)
+                        .background(.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("macOS 锁屏 / 屏保动态壁纸（WallpaperLegacyExtension）")
+                            .font(.subheadline.weight(.semibold))
+                        Text(state.screenSaverStatusMessage ?? (state.screenSaverInstalled
+                            ? "已安装 Kabe.saver；在「系统设置 → 屏幕保护程序」选择 Kabe 即可在锁屏显示动态壁纸。"
+                            : "一键安装 Kabe.saver 后，可在 macOS 锁屏与屏保界面运行当前 Metal 场景或视频壁纸。"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+
+                    Spacer(minLength: 10)
+
+                    Label(
+                        state.screenSaverInstalled ? "已安装" : "未安装",
+                        systemImage: state.screenSaverInstalled ? "checkmark.circle.fill" : "circle.dashed"
+                    )
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(state.screenSaverInstalled ? .green : .secondary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background((state.screenSaverInstalled ? Color.green : Color.secondary).opacity(0.11), in: Capsule())
+                    .fixedSize()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+
+                rowDivider
+
+                HStack(spacing: 10) {
+                    Button(state.screenSaverInstalled ? "重新安装 / 更新锁屏扩展" : "安装锁屏扩展") {
+                        state.installScreenSaver()
+                    }
+                    .controlSize(.small)
+                    .disabled(!state.screenSaverBundleAvailable)
+
+                    Button("打开系统锁屏设置…") {
+                        state.openScreenSaverSettings()
+                    }
+                    .controlSize(.small)
+
+                    if state.screenSaverInstalled {
+                        Button("移除") {
+                            state.uninstallScreenSaver()
+                        }
+                        .controlSize(.small)
+                    }
+
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+
+                rowDivider
+
+                settingRow(title: "锁屏壁纸来源") {
+                    Picker("锁屏壁纸来源", selection: Binding(
+                        get: { state.lockScreenWallpaperID },
+                        set: { state.setLockScreenWallpaperID($0) }
+                    )) {
+                        Text("跟随主屏当前壁纸").tag("")
+                        ForEach(state.items.filter { $0.project.type == .scene || $0.project.type == .video }, id: \.id) { item in
+                            Text(state.displayTitle(for: item)).tag(item.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 220)
+                }
+
+                rowDivider
+
+                HStack(spacing: 12) {
+                    Text("控制中心进程隔离")
+                        .font(.subheadline)
+                    Spacer()
+                    Label(
+                        state.isControlCenterProcess
+                            ? "独立 UI 进程（关闭窗口自动释放内存）"
+                            : "单进程兼容模式",
+                        systemImage: state.isControlCenterProcess ? "checkmark.shield.fill" : "macwindow"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(state.isControlCenterProcess ? .green : .secondary)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+            }
+            .background(.background.secondary.opacity(0.75), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(.quaternary.opacity(0.7), lineWidth: 0.75)
+            )
+        }
     }
 
     private var steamResourcesGroup: some View {

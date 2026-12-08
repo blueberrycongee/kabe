@@ -325,7 +325,14 @@ func writeMaterialBytes(_ reflection: ShaderReflection, _ constants: SceneFields
     memset(base, 0, min(dst.count, reflection.materialBufferSize))
     for f in reflection.materialUniforms {
         let alias = f.metadata["material"]?.text ?? f.name
-        guard let raw = constants[f.name] ?? constants[alias] ?? f.defaultValue else { continue }
+        let builtinFallback: ShaderValue?
+        switch f.name {
+        case "g_Color4": builtinFallback = .string("1 1 1 1")
+        case "g_Color": builtinFallback = .string("1 1 1")
+        case "g_Alpha", "g_Brightness", "g_Overbright": builtinFallback = .number(1)
+        default: builtinFallback = nil
+        }
+        guard let raw = constants[f.name] ?? constants[alias] ?? f.defaultValue ?? builtinFallback else { continue }
         let type = f.type.rawValue
         let lanes = type.last?.wholeNumberValue ?? 1, matrix = type.hasPrefix("mat")
         let columns = matrix ? lanes : 1, count = f.arrayCount ?? 1

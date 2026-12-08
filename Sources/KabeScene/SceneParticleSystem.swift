@@ -34,6 +34,8 @@ struct SceneParticleSystem {
         let distanceMax: SIMD3<Float>
         let directions: SIMD3<Float>
         let sign: SIMD3<Float>
+        let hasSign: Bool
+        let hasRadialSpeed: Bool
         let rate: Float
         let instantaneous: Int
         let controlPoint: Int
@@ -47,6 +49,14 @@ struct SceneParticleSystem {
         let audioFreqEnd: Int
         let audioBounds: SIMD2<Float>
         let audioExponent: Float
+    }
+
+    private enum AnimationMode {
+        case sequence, randomFrame, once
+    }
+
+    private enum RendererMode {
+        case sprite, spriteTrail, rope, ropeTrail
     }
 
     private enum CompiledInitializer {
@@ -71,7 +81,7 @@ struct SceneParticleSystem {
     }
 
     private struct CompiledRenderer {
-        let mode: String
+        let mode: RendererMode
         let length: Float
         let minLength: Float
         let maxLength: Float
@@ -98,14 +108,15 @@ struct SceneParticleSystem {
     private var compiledEmitters: [CompiledEmitter] = []
     private var compiledInitializers: [CompiledInitializer] = []
     private var compiledControlPoints: [CompiledControlPoint] = []
-    private var compiledRenderers: [CompiledRenderer] = [.init(mode: "sprite", length: 0.05, minLength: 0, maxLength: 10, subdivision: 3, segments: 8, uvScale: 1, orientationWorldSpace: false)]
+    private var compiledRenderers: [CompiledRenderer] = [.init(mode: .sprite, length: 0.05, minLength: 0, maxLength: 10, subdivision: 3, segments: 8, uvScale: 1, orientationWorldSpace: false)]
     private var instanceOverride = InstanceOverride()
     private var rawInstanceOverride: SceneFields?
-    private var worldSpace = false, perspective = false, noFrameBlending = false
+    private var worldSpace = false, perspective = false, noFrameBlending = false, trackEvents = false
     private var startTime: Float = 0
     private var maxCount = 1000
-    private var animationMode = "sequence", sequenceMultiplier: Float = 1
-    private var sequenceCursor: [String: Int] = [:]
+    private var animationMode: AnimationMode = .sequence, sequenceMultiplier: Float = 1
+    private var sequenceCursor: [Int: Int] = [:]
+    private var centersScratch: SceneParticleOperators.Centers = [0: .zero]
     private(set) var events: [ParticleEvent] = []
     private(set) var hasEmitted = false
     /// Local-space anchor used by event child instances. Nil for ordinary/static systems.
@@ -157,8 +168,16 @@ struct SceneParticleSystem {
         operators = SceneParticleOperators(f.entries("operator"))
         startTime = max(0, f.get("starttime", Float.zero))
         maxCount = min(100_000, max(0, f.get("maxcount", 1000)))
-        animationMode = f.get("animationmode", "sequence")
+        switch f.get("animationmode", "sequence") {
+        case "randomframe": animationMode = .randomFrame
+        case "once": animationMode = .once
+        default: animationMode = .sequence
+        }
         sequenceMultiplier = max(0, f.get("sequencemultiplier", Float(1)))
+        trackEvents = f.entries("children").contains { child in
+            let childType = child.get("type", "static")
+            return childType == "eventspawn" || childType == "eventdeath"
+        }
         if let rawFlags = f["flags"] {
             if let bitmask = Int.decodeSceneValue(rawFlags) {
                 worldSpace = (bitmask & 1) != 0
@@ -180,18 +199,23 @@ struct SceneParticleSystem {
             let dMax = e["distancemax"].flatMap(SIMD3<Float>.decodeSceneValue) ?? defaultMax
             let bounds = e.get("audioprocessingbounds", SIMD2<Float>(0, 1))
             let flags = e.get("flags", 0)
+            let sign = e.get("sign", SIMD3<Float>.zero)
+            let speedMin = e.get("speedmin", Float.zero)
+            let speedMax = e.get("speedmax", Float.zero)
             return CompiledEmitter(
                 isBox: isBox,
                 origin: e.get("origin", SIMD3<Float>.zero),
                 distanceMin: dMin,
                 distanceMax: dMax,
                 directions: e.get("directions", SIMD3<Float>.one),
-                sign: e.get("sign", SIMD3<Float>.zero),
+                sign: sign,
+                hasSign: sign.x != 0 || sign.y != 0 || sign.z != 0,
+                hasRadialSpeed: speedMin != 0 || speedMax != 0,
                 rate: max(0, e.get("rate", Float(5))),
                 instantaneous: max(0, e.get("instantaneous", 0)),
                 controlPoint: max(0, e.get("controlpoint", 0)),
-                speedMin: e.get("speedmin", Float.zero),
-                speedMax: e.get("speedmax", Float.zero),
+                speedMin: speedMin,
+                speedMax: speedMax,
                 delay: max(0, e.get("delay", Float.zero)),
                 duration: max(0, e.get("duration", Float.zero)),
                 onePerFrame: (flags & 2) != 0,
@@ -261,9 +285,16 @@ struct SceneParticleSystem {
         }
 
         let rawRenderers = f.entries("renderer")
-        compiledRenderers = rawRenderers.isEmpty ? [CompiledRenderer(mode: "sprite", length: 0.05, minLength: 0, maxLength: 10, subdivision: 3, segments: 8, uvScale: 1, orientationWorldSpace: false)] : rawRenderers.map { r in
-            CompiledRenderer(
-                mode: r.get("name", "sprite"),
+        compiledRenderers = rawRenderers.isEmpty ? [CompiledRenderer(mode: .sprite, length: 0.05, minLength: 0, maxLength: 10, subdivision: 3, segments: 8, uvScale: 1, orientationWorldSpace: false)] : rawRenderers.map { r in
+            let mode: RendererMode
+            switch r.get("name", "sprite") {
+            case "spritetrail": mode = .spriteTrail
+            case "rope": mode = .rope
+            case "ropetrail": mode = .ropeTrail
+            default: mode = .sprite
+            }
+            return CompiledRenderer(
+                mode: mode,
                 length: r.get("length", Float(0.05)),
                 minLength: r.get("minlength", Float.zero),
                 maxLength: r.get("maxlength", Float(10)),
@@ -308,7 +339,9 @@ struct SceneParticleSystem {
 
     @inline(__always)
     private mutating func random(_ lo: Float, _ hi: Float, exponent: Float = 1) -> Float {
-        lo + (hi - lo) * pow(unit(), max(0.0001, exponent))
+        let u = unit()
+        let t = exponent == 1 ? u : pow(u, max(0.0001, exponent))
+        return lo + (hi - lo) * t
     }
 
     @inline(__always)
@@ -332,23 +365,35 @@ struct SceneParticleSystem {
                 offset[axis] = magnitude * s * e.directions[axis]
             }
             particle.p = origin + offset
-            radial = simd_length(offset) > 0.0001 ? offset / simd_length(offset) : radial
+            if e.hasRadialSpeed {
+                let lenSq = simd_length_squared(offset)
+                if lenSq > 1e-8 { radial = offset / sqrt(lenSq) }
+            }
         } else {
             let theta = unit() * 2 * .pi
+            var sn: Float = 0, cs: Float = 0
+            __sincosf(theta, &sn, &cs)
             var axis: SIMD3<Float>
             if perspective {
                 let z = unit() * 2 - 1, xy = sqrt(max(0, 1 - z * z))
-                axis = SIMD3(xy * cos(theta), xy * sin(theta), z) * e.directions
+                axis = SIMD3(xy * cs, xy * sn, z) * e.directions
             } else {
-                axis = SIMD3(cos(theta), sin(theta), 0) * e.directions
+                axis = SIMD3(cs, sn, 0) * e.directions
             }
-            for component in 0..<3 where e.sign[component] != 0 { axis[component] = abs(axis[component]) * e.sign[component] }
+            if e.hasSign {
+                if e.sign.x != 0 { axis.x = abs(axis.x) * e.sign.x }
+                if e.sign.y != 0 { axis.y = abs(axis.y) * e.sign.y }
+                if e.sign.z != 0 { axis.z = abs(axis.z) * e.sign.z }
+            }
             // Orthographic systems emit in a disk; perspective systems emit in a volume sphere.
-            let shapeRandom = perspective ? pow(unit(), 1.0 / 3.0) : sqrt(unit())
+            let shapeRandom = perspective ? cbrtf(unit()) : sqrt(unit())
             let radius = e.distanceMin.x + (e.distanceMax.x - e.distanceMin.x) * shapeRandom
             let offset = axis * radius
             particle.p = origin + offset
-            radial = simd_length(axis) > 0.0001 ? axis / simd_length(axis) : radial
+            if e.hasRadialSpeed {
+                let lenSq = simd_length_squared(axis)
+                if lenSq > 1e-8 { radial = axis / sqrt(lenSq) }
+            }
         }
         let radialSpeed = random(e.speedMin, e.speedMax)
         if radialSpeed != 0 { particle.v += radial * radialSpeed }
@@ -378,24 +423,25 @@ struct SceneParticleSystem {
                 direction /= max(0.0001, simd_length(direction))
                 particle.v += direction * random(speedMin, speedMax)
             case .color(let lo, let hi, let exponent):
-                let r = pow(unit(), max(0.0001, exponent))
+                let u = unit()
+                let r = exponent == 1 ? u : pow(u, max(0.0001, exponent))
                 particle.color = lo + (hi - lo) * r
             case .mapAroundControlPoint(let controlPoint, let count, let speedMin, let speedMax):
-                let key = "around\(initializerIndex)"
-                let index = sequenceCursor[key] ?? 0
-                sequenceCursor[key] = (index + 1) % max(1, count)
+                let index = sequenceCursor[initializerIndex] ?? 0
+                sequenceCursor[initializerIndex] = (index + 1) % max(1, count)
                 let angle = Float(index) / Float(max(1, count)) * 2 * .pi
                 let center = centers[controlPoint] ?? center
                 let original = particle.p - center
                 let radius = max(0.0001, hypot(original.x, original.y))
-                particle.p = center + SIMD3(cos(angle) * radius, sin(angle) * radius, original.z)
-                let tangent = SIMD3(-sin(angle), cos(angle), 0), outward = SIMD3(cos(angle), sin(angle), 0)
+                var sa: Float = 0, ca: Float = 0
+                __sincosf(angle, &sa, &ca)
+                particle.p = center + SIMD3(ca * radius, sa * radius, original.z)
+                let tangent = SIMD3(-sa, ca, 0), outward = SIMD3(ca, sa, 0)
                 let speed = vector(speedMin, speedMax)
                 particle.v += tangent * speed.x + outward * speed.y + SIMD3(0, 0, speed.z)
             case .mapBetweenControlPoints(let start, let end, let count, let speedMin, let speedMax):
-                let key = "between\(initializerIndex)"
-                let index = sequenceCursor[key] ?? 0
-                sequenceCursor[key] = (index + 1) % max(1, count)
+                let index = sequenceCursor[initializerIndex] ?? 0
+                sequenceCursor[initializerIndex] = (index + 1) % max(1, count)
                 let t = count <= 1 ? 0 : Float(index) / Float(count - 1)
                 let a = centers[start] ?? .zero, b = centers[end] ?? .zero
                 particle.p = a + (b - a) * t
@@ -415,7 +461,7 @@ struct SceneParticleSystem {
         return particle
     }
 
-    private func event(for particle: Particle, kind: ParticleEventKind) -> ParticleEvent {
+    private static func event(for particle: Particle, kind: ParticleEventKind) -> ParticleEvent {
         ParticleEvent(kind: kind, id: particle.id, position: particle.p, velocity: particle.v, color: particle.color,
                       size: particle.size, alpha: particle.alpha, rotation: particle.rotation)
     }
@@ -424,27 +470,36 @@ struct SceneParticleSystem {
         _ delta: Float, cursor: SIMD3<Float>, emitter: simd_float4x4, audio: AudioSpectrumSnapshot = .silent
     ) {
         compileIfNeeded()
-        events.removeAll(keepingCapacity: true)
+        if !events.isEmpty { events.removeAll(keepingCapacity: true) }
         if let previousEmitter, worldSpace, previousEmitter != emitter {
             let relative = emitter.inverse * previousEmitter
-            for i in particles.indices {
-                let p = relative * SIMD4(particles[i].p, 1), v = relative * SIMD4(particles[i].v, 0)
-                particles[i].p = [p.x, p.y, p.z]; particles[i].v = [v.x, v.y, v.z]
+            particles.withUnsafeMutableBufferPointer { buf in
+                for i in 0..<buf.count {
+                    let p = relative * SIMD4(buf[i].p, 1), v = relative * SIMD4(buf[i].v, 0)
+                    buf[i].p = [p.x, p.y, p.z]; buf[i].v = [v.x, v.y, v.z]
+                }
             }
         }
         previousEmitter = emitter
 
-        var centers: SceneParticleOperators.Centers = [0: .zero]
-        for (index, position) in instanceOverride.controlPoints { centers[index] = position }
+        centersScratch.removeAll(keepingCapacity: true)
+        centersScratch[0] = .zero
+        for (index, position) in instanceOverride.controlPoints { centersScratch[index] = position }
+        var emitterInverse: simd_float4x4?
         for cp in compiledControlPoints {
             var center = cp.offset
             if cp.lockToCursor {
                 center = cursor + cp.offset
             } else if cp.worldSpace {
-                let local = emitter.inverse * SIMD4(cp.offset, 1)
+                let inv = emitterInverse ?? {
+                    let computed = emitter.inverse
+                    emitterInverse = computed
+                    return computed
+                }()
+                let local = inv * SIMD4(cp.offset, 1)
                 center = SIMD3(local.x, local.y, local.z)
             }
-            if instanceOverride.controlPoints[cp.id] == nil { centers[cp.id] = center }
+            if instanceOverride.controlPoints[cp.id] == nil { centersScratch[cp.id] = center }
         }
         if credits.count != compiledEmitters.count {
             credits = Array(repeating: 0, count: compiledEmitters.count)
@@ -462,77 +517,126 @@ struct SceneParticleSystem {
         guard totalDT > 0 || !started else { return }
 
         let steps = max(1, Int(min(180, ceil(totalDT * 30)))), h = totalDT / Float(steps)
+        let effectiveMax = min(100_000, max(1, Int((Float(maxCount) * max(1, instanceOverride.count)).rounded())))
+        let countMultiplier = instanceOverride.count
+        let speedScale = instanceOverride.speed
+        let shouldTrackEvents = trackEvents
+        let ops = operators
+
         for _ in 0..<steps {
-            for particle in particles where particle.age >= particle.lifetime {
-                events.append(event(for: particle, kind: .death))
-            }
-            particles.removeAll { $0.age >= $0.lifetime }
-            for (i, e) in compiledEmitters.enumerated() where emissionEnabled {
-                emitterClocks[i] += h
-                let localTime = emitterClocks[i] - e.delay
-                guard localTime >= 0, e.duration == 0 || localTime <= e.duration else { continue }
-                let audioScale = audioEmissionFactor(for: e, audio: audio)
-                var addition = e.rate * instanceOverride.count * audioScale * h
-                if !instantaneousDone[i] {
-                    addition += Float(e.instantaneous)
-                    instantaneousDone[i] = true
-                }
-                credits[i] += addition
-                let effectiveMax = min(100_000, max(1, Int((Float(maxCount) * max(1, instanceOverride.count)).rounded())))
-                if !credits[i].isFinite { credits[i] = Float(effectiveMax) }
-                var n = Int(min(Float(effectiveMax), credits[i].rounded(.down)))
-                credits[i] -= credits[i].rounded(.down)
-                if e.onePerFrame { n = min(n, 1) }
-                let center = centers[e.controlPoint] ?? .zero
-                let spawnCount = max(0, min(n, effectiveMax - particles.count))
-                if spawnCount > 0 {
-                    particles.reserveCapacity(particles.count + spawnCount)
-                    for _ in 0..<spawnCount {
-                        let particle = spawn(e, center, centers: centers)
-                        particles.append(particle)
-                        hasEmitted = true
-                        events.append(event(for: particle, kind: .spawn))
+            if emissionEnabled {
+                for i in 0..<compiledEmitters.count {
+                    let e = compiledEmitters[i]
+                    emitterClocks[i] += h
+                    let localTime = emitterClocks[i] - e.delay
+                    guard localTime >= 0, e.duration == 0 || localTime <= e.duration else { continue }
+                    let audioScale = audioEmissionFactor(for: e, audio: audio)
+                    var addition = e.rate * countMultiplier * audioScale * h
+                    if !instantaneousDone[i] {
+                        addition += Float(e.instantaneous)
+                        instantaneousDone[i] = true
+                    }
+                    credits[i] += addition
+                    if !credits[i].isFinite { credits[i] = Float(effectiveMax) }
+                    let whole = credits[i].rounded(.down)
+                    var n = Int(min(Float(effectiveMax), whole))
+                    credits[i] -= whole
+                    if e.onePerFrame { n = min(n, 1) }
+                    let center = centersScratch[e.controlPoint] ?? .zero
+                    let spawnCount = max(0, min(n, effectiveMax - particles.count))
+                    if spawnCount > 0 {
+                        if particles.capacity < particles.count + spawnCount {
+                            particles.reserveCapacity(min(effectiveMax, max(particles.count + spawnCount, particles.capacity * 2)))
+                        }
+                        for _ in 0..<spawnCount {
+                            let particle = spawn(e, center, centers: centersScratch)
+                            particles.append(particle)
+                            hasEmitted = true
+                            if shouldTrackEvents {
+                                events.append(Self.event(for: particle, kind: .spawn))
+                            }
+                        }
                     }
                 }
             }
             started = true
-            for j in particles.indices {
-                operators.advance(&particles[j], by: h, time: elapsed, centers: centers, speedScale: instanceOverride.speed)
+            let currentCount = particles.count
+            if currentCount > 0 {
+                let centers = centersScratch
+                let stepTime = elapsed
+                var writeIndex = 0
+                var localDeathEvents: [ParticleEvent] = []
+                particles.withUnsafeMutableBufferPointer { buf in
+                    for readIndex in 0..<currentCount {
+                        ops.advance(&buf[readIndex], by: h, time: stepTime, centers: centers, speedScale: speedScale)
+                        if buf[readIndex].age >= buf[readIndex].lifetime {
+                            if shouldTrackEvents {
+                                localDeathEvents.append(Self.event(for: buf[readIndex], kind: .death))
+                            }
+                        } else {
+                            if writeIndex != readIndex {
+                                buf[writeIndex] = buf[readIndex]
+                            }
+                            writeIndex += 1
+                        }
+                    }
+                }
+                if !localDeathEvents.isEmpty {
+                    events.append(contentsOf: localDeathEvents)
+                }
+                if writeIndex < currentCount {
+                    particles.removeLast(currentCount - writeIndex)
+                }
             }
             elapsed += h
         }
-        for particle in particles where particle.age >= particle.lifetime {
-            events.append(event(for: particle, kind: .death))
-        }
-        particles.removeAll { $0.age >= $0.lifetime }
     }
 
     /// Camera-facing axes are expressed in emitter-local coordinates.
     struct Batch { let image: Int; var vertices: [KabeShaderVertex] }
 
-    private func frameFor(_ particle: Particle, sequence: AnimatedTexture)
-        -> (image: Int, uv: simd_float3x3, nextImage: Int?, nextUV: simd_float3x3?, blend: Float) {
-        guard let sprite = sequence.sprite, !sprite.frames.isEmpty else { return (0, sequence.images[0].uv, nil, nil, 0) }
-        let progress = particle.age / max(0.0001, particle.lifetime) * sequenceMultiplier
-        let count = sprite.frames.count
-        var index = 0, nextIndex: Int? = nil, blend: Float = 0
+    private struct PrecomputedFrame {
+        let imageId: Int
+        let uv0, uv1, uv2, uv3: SIMD2<Float>
+        let transform: simd_float3x3
+
+        @inline(__always)
+        init(imageId: Int, transform: simd_float3x3) {
+            self.imageId = imageId
+            self.transform = transform
+            let c0 = SIMD2<Float>(transform.columns.0.x, transform.columns.0.y)
+            let c1 = SIMD2<Float>(transform.columns.1.x, transform.columns.1.y)
+            let c2 = SIMD2<Float>(transform.columns.2.x, transform.columns.2.y)
+            self.uv0 = c1 + c2
+            self.uv1 = c0 + c1 + c2
+            self.uv2 = c0 + c2
+            self.uv3 = c2
+        }
+    }
+
+    @inline(__always)
+    private func frameIndicesFor(_ particle: Particle, frameCount: Int)
+        -> (index: Int, nextIndex: Int, blend: Float) {
+        if frameCount <= 1 { return (0, -1, 0) }
         switch animationMode {
-        case "randomframe":
-            index = Int(wpeParticleRandom(particle.seed, 0x5eed) * Float(count)) % count
-        case "once":
-            index = min(count - 1, max(0, Int(progress * Float(count))))
-        default:
-            let position = max(0, progress * Float(count))
-            index = Int(position.rounded(.down)) % count
-            nextIndex = (index + 1) % count
-            blend = position - position.rounded(.down)
+        case .randomFrame:
+            let index = Int(wpeParticleRandom(particle.seed, 0x5eed) * Float(frameCount)) % frameCount
+            return (index, -1, 0)
+        case .once:
+            let progress = particle.age / max(0.0001, particle.lifetime) * sequenceMultiplier
+            let index = min(frameCount - 1, max(0, Int(progress * Float(frameCount))))
+            return (index, -1, 0)
+        case .sequence:
+            let progress = particle.age / max(0.0001, particle.lifetime) * sequenceMultiplier
+            let position = max(0, progress * Float(frameCount))
+            let floored = position.rounded(.down)
+            let index = Int(floored) % frameCount
+            let blend = position - floored
+            if !noFrameBlending && blend > 0.0001 {
+                return (index, (index + 1) % frameCount, blend)
+            }
+            return (index, -1, 0)
         }
-        let frame = sprite.frames[index]
-        if let nextIndex, !noFrameBlending, blend > 0.0001, animationMode != "once" {
-            let next = sprite.frames[nextIndex]
-            return (frame.imageId, frame.uvTransform, next.imageId, next.uvTransform, blend)
-        }
-        return (frame.imageId, frame.uvTransform, nil, nil, 0)
     }
 
     func batches(
@@ -540,124 +644,104 @@ struct SceneParticleSystem {
         world: simd_float4x4 = matrix_identity_float4x4,
         canvasCenter: SIMD2<Float> = SIMD2<Float>(960, 540)
     ) -> [Batch] {
-        guard !particles.isEmpty else { return [] }
+        let particleCount = particles.count
+        guard particleCount > 0 else { return [] }
+
+        // Precompute frame UV corners once per frame instead of 4 3x3 matmuls per particle.
+        let precomputedFrames: [PrecomputedFrame]
+        var singleImageId: Int?
+        if let sprite = sequence.sprite, !sprite.frames.isEmpty {
+            let frames = sprite.frames
+            var list: [PrecomputedFrame] = []
+            list.reserveCapacity(frames.count)
+            let firstImage = frames[0].imageId
+            var allSameImage = true
+            for frame in frames {
+                if frame.imageId != firstImage { allSameImage = false }
+                list.append(PrecomputedFrame(imageId: frame.imageId, transform: frame.uvTransform))
+            }
+            precomputedFrames = list
+            singleImageId = allSameImage ? firstImage : nil
+        } else {
+            precomputedFrames = [PrecomputedFrame(imageId: 0, transform: sequence.images[0].uv)]
+            singleImageId = 0
+        }
+        let frameCount = precomputedFrames.count
+        let mayBlendFrames = frameCount > 1 && !noFrameBlending && animationMode == .sequence
+
+        // Hoist world & world.inverse matrix columns outside the particle loop (avoids 4x 4x4 inversions per particle).
+        let isPerspective = perspective
+        let w0 = SIMD3<Float>(world.columns.0.x, world.columns.0.y, world.columns.0.z)
+        let w1 = SIMD3<Float>(world.columns.1.x, world.columns.1.y, world.columns.1.z)
+        let w2 = SIMD3<Float>(world.columns.2.x, world.columns.2.y, world.columns.2.z)
+        let w3 = SIMD3<Float>(world.columns.3.x, world.columns.3.y, world.columns.3.z)
+        let worldInverse = isPerspective ? world.inverse : matrix_identity_float4x4
+        let inv0 = SIMD3<Float>(worldInverse.columns.0.x, worldInverse.columns.0.y, worldInverse.columns.0.z)
+        let inv1 = SIMD3<Float>(worldInverse.columns.1.x, worldInverse.columns.1.y, worldInverse.columns.1.z)
+        let inv3 = SIMD3<Float>(worldInverse.columns.3.x, worldInverse.columns.3.y, worldInverse.columns.3.z)
+
+        @inline(__always)
+        func projectPoint(_ local: SIMD3<Float>) -> SIMD3<Float> {
+            let worldP = w0 * local.x + w1 * local.y + w2 * local.z + w3
+            let depth = 1000 - worldP.z
+            guard depth > 10 else { return local }
+            let scale = 1000 / depth
+            let px = canvasCenter.x + (worldP.x - canvasCenter.x) * scale
+            let py = canvasCenter.y + (worldP.y - canvasCenter.y) * scale
+            return inv0 * px + inv1 * py + inv3
+        }
+
+        @inline(__always)
+        func projectWorldPoint(_ worldP: SIMD3<Float>, fallbackLocal: SIMD3<Float>) -> SIMD3<Float> {
+            let depth = 1000 - worldP.z
+            guard depth > 10 else { return fallbackLocal }
+            let scale = 1000 / depth
+            let px = canvasCenter.x + (worldP.x - canvasCenter.x) * scale
+            let py = canvasCenter.y + (worldP.y - canvasCenter.y) * scale
+            return inv0 * px + inv1 * py + inv3
+        }
+
         var output: [Batch] = []
+        output.reserveCapacity(compiledRenderers.count)
+
         for renderer in compiledRenderers {
             let mode = renderer.mode
             let baseRight = renderer.orientationWorldSpace ? right : SIMD3<Float>(1, 0, 0)
             let baseUp = renderer.orientationWorldSpace ? up : SIMD3<Float>(0, 1, 0)
-            var ropeSamples: [(position: SIMD3<Float>, color: SIMD4<Float>, width: Float)] = []
-            func appendQuadUV(_ image: Int, _ transform: simd_float3x3,
-                              _ c0: SIMD3<Float>, _ c1: SIMD3<Float>, _ c2: SIMD3<Float>, _ c3: SIMD3<Float>,
-                              _ col0: SIMD4<Float>, _ col1: SIMD4<Float>, _ col2: SIMD4<Float>, _ col3: SIMD4<Float>,
-                              v0: Float = 1, v1: Float = 0) {
-                if output.last?.image != image {
-                    var b = Batch(image: image, vertices: [])
-                    b.vertices.reserveCapacity(particles.count * 6)
-                    output.append(b)
-                }
-                let t0 = transform * SIMD3<Float>(0, v0, 1)
-                let t1 = transform * SIMD3<Float>(1, v0, 1)
-                let t2 = transform * SIMD3<Float>(1, v1, 1)
-                let t3 = transform * SIMD3<Float>(0, v1, 1)
-                let idx = output.count - 1
-                output[idx].vertices.append(.init(position: c0, texCoord: [t0.x, t0.y], color: col0))
-                output[idx].vertices.append(.init(position: c1, texCoord: [t1.x, t1.y], color: col1))
-                output[idx].vertices.append(.init(position: c2, texCoord: [t2.x, t2.y], color: col2))
-                output[idx].vertices.append(.init(position: c0, texCoord: [t0.x, t0.y], color: col0))
-                output[idx].vertices.append(.init(position: c2, texCoord: [t2.x, t2.y], color: col2))
-                output[idx].vertices.append(.init(position: c3, texCoord: [t3.x, t3.y], color: col3))
-            }
-            func appendQuad(_ image: Int, _ transform: simd_float3x3,
-                            _ c0: SIMD3<Float>, _ c1: SIMD3<Float>, _ c2: SIMD3<Float>, _ c3: SIMD3<Float>,
-                            _ col0: SIMD4<Float>, _ col1: SIMD4<Float>, _ col2: SIMD4<Float>, _ col3: SIMD4<Float>) {
-                appendQuadUV(image, transform, c0, c1, c2, c3, col0, col1, col2, col3)
-            }
 
-            func projectCorner(_ local: SIMD3<Float>) -> SIMD3<Float> {
-                guard perspective else { return local }
-                let world4 = world * SIMD4(local, 1)
-                let depth = 1000 - world4.z
-                guard depth > 10 else { return local }
-                let perspectiveScale = 1000 / depth
-                let projected = canvasCenter + (SIMD2<Float>(world4.x, world4.y) - canvasCenter) * perspectiveScale
-                let local4 = world.inverse * SIMD4(projected.x, projected.y, 0, 1)
-                return SIMD3(local4.x, local4.y, local4.z)
-            }
-            func appendProjectedQuad(_ image: Int, _ transform: simd_float3x3,
-                                     _ c0: SIMD3<Float>, _ c1: SIMD3<Float>, _ c2: SIMD3<Float>, _ c3: SIMD3<Float>,
-                                     _ col0: SIMD4<Float>, _ col1: SIMD4<Float>, _ col2: SIMD4<Float>, _ col3: SIMD4<Float>) {
-                appendQuad(image, transform, projectCorner(c0), projectCorner(c1), projectCorner(c2), projectCorner(c3), col0, col1, col2, col3)
-            }
-
-            for particle in particles {
-                if perspective {
-                    let centerWorld = world * SIMD4(particle.p, 1)
-                    if 1000 - centerWorld.z <= 10 { continue }
+            if mode == .rope || mode == .ropeTrail {
+                var ropeSamples: [(position: SIMD3<Float>, color: SIMD4<Float>, width: Float)] = []
+                ropeSamples.reserveCapacity(particleCount)
+                for particle in particles {
+                    if isPerspective {
+                        let wz = w0.z * particle.p.x + w1.z * particle.p.y + w2.z * particle.p.z + w3.z
+                        if 1000 - wz <= 10 { continue }
+                    }
+                    let alpha = max(0, min(1, particle.alpha))
+                    ropeSamples.append((particle.p, SIMD4(particle.color, alpha), max(0.001, particle.size)))
                 }
-                let alpha = max(0, min(1, particle.alpha))
-                let color = SIMD4(particle.color, alpha)
-                let animated = frameFor(particle, sequence: sequence)
-                if mode == "rope" || mode == "ropetrail" {
-                    // Ropes connect particles in spawn order. Catmull-Rom subdivision reproduces the
-                    // smooth rope strips emitted by the Windows shader without needing a geometry shader.
-                    ropeSamples.append((particle.p, color, max(0.001, particle.size)))
-                    continue
-                }
-                let cs = cos(particle.rotation.z), sn = sin(particle.rotation.z), halfWidth = particle.size * 0.5
-                var x = (baseRight * cs + baseUp * sn) * halfWidth
-                var y = (-baseRight * sn + baseUp * cs) * halfWidth
-                var center = particle.p
-                if mode == "spritetrail", simd_length(particle.v) > 0.001 {
-                    let a = simd_dot(particle.v, baseRight), b = simd_dot(particle.v, baseUp)
-                    let projectedLength = max(0.001, hypot(a, b))
-                    let dx = a / projectedLength, dy = b / projectedLength
-                    let direction = baseRight * dx + baseUp * dy
-                    let perpendicular = baseRight * -dy + baseUp * dx
-                    let idealLength = simd_length(particle.v) * renderer.length
-                    let minimumVisibleLength = max(renderer.minLength, particle.size)
-                    let maximumVisibleLength = max(renderer.maxLength, particle.size)
-                    let trailLength = min(maximumVisibleLength, max(minimumVisibleLength, idealLength))
-                    // WPE evaluates ideal trail length in particle-space speed, but renders that length
-                    // after layer transformation. Compensate for the layer scale along the trail direction;
-                    // this is essential for systems such as rainperspective whose scale is ~0.14.
-                    let transformed4 = world * SIMD4(direction, 0)
-                    let transformed = SIMD3(transformed4.x, transformed4.y, transformed4.z)
-                    let scaleAlongDirection = max(0.0001, simd_length(transformed) / max(0.0001, simd_length(direction)))
-                    let halfTrail = trailLength * 0.5 / scaleAlongDirection
-                    center -= direction * halfTrail
-                    x = perpendicular * halfWidth
-                    y = direction * halfTrail
-                }
-                var firstColor = color
-                firstColor.w *= 1 - animated.blend
-                appendProjectedQuad(animated.image, animated.uv,
-                                    center - x - y, center + x - y, center + x + y, center - x + y,
-                                    firstColor, firstColor, firstColor, firstColor)
-                if let nextImage = animated.nextImage, let nextUV = animated.nextUV, nextImage == animated.image {
-                    var nextColor = color
-                    nextColor.w *= animated.blend
-                    appendProjectedQuad(animated.image, nextUV,
-                                        center - x - y, center + x - y, center + x + y, center - x + y,
-                                        nextColor, nextColor, nextColor, nextColor)
-                }
-            }
-
-            if (mode == "rope" || mode == "ropetrail"), ropeSamples.count > 1 {
-                let first = frameFor(particles[0], sequence: sequence)
+                guard ropeSamples.count > 1 else { continue }
+                let firstFrame = precomputedFrames[frameIndicesFor(particles[0], frameCount: frameCount).index]
+                let transform = firstFrame.transform
                 let segmentCount = ropeSamples.count - 1
                 let subdivisions = max(1, renderer.subdivision)
                 let totalSteps = Float(segmentCount * subdivisions)
                 let uvSpan = max(0.25, renderer.uvScale * max(0.5, sequenceMultiplier))
-                func point(_ i: Int) -> SIMD3<Float> { ropeSamples[min(ropeSamples.count - 1, max(0, i))].position }
-                func sample(_ i: Int) -> (position: SIMD3<Float>, color: SIMD4<Float>, width: Float) { ropeSamples[min(ropeSamples.count - 1, max(0, i))] }
+
+                var vertices: [KabeShaderVertex] = []
+                vertices.reserveCapacity(segmentCount * subdivisions * 6)
                 var prevLeft: SIMD3<Float>?, prevRight: SIMD3<Float>?
                 var prevColor = SIMD4<Float>.zero
                 var prevV: Float = 0
                 var lastNormal = baseRight
+                let lastSampleIdx = ropeSamples.count - 1
+
                 for i in 0..<segmentCount {
-                    let p0 = point(i - 1), p1 = point(i), p2 = point(i + 1), p3 = point(i + 2)
-                    let a = sample(i), b = sample(i + 1)
+                    let p0 = ropeSamples[max(0, i - 1)].position
+                    let a = ropeSamples[i]
+                    let b = ropeSamples[i + 1]
+                    let p1 = a.position, p2 = b.position
+                    let p3 = ropeSamples[min(lastSampleIdx, i + 2)].position
                     // Precompute Catmull-Rom polynomial coefficients once per segment.
                     let k0: SIMD3<Float> = p1 * 2
                     let k1: SIMD3<Float> = p2 - p0
@@ -689,14 +773,279 @@ struct SceneParticleSystem {
                         color.w *= endFade
                         // In WPE rope shaders, particle size represents the spline half-width radius.
                         let halfWidth = a.width + (b.width - a.width) * u
-                        let left = projectCorner(position - normal * halfWidth)
-                        let right = projectCorner(position + normal * halfWidth)
+                        let rawLeft = position - normal * halfWidth
+                        let rawRight = position + normal * halfWidth
+                        let left = isPerspective ? projectPoint(rawLeft) : rawLeft
+                        let rightPt = isPerspective ? projectPoint(rawRight) : rawRight
                         let vCoord = globalFrac * uvSpan
                         if let l0 = prevLeft, let r0 = prevRight {
-                            appendQuadUV(first.image, first.uv, l0, r0, right, left, prevColor, prevColor, color, color, v0: prevV, v1: vCoord)
+                            let t0 = transform * SIMD3<Float>(0, prevV, 1)
+                            let t1 = transform * SIMD3<Float>(1, prevV, 1)
+                            let t2 = transform * SIMD3<Float>(1, vCoord, 1)
+                            let t3 = transform * SIMD3<Float>(0, vCoord, 1)
+                            let uv0 = SIMD2<Float>(t0.x, t0.y), uv1 = SIMD2<Float>(t1.x, t1.y)
+                            let uv2 = SIMD2<Float>(t2.x, t2.y), uv3 = SIMD2<Float>(t3.x, t3.y)
+                            vertices.append(.init(position: l0, texCoord: uv0, color: prevColor))
+                            vertices.append(.init(position: r0, texCoord: uv1, color: prevColor))
+                            vertices.append(.init(position: rightPt, texCoord: uv2, color: color))
+                            vertices.append(.init(position: l0, texCoord: uv0, color: prevColor))
+                            vertices.append(.init(position: rightPt, texCoord: uv2, color: color))
+                            vertices.append(.init(position: left, texCoord: uv3, color: color))
                         }
-                        prevLeft = left; prevRight = right; prevColor = color; prevV = vCoord
+                        prevLeft = left; prevRight = rightPt; prevColor = color; prevV = vCoord
                     }
+                }
+                if !vertices.isEmpty {
+                    output.append(Batch(image: firstFrame.imageId, vertices: vertices))
+                }
+                continue
+            }
+
+            // Sprite / SpriteTrail path: precompute world-space basis vectors once for the frame.
+            let isTrail = (mode == .spriteTrail)
+            let worldBaseRight = w0 * baseRight.x + w1 * baseRight.y + w2 * baseRight.z
+            let worldBaseUp = w0 * baseUp.x + w1 * baseUp.y + w2 * baseUp.z
+            let planarWorldBasis = abs(worldBaseRight.z) < 1e-6 && abs(worldBaseUp.z) < 1e-6
+            let invWorldRight = inv0 * worldBaseRight.x + inv1 * worldBaseRight.y
+            let invWorldUp = inv0 * worldBaseUp.x + inv1 * worldBaseUp.y
+            let maxVerts = particleCount * (mayBlendFrames ? 12 : 6)
+
+            if let targetImageId = singleImageId {
+                // Fast contiguous single-buffer path: zero closure boxing, zero per-vertex capacity checks.
+                let vertices = Array<KabeShaderVertex>(unsafeUninitializedCapacity: maxVerts) { buffer, initializedCount in
+                    guard let basePtr = buffer.baseAddress else { initializedCount = 0; return }
+                    var cursor = 0
+                    particles.withUnsafeBufferPointer { pBuf in
+                        precomputedFrames.withUnsafeBufferPointer { fBuf in
+                            for idx in 0..<pBuf.count {
+                                let particle = pBuf[idx]
+                                let alpha = max(0, min(1, particle.alpha))
+                                if alpha <= 0.001 || particle.size <= 0.01 { continue }
+
+                                let c0, c1, c2, c3: SIMD3<Float>
+                                let halfWidth = particle.size * 0.5
+                                let rotZ = particle.rotation.z
+
+                                if !isTrail && rotZ == 0 && isPerspective && planarWorldBasis {
+                                    // Hot path for screen-aligned perspective sprites (e.g. 25,000-particle rain).
+                                    let p = particle.p
+                                    let wc = w0 * p.x + w1 * p.y + w2 * p.z + w3
+                                    let centerDepth = 1000 - wc.z
+                                    if centerDepth <= 10 { continue }
+                                    let scale = 1000 / centerDepth
+                                    let pcx = canvasCenter.x + (wc.x - canvasCenter.x) * scale
+                                    let pcy = canvasCenter.y + (wc.y - canvasCenter.y) * scale
+                                    let lc = inv0 * pcx + inv1 * pcy + inv3
+                                    let scaledHalf = halfWidth * scale
+                                    let lx = invWorldRight * scaledHalf
+                                    let ly = invWorldUp * scaledHalf
+                                    c0 = lc - lx - ly
+                                    c1 = lc + lx - ly
+                                    c2 = lc + lx + ly
+                                    c3 = lc - lx + ly
+                                } else {
+                                    var center = particle.p
+                                    var x: SIMD3<Float>
+                                    var y: SIMD3<Float>
+                                    var rotated = false
+
+                                    if isTrail {
+                                        let speedSq = simd_length_squared(particle.v)
+                                        if speedSq > 1e-6 {
+                                            let speed = sqrt(speedSq)
+                                            let a = simd_dot(particle.v, baseRight), b = simd_dot(particle.v, baseUp)
+                                            let projectedLength = max(0.001, hypot(a, b))
+                                            let invProj = 1 / projectedLength
+                                            let dx = a * invProj, dy = b * invProj
+                                            let direction = baseRight * dx + baseUp * dy
+                                            let perpendicular = baseRight * -dy + baseUp * dx
+                                            let idealLength = speed * renderer.length
+                                            let minimumVisibleLength = max(renderer.minLength, particle.size)
+                                            let maximumVisibleLength = max(renderer.maxLength, particle.size)
+                                            let trailLength = min(maximumVisibleLength, max(minimumVisibleLength, idealLength))
+                                            let transformed = w0 * direction.x + w1 * direction.y + w2 * direction.z
+                                            let scaleAlongDirection = max(0.0001, simd_length(transformed) / max(0.0001, simd_length(direction)))
+                                            let halfTrail = trailLength * 0.5 / scaleAlongDirection
+                                            center -= direction * halfTrail
+                                            x = perpendicular * halfWidth
+                                            y = direction * halfTrail
+                                            rotated = true
+                                        } else if rotZ == 0 {
+                                            x = baseRight * halfWidth
+                                            y = baseUp * halfWidth
+                                        } else {
+                                            var sn: Float = 0, cs: Float = 0
+                                            __sincosf(rotZ, &sn, &cs)
+                                            x = (baseRight * cs + baseUp * sn) * halfWidth
+                                            y = (-baseRight * sn + baseUp * cs) * halfWidth
+                                            rotated = true
+                                        }
+                                    } else if rotZ == 0 {
+                                        x = baseRight * halfWidth
+                                        y = baseUp * halfWidth
+                                    } else {
+                                        var sn: Float = 0, cs: Float = 0
+                                        __sincosf(rotZ, &sn, &cs)
+                                        x = (baseRight * cs + baseUp * sn) * halfWidth
+                                        y = (-baseRight * sn + baseUp * cs) * halfWidth
+                                        rotated = true
+                                    }
+
+                                    if isPerspective {
+                                        let wc = w0 * center.x + w1 * center.y + w2 * center.z + w3
+                                        let centerDepth = 1000 - wc.z
+                                        if centerDepth <= 10 { continue }
+
+                                        if planarWorldBasis {
+                                            let scale = 1000 / centerDepth
+                                            let pcx = canvasCenter.x + (wc.x - canvasCenter.x) * scale
+                                            let pcy = canvasCenter.y + (wc.y - canvasCenter.y) * scale
+                                            let wx: SIMD3<Float>
+                                            let wy: SIMD3<Float>
+                                            if !rotated {
+                                                wx = worldBaseRight * halfWidth
+                                                wy = worldBaseUp * halfWidth
+                                            } else {
+                                                wx = w0 * x.x + w1 * x.y + w2 * x.z
+                                                wy = w0 * y.x + w1 * y.y + w2 * y.z
+                                            }
+                                            let lc = inv0 * pcx + inv1 * pcy + inv3
+                                            let lx = inv0 * (wx.x * scale) + inv1 * (wx.y * scale)
+                                            let ly = inv0 * (wy.x * scale) + inv1 * (wy.y * scale)
+                                            c0 = lc - lx - ly
+                                            c1 = lc + lx - ly
+                                            c2 = lc + lx + ly
+                                            c3 = lc - lx + ly
+                                        } else {
+                                            let wx = w0 * x.x + w1 * x.y + w2 * x.z
+                                            let wy = w0 * y.x + w1 * y.y + w2 * y.z
+                                            c0 = projectWorldPoint(wc - wx - wy, fallbackLocal: center - x - y)
+                                            c1 = projectWorldPoint(wc + wx - wy, fallbackLocal: center + x - y)
+                                            c2 = projectWorldPoint(wc + wx + wy, fallbackLocal: center + x + y)
+                                            c3 = projectWorldPoint(wc - wx + wy, fallbackLocal: center - x + y)
+                                        }
+                                    } else {
+                                        c0 = center - x - y
+                                        c1 = center + x - y
+                                        c2 = center + x + y
+                                        c3 = center - x + y
+                                    }
+                                }
+
+                                let fi = frameIndicesFor(particle, frameCount: frameCount)
+                                let frame = fBuf[fi.index]
+                                let firstColor = SIMD4(particle.color, alpha * (1 - fi.blend))
+                                let v0 = KabeShaderVertex(position: c0, texCoord: frame.uv0, color: firstColor)
+                                let v2 = KabeShaderVertex(position: c2, texCoord: frame.uv2, color: firstColor)
+                                (basePtr + cursor + 0).initialize(to: v0)
+                                (basePtr + cursor + 1).initialize(to: .init(position: c1, texCoord: frame.uv1, color: firstColor))
+                                (basePtr + cursor + 2).initialize(to: v2)
+                                (basePtr + cursor + 3).initialize(to: v0)
+                                (basePtr + cursor + 4).initialize(to: v2)
+                                (basePtr + cursor + 5).initialize(to: .init(position: c3, texCoord: frame.uv3, color: firstColor))
+                                cursor += 6
+
+                                if fi.nextIndex >= 0 {
+                                    let nextFrame = fBuf[fi.nextIndex]
+                                    if nextFrame.imageId == frame.imageId {
+                                        let nextColor = SIMD4(particle.color, alpha * fi.blend)
+                                        let nv0 = KabeShaderVertex(position: c0, texCoord: nextFrame.uv0, color: nextColor)
+                                        let nv2 = KabeShaderVertex(position: c2, texCoord: nextFrame.uv2, color: nextColor)
+                                        (basePtr + cursor + 0).initialize(to: nv0)
+                                        (basePtr + cursor + 1).initialize(to: .init(position: c1, texCoord: nextFrame.uv1, color: nextColor))
+                                        (basePtr + cursor + 2).initialize(to: nv2)
+                                        (basePtr + cursor + 3).initialize(to: nv0)
+                                        (basePtr + cursor + 4).initialize(to: nv2)
+                                        (basePtr + cursor + 5).initialize(to: .init(position: c3, texCoord: nextFrame.uv3, color: nextColor))
+                                        cursor += 6
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    initializedCount = cursor
+                }
+                if !vertices.isEmpty {
+                    output.append(Batch(image: targetImageId, vertices: vertices))
+                }
+            } else {
+                // Multi-page spritesheet path (multiple imageIds across frames).
+                var currentImage = -1
+                var currentVertices: [KabeShaderVertex] = []
+                for particle in particles {
+                    let alpha = max(0, min(1, particle.alpha))
+                    if alpha <= 0.001 || particle.size <= 0.01 { continue }
+                    if isPerspective {
+                        let wz = w0.z * particle.p.x + w1.z * particle.p.y + w2.z * particle.p.z + w3.z
+                        if 1000 - wz <= 10 { continue }
+                    }
+                    var center = particle.p
+                    let halfWidth = particle.size * 0.5
+                    let rotZ = particle.rotation.z
+                    var x: SIMD3<Float>
+                    var y: SIMD3<Float>
+                    if isTrail, simd_length_squared(particle.v) > 1e-6 {
+                        let speed = simd_length(particle.v)
+                        let a = simd_dot(particle.v, baseRight), b = simd_dot(particle.v, baseUp)
+                        let projectedLength = max(0.001, hypot(a, b))
+                        let dx = a / projectedLength, dy = b / projectedLength
+                        let direction = baseRight * dx + baseUp * dy
+                        let perpendicular = baseRight * -dy + baseUp * dx
+                        let idealLength = speed * renderer.length
+                        let minimumVisibleLength = max(renderer.minLength, particle.size)
+                        let maximumVisibleLength = max(renderer.maxLength, particle.size)
+                        let trailLength = min(maximumVisibleLength, max(minimumVisibleLength, idealLength))
+                        let transformed = w0 * direction.x + w1 * direction.y + w2 * direction.z
+                        let scaleAlongDirection = max(0.0001, simd_length(transformed) / max(0.0001, simd_length(direction)))
+                        let halfTrail = trailLength * 0.5 / scaleAlongDirection
+                        center -= direction * halfTrail
+                        x = perpendicular * halfWidth
+                        y = direction * halfTrail
+                    } else if rotZ == 0 {
+                        x = baseRight * halfWidth
+                        y = baseUp * halfWidth
+                    } else {
+                        var sn: Float = 0, cs: Float = 0
+                        __sincosf(rotZ, &sn, &cs)
+                        x = (baseRight * cs + baseUp * sn) * halfWidth
+                        y = (-baseRight * sn + baseUp * cs) * halfWidth
+                    }
+                    let c0 = isPerspective ? projectPoint(center - x - y) : (center - x - y)
+                    let c1 = isPerspective ? projectPoint(center + x - y) : (center + x - y)
+                    let c2 = isPerspective ? projectPoint(center + x + y) : (center + x + y)
+                    let c3 = isPerspective ? projectPoint(center - x + y) : (center - x + y)
+
+                    let fi = frameIndicesFor(particle, frameCount: frameCount)
+                    let frame = precomputedFrames[fi.index]
+                    if currentImage != frame.imageId {
+                        if !currentVertices.isEmpty {
+                            output.append(Batch(image: currentImage, vertices: currentVertices))
+                            currentVertices = []
+                        }
+                        currentImage = frame.imageId
+                    }
+                    let firstColor = SIMD4(particle.color, alpha * (1 - fi.blend))
+                    currentVertices.append(.init(position: c0, texCoord: frame.uv0, color: firstColor))
+                    currentVertices.append(.init(position: c1, texCoord: frame.uv1, color: firstColor))
+                    currentVertices.append(.init(position: c2, texCoord: frame.uv2, color: firstColor))
+                    currentVertices.append(.init(position: c0, texCoord: frame.uv0, color: firstColor))
+                    currentVertices.append(.init(position: c2, texCoord: frame.uv2, color: firstColor))
+                    currentVertices.append(.init(position: c3, texCoord: frame.uv3, color: firstColor))
+                    if fi.nextIndex >= 0 {
+                        let nextFrame = precomputedFrames[fi.nextIndex]
+                        if nextFrame.imageId == frame.imageId {
+                            let nextColor = SIMD4(particle.color, alpha * fi.blend)
+                            currentVertices.append(.init(position: c0, texCoord: nextFrame.uv0, color: nextColor))
+                            currentVertices.append(.init(position: c1, texCoord: nextFrame.uv1, color: nextColor))
+                            currentVertices.append(.init(position: c2, texCoord: nextFrame.uv2, color: nextColor))
+                            currentVertices.append(.init(position: c0, texCoord: nextFrame.uv0, color: nextColor))
+                            currentVertices.append(.init(position: c2, texCoord: nextFrame.uv2, color: nextColor))
+                            currentVertices.append(.init(position: c3, texCoord: nextFrame.uv3, color: nextColor))
+                        }
+                    }
+                }
+                if !currentVertices.isEmpty {
+                    output.append(Batch(image: currentImage, vertices: currentVertices))
                 }
             }
         }

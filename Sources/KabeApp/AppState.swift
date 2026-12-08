@@ -193,6 +193,13 @@ public final class KabeAppState {
     public var statusMessage: String?
     public var errorMessage: String?
 
+    public let isControlCenterProcess: Bool
+    public private(set) var daemonPID: Int32?
+    public private(set) var screenSaverInstalled: Bool = false
+    public private(set) var screenSaverBundleAvailable: Bool = false
+    public var lockScreenWallpaperID: String = ""
+    public var screenSaverStatusMessage: String?
+
     public var activeSheet: KabeActiveSheet?
     public var showingSteamCMDSheet: Bool {
         get { activeSheet == .steamCMD }
@@ -225,8 +232,10 @@ public final class KabeAppState {
 
     public init(
         configStore: KabeConfigStore? = try? KabeConfigStore(),
-        runtimeBridge: (any WallpaperRuntimeBridge)? = nil
+        runtimeBridge: (any WallpaperRuntimeBridge)? = nil,
+        isControlCenterProcess: Bool = false
     ) {
+        self.isControlCenterProcess = isControlCenterProcess
         self.configStore = configStore
         self.runtimeBridge = runtimeBridge ?? LiveDesktopWallpaperBridge.makeDefault(configStore: configStore)
 
@@ -242,13 +251,24 @@ public final class KabeAppState {
         self.isPaused = self.runtimeBridge.isPaused
         self.isMuted = self.runtimeBridge.isMuted
         refreshLaunchAtLoginStatus()
+        refreshScreenSaverStatus()
+        self.lockScreenWallpaperID = UserDefaults(suiteName: "dev.blueberrycongee.kabe")?.string(forKey: "lockScreenWallpaperID") ?? ""
 
         self.recentWallpaperIDs = Array(
             NSOrderedSet(array: config.activeWallpapersByDisplay.values.map(\.wallpaperID)).compactMap { $0 as? String }
         )
 
         refreshScreens()
-        if let live = self.runtimeBridge as? LiveDesktopWallpaperBridge {
+        if let ipcBridge = self.runtimeBridge as? IPCWallpaperRuntimeBridge {
+            Task { [weak self] in
+                guard let self, let snap = await ipcBridge.syncSnapshot() else { return }
+                self.daemonPID = snap.daemonPID
+                self.isPaused = snap.isPaused
+                self.isMuted = snap.isMuted
+                self.powerPolicy = snap.powerPolicy
+                self.metrics = snap.metrics
+            }
+        } else if let live = self.runtimeBridge as? LiveDesktopWallpaperBridge {
             activeWallpapersByDisplay.removeAll()
             for display in displays {
                 guard let ref = config.activeWallpapersByDisplay[display.id] else { continue }
@@ -730,6 +750,76 @@ public final class KabeAppState {
             config.assetsPath = standardized
         }
         refreshAssetDetection()
+        if let ipc = runtimeBridge as? IPCWallpaperRuntimeBridge {
+            Task { await ipc.sendAssetsPath(standardized?.path(percentEncoded: false)) }
+        }
+    }
+
+    public static var screenSaverInstallURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Screen Savers/Kabe.saver", isDirectory: true)
+    }
+
+    public static var bundledScreenSaverURL: URL? {
+        guard let url = Bundle.main.resourceURL?.appendingPathComponent("KabeScreenSaver.saver", isDirectory: true),
+              FileManager.default.fileExists(atPath: url.path) else {
+            return nil
+        }
+        return url
+    }
+
+    public func refreshScreenSaverStatus() {
+        screenSaverBundleAvailable = Self.bundledScreenSaverURL != nil
+        screenSaverInstalled = FileManager.default.fileExists(atPath: Self.screenSaverInstallURL.path)
+    }
+
+    public func installScreenSaver() {
+        guard let source = Self.bundledScreenSaverURL else {
+            screenSaverStatusMessage = "当前运行环境未包含 KabeScreenSaver.saver（请使用正式构建的 Kabe.app）"
+            return
+        }
+        let destination = Self.screenSaverInstallURL
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if fm.fileExists(atPath: destination.path) {
+                try fm.removeItem(at: destination)
+            }
+            try fm.copyItem(at: source, to: destination)
+            refreshScreenSaverStatus()
+            screenSaverStatusMessage = "已安装到 ~/Library/Screen Savers/Kabe.saver，在「系统设置 → 屏幕保护程序」选择 Kabe 即可用于锁屏"
+        } catch {
+            screenSaverStatusMessage = "安装失败：\(error.localizedDescription)"
+        }
+    }
+
+    public func uninstallScreenSaver() {
+        let destination = Self.screenSaverInstallURL
+        do {
+            if FileManager.default.fileExists(atPath: destination.path) {
+                try FileManager.default.removeItem(at: destination)
+            }
+            refreshScreenSaverStatus()
+            screenSaverStatusMessage = "已移除锁屏/屏保扩展"
+        } catch {
+            screenSaverStatusMessage = "卸载失败：\(error.localizedDescription)"
+        }
+    }
+
+    public func openScreenSaverSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.ScreenSaver-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    public func setLockScreenWallpaperID(_ id: String) {
+        lockScreenWallpaperID = id
+        let suite = UserDefaults(suiteName: "dev.blueberrycongee.kabe")
+        if id.isEmpty {
+            suite?.removeObject(forKey: "lockScreenWallpaperID")
+        } else {
+            suite?.set(id, forKey: "lockScreenWallpaperID")
+        }
     }
 
     public func addCustomWorkshopPath(_ url: URL, rescan: Bool = true) {
@@ -758,6 +848,125 @@ public final class KabeAppState {
 
     public func refreshMetrics() async {
         metrics = await runtimeBridge.currentMetrics()
+    }
+
+    public func makeIPCSnapshot() async -> KabeIPCWallpaperSnapshot {
+        let currentMetrics = await runtimeBridge.currentMetrics()
+        metrics = currentMetrics
+        var activeIDs: [UInt32: String] = [:]
+        for (displayStr, ref) in activeWallpapersByDisplay {
+            if let numeric = UInt32(displayStr) {
+                activeIDs[numeric] = ref.wallpaperID
+            }
+        }
+        let ipcDisplays = displays.map {
+            KabeIPCDisplayInfo(
+                id: $0.displayID,
+                name: $0.name,
+                width: $0.pixelWidth,
+                height: $0.pixelHeight,
+                scaleFactor: Double($0.scaleFactor),
+                isMain: $0.isPrimary
+            )
+        }
+        let mode: KabeIPCDisplayAssignmentMode
+        switch displayMode {
+        case .independent: mode = .independent
+        case .mirror: mode = .clone
+        case .span: mode = .span
+        }
+        return KabeIPCWallpaperSnapshot(
+            activeWallpaperIDs: activeIDs,
+            displays: ipcDisplays,
+            assignmentMode: mode,
+            powerPolicy: powerPolicy,
+            isPaused: isPaused,
+            isMuted: isMuted,
+            metrics: currentMetrics,
+            assetsPath: assetsPath?.path(percentEncoded: false),
+            daemonPID: ProcessInfo.processInfo.processIdentifier
+        )
+    }
+
+    public func handleIPCRequest(
+        _ request: KabeIPCRequest,
+        onOpenMainWindow: @escaping @MainActor () -> Void
+    ) async -> KabeIPCResponse {
+        switch request {
+        case .ping:
+            return .pong(pid: ProcessInfo.processInfo.processIdentifier)
+        case .getSnapshot:
+            return .snapshot(await makeIPCSnapshot())
+        case .applyWallpaper(let dirPath, let wallpaperID, let displayID):
+            let dirURL = URL(fileURLWithPath: dirPath, isDirectory: true)
+            let projectURL = dirURL.appendingPathComponent("project.json")
+            guard let project = try? WallpaperProject(contentsOf: projectURL) else {
+                return .error("Invalid wallpaper at \(dirPath)")
+            }
+            let item = items.first(where: { $0.id == wallpaperID }) ?? WorkshopItem(
+                id: wallpaperID,
+                directoryURL: dirURL,
+                project: project,
+                previewURL: project.preview.map { dirURL.appendingPathComponent($0) },
+                sizeBytes: 0
+            )
+            let targetDisplayID = displayID.map(String.init) ?? selectedDisplayID ?? displays.first?.id
+            guard let targetDisplayID else {
+                return .error("No active display")
+            }
+            let overrides = configStore?.configuration.propertyOverrides(for: item.id) ?? [:]
+            let effective = UserPropertySet(project: item.project, overrides: overrides).effectiveValues
+            do {
+                try await runtimeBridge.activateWallpaper(item, onDisplay: targetDisplayID, properties: effective)
+                let ref = ActiveWallpaperReference(wallpaperID: item.id, directoryURL: item.directoryURL)
+                activeWallpapersByDisplay[targetDisplayID] = ref
+                recordRecent(item.id)
+                if !items.contains(where: { $0.id == item.id }) {
+                    await scanLibrary()
+                }
+                return .snapshot(await makeIPCSnapshot())
+            } catch {
+                return .error(error.localizedDescription)
+            }
+        case .stopWallpaper(let displayID):
+            if let displayID {
+                let key = String(displayID)
+                activeWallpapersByDisplay.removeValue(forKey: key)
+                await runtimeBridge.stopWallpaper(onDisplay: key)
+            } else {
+                activeWallpapersByDisplay.removeAll()
+                await runtimeBridge.stopAllWallpapers()
+            }
+            return .ok
+        case .setDisplayAssignmentMode(let mode):
+            switch mode {
+            case .independent: displayMode = .independent
+            case .clone: displayMode = .mirror
+            case .span: displayMode = .span
+            }
+            return .ok
+        case .updateUserProperties(let wallpaperID, let values, let displayID):
+            await runtimeBridge.updateUserProperties(values, forWallpaper: wallpaperID, onDisplay: displayID.map(String.init))
+            return .ok
+        case .updatePowerPolicy(let policy):
+            powerPolicy = policy
+            await runtimeBridge.applyPowerPolicy(policy)
+            return .ok
+        case .setPaused(let paused):
+            isPaused = paused
+            await runtimeBridge.setPaused(paused)
+            return .ok
+        case .setMuted(let muted):
+            isMuted = muted
+            await runtimeBridge.setMuted(muted)
+            return .ok
+        case .setAssetsPath(let path):
+            setAssetsPath(path.map { URL(fileURLWithPath: $0, isDirectory: true) })
+            return .ok
+        case .openMainWindow:
+            onOpenMainWindow()
+            return .ok
+        }
     }
 
     // MARK: - SteamCMD Helper

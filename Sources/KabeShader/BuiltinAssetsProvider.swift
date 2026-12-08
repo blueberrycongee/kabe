@@ -74,6 +74,10 @@ public struct BuiltinAssetsProvider: VFSMount, Sendable {
         vec4 SamplePremultiplied(sampler2D tex, vec2 uv) {
             vec4 c = texSample2D(tex, uv); return vec4(c.rgb*c.a,c.a);
         }
+        float ConvertSampleR8(vec4 sample) { return sample.r; }
+        vec2 ConvertSampleRG88(vec4 sample) { return sample.rg; }
+        float ConvertSampleA8(vec4 sample) { return sample.a; }
+        vec4 ConvertTexture0Format(vec4 sample) { return sample; }
         """)
         put("shaders/common_vertex.h", """
         #pragma once
