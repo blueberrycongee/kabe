@@ -166,8 +166,9 @@ final class SceneResources {
         return bag
     }
     func imageSource(_ layer: SceneLayer) throws -> SceneImageSource {
+        let assetRev = layer.bag.assetRevision
         if let cached = imageSourceCache[layer.id],
-           cached.layerRevision == layer.bag.revision,
+           cached.layerRevision == assetRev,
            cached.descriptorRevision == (cached.descriptorBag?.revision ?? 0) {
             return cached.source
         }
@@ -196,7 +197,7 @@ final class SceneResources {
             result.model = try model(mesh, skeleton: skeleton, tracks: tracks)
         }
         imageSourceCache[layer.id] = ImageSourceCacheEntry(
-            layerRevision: layer.bag.revision,
+            layerRevision: assetRev,
             descriptorBag: descriptorBag,
             descriptorRevision: descriptorBag?.revision ?? 0,
             source: result)
@@ -411,9 +412,10 @@ struct ScenePass: Equatable {
 extension SceneResources {
     func meshPasses(_ mesh: SceneMesh, material: String?, layer: SceneLayer) throws -> [ScenePass] {
         let path = material ?? mesh.material.flatMap { $0.isEmpty ? nil : $0 }
+        let assetRev = layer.bag.assetRevision
         let key = MeshPassCacheKey(layer: layer.id, material: path ?? "", skinned: mesh.skinned)
         if let cached = meshPassCache[key],
-           cached.layerRevision == layer.bag.revision,
+           cached.layerRevision == assetRev,
            cached.materialRevision == (cached.materialBag?.revision ?? 0) {
             return cached.passes
         }
@@ -432,7 +434,7 @@ extension SceneResources {
             return pass
         }
         meshPassCache[key] = MeshPassCacheEntry(
-            layerRevision: layer.bag.revision,
+            layerRevision: assetRev,
             materialBag: resolved.materialBag,
             materialRevision: resolved.materialBag?.revision ?? 0,
             passes: result)
@@ -458,14 +460,15 @@ extension SceneResources {
         return (bag, result)
     }
     func layerPasses(material: String?, defaultShader: String, layer: SceneLayer) throws -> [ScenePass] {
-        let resolved = try passesWithMaterial(material: material, defaultShader: defaultShader, layer: layer)
-        let base = resolved.passes
+        let assetRev = layer.bag.assetRevision
         let key = LayerPassCacheKey(material: material ?? "", defaultShader: defaultShader, layer: layer.id)
         if let cached = layerPassCache[key],
-           cached.layerRevision == layer.bag.revision,
+           cached.layerRevision == assetRev,
            cached.materialRevision == (cached.materialBag?.revision ?? 0) {
             return cached.result
         }
+        let resolved = try passesWithMaterial(material: material, defaultShader: defaultShader, layer: layer)
+        let base = resolved.passes
         let f = layer.bag.fields
         var input: SceneFields = [:]
         for key in ["shader", "blending", "target", "bind", "combos", "constantshadervalues", "textures", "passes"] {
@@ -474,7 +477,7 @@ extension SceneResources {
         if let cached = layerPassCache[key], cached.input == input, cached.base == base {
             layerPassCache[key] = LayerPassCacheEntry(
                 input: input, base: base, result: cached.result,
-                layerRevision: layer.bag.revision,
+                layerRevision: assetRev,
                 materialBag: resolved.materialBag,
                 materialRevision: resolved.materialBag?.revision ?? 0)
             return cached.result
@@ -484,7 +487,7 @@ extension SceneResources {
         if !result.isEmpty { result[0].override(f) }
         layerPassCache[key] = LayerPassCacheEntry(
             input: input, base: base, result: result,
-            layerRevision: layer.bag.revision,
+            layerRevision: assetRev,
             materialBag: resolved.materialBag,
             materialRevision: resolved.materialBag?.revision ?? 0)
         return result

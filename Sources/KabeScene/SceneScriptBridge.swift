@@ -5,11 +5,23 @@ import KabeShader
 import Synchronization
 
 final class SceneBag: Sendable {
-    private struct State { var fields: SceneFields; var revision: UInt64 = 0; var topologyRevision: UInt64 = 0 }
+    private static let transformAndAppearanceKeys: Set<String> = [
+        "origin", "scale", "angles", "alpha", "color", "visible",
+        "parallaxDepth", "parallaxdepth", "size", "alignment",
+        "volume", "playing", "frame", "framecount",
+    ]
+
+    private struct State {
+        var fields: SceneFields
+        var revision: UInt64 = 0
+        var assetRevision: UInt64 = 0
+        var topologyRevision: UInt64 = 0
+    }
     private let storage: Mutex<State>
     init(_ fields: SceneFields) { storage = Mutex(State(fields: fields)) }
     var fields: SceneFields { storage.withLock { $0.fields } }
     var revision: UInt64 { storage.withLock { $0.revision } }
+    var assetRevision: UInt64 { storage.withLock { $0.assetRevision } }
     func snapshot() -> (fields: SceneFields, revision: UInt64) { storage.withLock { ($0.fields, $0.revision) } }
     var topologyRevision: UInt64 { storage.withLock { $0.topologyRevision } }
     subscript(key: String) -> ShaderValue? {
@@ -18,6 +30,9 @@ final class SceneBag: Sendable {
             storage.withLock {
                 guard $0.fields[key] != newValue else { return }
                 $0.fields[key] = newValue; $0.revision &+= 1
+                if !Self.transformAndAppearanceKeys.contains(key) {
+                    $0.assetRevision &+= 1
+                }
                 if key == "parent" || key == "composition" || key == "children" { $0.topologyRevision &+= 1 }
             }
         }
@@ -98,10 +113,29 @@ final class SceneAnimation: ScriptAnimationProxy {
 }
 
 final class SceneLayer: ScriptLayerProxy {
+    struct CachedProps {
+        var revision: UInt64 = UInt64.max
+        var origin = SIMD3<Double>.zero
+        var scale = SIMD3<Double>.one
+        var angles = SIMD3<Double>.zero
+        var color = SIMD3<Double>.one
+        var size = SIMD2<Double>.zero
+        var hasExplicitSize = false
+        var parallaxDepth = SIMD2<Double>.zero
+        var visible = true
+        var alpha = 1.0
+        var alignmentFactor = SIMD2<Float>.zero
+        var hasAttachment = false
+        var attachmentName: String?
+        var explicitBlend = ""
+        var isPlaying = true
+    }
+
     let id: Int
     let kind: SceneObjectKind
     let bag: SceneBag
     let effects: [SceneEffect]
+    private let cachedProps = Mutex(CachedProps())
     private let tracks: Mutex<[SceneAnimation]>
     private let scriptAnimations = Mutex<[any ScriptAnimationProxy]>([])
     var animations: [SceneAnimation] { tracks.withLock { $0 } }
@@ -131,43 +165,106 @@ final class SceneLayer: ScriptLayerProxy {
         effects = object.effects.map(SceneEffect.init)
         tracks = Mutex(object.animationLayers.map(SceneAnimation.init))
     }
+
+    @inline(__always)
+    func currentProps() -> CachedProps {
+        let rev = bag.revision
+        return cachedProps.withLock { cache in
+            if cache.revision == rev { return cache }
+            let f = bag.fields
+            cache.revision = rev
+            cache.origin = .init(f.get("origin", SIMD3<Float>.zero))
+            var s = SIMD3<Double>(f.get("scale", SIMD3<Float>.one))
+            if let rawScale = f["scale"], rawScale.numbers.count == 2 { s.z = 1 }
+            cache.scale = s
+            cache.angles = .init(f.get("angles", SIMD3<Float>.zero))
+            cache.color = .init(f.get("color", SIMD3<Float>.one))
+            if let explicitSize = f["size"].flatMap(SIMD2<Float>.decodeSceneValue) {
+                cache.size = .init(explicitSize)
+                cache.hasExplicitSize = true
+            } else {
+                cache.size = .zero
+                cache.hasExplicitSize = false
+            }
+            cache.parallaxDepth = .init(f.get("parallaxDepth", f.get("parallaxdepth", SIMD2<Float>.zero)))
+            cache.visible = f.get("visible", true)
+            cache.alpha = f.get("alpha", 1.0)
+            let align = f.get("alignment", "center").lowercased()
+            var af = SIMD2<Float>.zero
+            if align.contains("left") { af.x = 0.5 }
+            if align.contains("right") { af.x = -0.5 }
+            if align.contains("top") { af.y = -0.5 }
+            if align.contains("bottom") { af.y = 0.5 }
+            cache.alignmentFactor = af
+            if let att = f["attachment"]?.text, !att.isEmpty {
+                cache.hasAttachment = true
+                cache.attachmentName = att
+            } else {
+                cache.hasAttachment = false
+                cache.attachmentName = nil
+            }
+            cache.explicitBlend = f.get("colorBlendMode", f.get("colorblendmode", f.get("blending", ""))).lowercased()
+            cache.isPlaying = f.get("playing", true)
+            return cache
+        }
+    }
+
     var name: String { bag.get("name", "\(kind.rawValue) \(id)") }
-    private func vec(_ key: String, _ fallback: SIMD3<Float>) -> SIMD3<Double> { .init(bag.get(key, fallback)) }
     var origin: SIMD3<Double> {
-        get { vec("origin", .zero) }
-        set { bag["origin"] = ShaderValue(.init(newValue)) }
+        get { currentProps().origin }
+        set {
+            guard currentProps().origin != newValue else { return }
+            bag["origin"] = ShaderValue(.init(newValue))
+        }
     }
     var scale: SIMD3<Double> {
-        get {
-            var s = vec("scale", .one)
-            if bag["scale"]?.numbers.count == 2 { s.z = 1 }
-            return s
+        get { currentProps().scale }
+        set {
+            guard currentProps().scale != newValue else { return }
+            bag["scale"] = ShaderValue(.init(newValue))
         }
-        set { bag["scale"] = ShaderValue(.init(newValue)) }
     }
     var angles: SIMD3<Double> {
-        get { vec("angles", .zero) }
-        set { bag["angles"] = ShaderValue(.init(newValue)) }
+        get { currentProps().angles }
+        set {
+            guard currentProps().angles != newValue else { return }
+            bag["angles"] = ShaderValue(.init(newValue))
+        }
     }
     var color: SIMD3<Double> {
-        get { vec("color", .one) }
-        set { bag["color"] = ShaderValue(.init(newValue)) }
+        get { currentProps().color }
+        set {
+            guard currentProps().color != newValue else { return }
+            bag["color"] = ShaderValue(.init(newValue))
+        }
     }
     var size: SIMD2<Double> {
-        get { .init(bag.get("size", SIMD2<Float>.zero)) }
-        set { bag["size"] = ShaderValue(.init(newValue)) }
+        get { currentProps().size }
+        set {
+            guard !currentProps().hasExplicitSize || currentProps().size != newValue else { return }
+            bag["size"] = ShaderValue(.init(newValue))
+        }
     }
     var parallaxDepth: SIMD2<Double> {
-        get { .init(bag.get("parallaxDepth", bag.get("parallaxdepth", SIMD2<Float>.zero))) }
-        set { bag["parallaxDepth"] = ShaderValue(.init(newValue)) }
+        get { currentProps().parallaxDepth }
+        set {
+            guard currentProps().parallaxDepth != newValue else { return }
+            bag["parallaxDepth"] = ShaderValue(.init(newValue))
+        }
     }
     var visible: Bool {
-        get { bag.get("visible", true) }
-        set { bag["visible"] = .bool(newValue) }
+        get { currentProps().visible }
+        set {
+            guard currentProps().visible != newValue else { return }
+            bag["visible"] = .bool(newValue)
+        }
     }
     var alpha: Double {
-        get { bag.get("alpha", 1.0) }
-        set { bag["alpha"] = .number(newValue) }
+        get { currentProps().alpha }
+        set {
+            guard currentProps().alpha != newValue else { return }
+            bag["alpha"] = .number(newValue)
+        }
     }
     var volume: Double {
         get { bag.get("volume", 1.0) }
@@ -177,7 +274,7 @@ final class SceneLayer: ScriptLayerProxy {
         get { bag["text"]?.text }
         set { bag["text"] = newValue.map(ShaderValue.string) }
     }
-    var isPlaying: Bool { bag.get("playing", true) }
+    var isPlaying: Bool { currentProps().isPlaying }
     func play() { bag["playing"] = .bool(true); textureAnimation.play() }
     func pause() { bag["playing"] = .bool(false); textureAnimation.pause() }
     func stop() { pause(); textureAnimation.stop() }

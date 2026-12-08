@@ -43,8 +43,25 @@ import simd
         let palette: [simd_float4x4]
         let attachments: [String: MdlAttachment]
     }
+    struct DirectImageCacheEntry {
+        let assetRevision: UInt64
+        let format: UInt
+        let pass: ScenePass
+        let pipeline: SceneGPU.Pipeline
+        let blendPreset: SceneGPU.BlendPreset
+        let textureName: String?
+        let staticImage: SceneTexture
+        let isAnimated: Bool
+        let bakeUV: Bool
+        let fallbackSize: SIMD2<Float>
+        let cropOffset: SIMD2<Float>
+        let uvVertices: [KabeShaderVertex]?
+    }
     var evaluatedPoses: [Int: EvaluatedPuppetPose] = [:]
     var layerFallbackSizes: [Int: SIMD2<Float>] = [:]
+    var directImageCache: [Int: DirectImageCacheEntry] = [:]
+    private var transformsScratch: [Int: simd_float4x4] = [:]
+    private var audibleScratch = Set<Int>()
 
     public init(
         vfs: any VirtualFileSystem, scenePath: String? = nil, device: any MTLDevice,
@@ -171,6 +188,7 @@ import simd
         particles.removeAll()
         childParticles.removeAll()
         texts.removeAll()
+        directImageCache.removeAll()
         pool.clear()
         bufferPool.clear()
     }
@@ -252,13 +270,14 @@ import simd
         var dest = try graph.take()
         try graph.clear(dest, MTLClearColorMake(c.x, c.y, c.z, state.clearEnabled ? 1 : 0))
         evaluatedPoses.removeAll(keepingCapacity: true)
-        var transforms: [Int: simd_float4x4] = [:]
+        transformsScratch.removeAll(keepingCapacity: true)
         func world(_ l: SceneLayer) -> simd_float4x4 {
-            if let m = transforms[l.id] { return m }
+            if let m = transformsScratch[l.id] { return m }
             let p = l.parent.withLock { $0 }, local = camera.localTransform(l)
             let m: simd_float4x4
             if let p {
-                if let attachmentName = l.bag["attachment"]?.text, !attachmentName.isEmpty,
+                let props = l.currentProps()
+                if props.hasAttachment, let attachmentName = props.attachmentName,
                    let attachmentTransform = puppetAttachmentTransform(parent: p, name: attachmentName) {
                     m = world(p) * attachmentTransform * local
                 } else {
@@ -267,20 +286,28 @@ import simd
             } else {
                 m = local
             }
-            transforms[l.id] = m
+            transformsScratch[l.id] = m
             return m
         }
-        var audible = Set<Int>()
+        audibleScratch.removeAll(keepingCapacity: true)
         func drawLayers(_ layers: [SceneLayer], _ dest: inout any MTLTexture) throws {
-            for l in layers where l.visible {
+            for l in layers {
+                let props = l.currentProps()
+                guard props.visible else { continue }
                 var ancestor = l.parent.withLock { $0 }
                 while let p = ancestor, p.visible { ancestor = p.parent.withLock { $0 } }
                 if ancestor != nil { continue }
                 if l.kind == .sound {
-                    if soundEnabled && l.isPlaying { try sound(l); audible.insert(l.id) }
+                    if soundEnabled && props.isPlaying { try sound(l); audibleScratch.insert(l.id) }
                     continue
                 }
                 if l.kind == .light || l.kind == .group { continue }
+                if l.kind == .image {
+                    // Zero-scale or zero-alpha image layers rasterize zero pixels.
+                    if props.alpha <= 0.0001 || props.scale.x == 0 || props.scale.y == 0 {
+                        if !l.effects.contains(where: { $0.visible && $0.alpha > 0 }) { continue }
+                    }
+                }
                 if l.kind != .composition, try tryDrawLayerDirectly(l, world: world(l), dest: dest, graph: graph) {
                     continue
                 }
@@ -298,8 +325,8 @@ import simd
             }
         }
         try drawLayers(roots, &dest)
-        for id in soundPlaying.subtracting(audible) { sounds[id]?.pause() }
-        soundPlaying = audible
+        for id in soundPlaying where !audibleScratch.contains(id) { sounds[id]?.pause() }
+        soundPlaying = audibleScratch
         if state.bloom {
             try graph.bloom(
                 source: dest, target: targetTexture, strength: state.bloomStrength,

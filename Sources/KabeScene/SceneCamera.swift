@@ -121,18 +121,25 @@ struct SceneCamera {
         return abs(d.z) < 1e-8 ? start : start - d * (start.z / d.z)
     }
     func localTransform(_ l: SceneLayer) -> simd_float4x4 {
+        let props = l.currentProps()
         // Wallpaper Engine scene.json stores Euler angles in radians (e.g. -3.142 for -180°).
-        let a = SIMD3<Float>(l.angles)
-        let rotation =
-            simd_quatf(angle: a.z, axis: [0, 0, 1]) * simd_quatf(angle: a.y, axis: [0, 1, 0])
-            * simd_quatf(angle: a.x, axis: [1, 0, 0])
-        var p = SIMD3<Float>(l.origin)
+        let a = SIMD3<Float>(props.angles)
+        var p = SIMD3<Float>(props.origin)
         if parallaxOn {
-            let depth = SIMD2<Float>(l.parallaxDepth)
+            let depth = SIMD2<Float>(props.parallaxDepth)
             let objectSpace = SIMD2(p.x - camPos.x, p.y - camPos.y) + mouseVec
             p.x += objectSpace.x * depth.x * parallaxAmount
             p.y += objectSpace.y * depth.y * parallaxAmount
         }
-        return translation(p) * simd_float4x4(rotation) * scaling(SIMD3<Float>(l.scale))
+        let s = SIMD3<Float>(props.scale)
+        if a == .zero {
+            var m = scaling(s)
+            m.columns.3 = SIMD4(p, 1)
+            return m
+        }
+        let rotation =
+            simd_quatf(angle: a.z, axis: [0, 0, 1]) * simd_quatf(angle: a.y, axis: [0, 1, 0])
+            * simd_quatf(angle: a.x, axis: [1, 0, 0])
+        return translation(p) * simd_float4x4(rotation) * scaling(s)
     }
 }

@@ -76,142 +76,97 @@ func wpeParticleRandom(_ seed: UInt64, _ salt: UInt64) -> Float {
 private func wpeLerp(_ a: Float, _ b: Float, _ t: Float) -> Float { a + (b - a) * t }
 
 /// Compile JSON only when a binding changes, never in the particles x operators inner loop.
+/// Uses concrete value-type enum ops instead of boxed closures for zero-overhead inner-loop dispatch.
 struct SceneParticleOperators {
     typealias Centers = [Int: SIMD3<Float>]
-    private typealias Step = (inout Particle, Float, Float, Float, Centers, Float) -> Void
-    private var steps: [Step] = []
+
+    private enum CompiledOp {
+        case movement(gravity: SIMD3<Float>, drag: Float, speedLimit: Float)
+        case alphaFade(enter: Float, exit: Float)
+        case alphaChange(start: Float, invSpan: Float, a: Float, b: Float)
+        case sizeChange(start: Float, invSpan: Float, a: Float, b: Float)
+        case colorChange(start: Float, invSpan: Float, a: SIMD3<Float>, b: SIMD3<Float>)
+        case oscillateAlpha(fMin: Float, fMax: Float, sMin: Float, sMax: Float, pMin: Float, pMax: Float, salt: UInt64)
+        case oscillateSize(fMin: Float, fMax: Float, sMin: Float, sMax: Float, pMin: Float, pMax: Float, salt: UInt64)
+        case oscillatePosition(fMin: Float, fMax: Float, sMin: Float, sMax: Float, pMin: Float, pMax: Float, mask: SIMD3<Float>, salt: UInt64)
+        case turbulence(speedMin: Float, speedMax: Float, noiseScale2: Float, timeScale: Float, mask: SIMD3<Float>, phaseMin: Float, phaseMax: Float, salt: UInt64)
+        case controlPointAttract(index: Int, scale: Float, threshold: Float, origin: SIMD3<Float>, reduceNearCenter: Bool)
+        case vortex(index: Int, axis: SIMD3<Float>, inner: Float, invSpan: Float, speedInner: Float, speedOuter: Float)
+        case angularMovement(drag: Float, force: SIMD3<Float>)
+        case capVelocity(maxSpeed: Float)
+    }
+
+    private var ops: [CompiledOp] = []
     private var bounds: [(SIMD3<Float>, SIMD3<Float>, Float)] = []
 
     init(_ definitions: [SceneFields] = []) {
+        ops.reserveCapacity(definitions.count)
         for (operatorIndex, op) in definitions.enumerated() {
             let start = op.get("starttime", Float.zero), end = op.get("endtime", Float(1))
-            func fraction(_ t: Float) -> Float { min(1, max(0, (t - start) / max(0.0001, end - start))) }
+            let invSpan = 1 / max(0.0001, end - start)
             let salt = UInt64(operatorIndex &+ 1) &* 0x100000001b3
             switch op.get("name", "") {
             case "movement":
                 let gravity = op.get("gravity", SIMD3<Float>.zero), drag = op.get("drag", Float.zero)
                 let speedLimit = op.get("gravityspeedlimit", op.get("gravityspeedlimitmin", Float.zero))
-                steps.append { p, h, _, _, _, speedScale in
-                    // Movement is the only operator that integrates translational velocity in WPE.
-                    p.p += p.v * h
-                    let before = simd_length(p.v)
-                    if speedLimit <= 0 || before < speedLimit { p.v += gravity * speedScale * h }
-                    if drag != 0 { p.v *= max(0, 1 - drag * h) }
-                }
+                ops.append(.movement(gravity: gravity, drag: drag, speedLimit: speedLimit))
             case "alphafade":
-                // WPE uses normalized lifetime fractions: fade-in is [0, fadeintime], while
-                // fadeouttime is the point at which fading out *starts* and it always ends at 1.
                 let enter = op.get("fadeintime", op.get("fadeinend", Float(0.5)))
                 let exit = op.get("fadeouttime", 1 - op.get("fadeoutstart", Float(0.5)))
-                steps.append { p, _, t, _, _, _ in
-                    let fadeIn = enter > 0 ? min(1, t / enter) : 1
-                    let fadeOut = exit < 1 ? min(1, max(0, (1 - t) / max(0.0001, 1 - exit))) : 1
-                    p.alpha *= min(fadeIn, fadeOut)
-                }
+                ops.append(.alphaFade(enter: enter, exit: exit))
             case "alphachange":
                 let a = op.get("startvalue", Float(1)), b = op.get("endvalue", Float.zero)
-                steps.append { p, _, t, _, _, _ in p.alpha *= wpeLerp(a, b, fraction(t)) }
+                ops.append(.alphaChange(start: start, invSpan: invSpan, a: a, b: b))
             case "sizechange":
                 let a = op.get("startvalue", Float(1)), b = op.get("endvalue", Float.zero)
-                steps.append { p, _, t, _, _, _ in p.size *= wpeLerp(a, b, fraction(t)) }
+                ops.append(.sizeChange(start: start, invSpan: invSpan, a: a, b: b))
             case "colorchange":
                 var a = op["startvalue"].flatMap(SIMD3<Float>.decodeSceneValue) ?? SIMD3<Float>.one
                 var b = op["endvalue"].flatMap(SIMD3<Float>.decodeSceneValue) ?? SIMD3<Float>.one
                 if simd_max(a.x, simd_max(a.y, a.z)) > 1 { a /= 255 }
                 if simd_max(b.x, simd_max(b.y, b.z)) > 1 { b /= 255 }
-                steps.append { p, _, t, _, _, _ in p.color *= a + (b - a) * fraction(t) }
+                ops.append(.colorChange(start: start, invSpan: invSpan, a: a, b: b))
             case "oscillatealpha":
                 let fMin = op.get("frequencymin", Float.zero), fMax = op.get("frequencymax", op.get("frequency", Float(1)))
                 let sMin = op.get("scalemin", Float.zero), sMax = op.get("scalemax", Float(1))
                 let pMin = op.get("phasemin", Float.zero), pMax = op.get("phasemax", Float.pi * 2) + Float.pi * 2
-                steps.append { p, _, _, _, _, _ in
-                    let frequency = wpeLerp(fMin, fMax, wpeParticleRandom(p.seed, salt ^ 0x11))
-                    let phase = wpeLerp(pMin, pMax, wpeParticleRandom(p.seed, salt ^ 0x12))
-                    let wave = (cos(frequency * p.age + phase) + 1) * 0.5
-                    p.alpha *= wpeLerp(sMin, sMax, wave)
-                }
+                ops.append(.oscillateAlpha(fMin: fMin, fMax: fMax, sMin: sMin, sMax: sMax, pMin: pMin, pMax: pMax, salt: salt))
             case "oscillatesize":
                 let fMin = op.get("frequencymin", Float.zero), fMax = op.get("frequencymax", op.get("frequency", Float(1)))
                 let sMin = op.get("scalemin", Float(0.8)), sMax = op.get("scalemax", Float(1.2))
                 let pMin = op.get("phasemin", Float.zero), pMax = op.get("phasemax", Float.pi * 2) + Float.pi * 2
-                steps.append { p, _, _, _, _, _ in
-                    let frequency = wpeLerp(fMin, fMax, wpeParticleRandom(p.seed, salt ^ 0x21))
-                    let phase = wpeLerp(pMin, pMax, wpeParticleRandom(p.seed, salt ^ 0x22))
-                    let wave = (cos(frequency * p.age + phase) + 1) * 0.5
-                    p.size *= wpeLerp(sMin, sMax, wave)
-                }
+                ops.append(.oscillateSize(fMin: fMin, fMax: fMax, sMin: sMin, sMax: sMax, pMin: pMin, pMax: pMax, salt: salt))
             case "oscillateposition":
                 let fMin = op.get("frequencymin", Float.zero), fMax = op.get("frequencymax", op.get("frequency", Float(5)))
                 let sMin = op.get("scalemin", Float.zero), sMax = op.get("scalemax", Float(1))
                 let mask = op.get("mask", SIMD3<Float>(1, 1, 0))
                 let pMin = op.get("phasemin", Float.zero), pMax = op.get("phasemax", Float.pi * 2) + Float.pi * 2
-                steps.append { p, _, _, _, _, _ in
-                    let frequency = wpeLerp(fMin, fMax, wpeParticleRandom(p.seed, salt ^ 0x31))
-                    let amplitude = wpeLerp(sMin, sMax, wpeParticleRandom(p.seed, salt ^ 0x32))
-                    let phase = wpeLerp(pMin, pMax, wpeParticleRandom(p.seed, salt ^ 0x33))
-                    // Integral of the reference derivative -scale*w*sin(w*t+phase), normalized
-                    // so a particle begins exactly at its spawned position.
-                    p.oscillation += mask * (amplitude * (cos(frequency * p.age + phase) - cos(phase)))
-                }
+                ops.append(.oscillatePosition(fMin: fMin, fMax: fMax, sMin: sMin, sMax: sMax, pMin: pMin, pMax: pMax, mask: mask, salt: salt))
             case "turbulence":
                 let speedMin = op.get("speedmin", Float(500)), speedMax = op.get("speedmax", Float(1000))
                 let noiseScale = op.get("scale", Float(0.01)), timeScale = op.get("timescale", Float(20))
                 let mask = op.get("mask", SIMD3<Float>(1, 1, 0))
                 let phaseMin = op.get("phasemin", Float.zero), phaseMax = op.get("phasemax", Float.zero)
-                steps.append { p, h, _, time, _, speedScale in
-                    let phase = wpeLerp(phaseMin, phaseMax, wpeParticleRandom(p.seed, salt ^ 0x41))
-                    let speed = wpeLerp(speedMin, speedMax, wpeParticleRandom(p.seed, salt ^ 0x42))
-                    var sample = p.p
-                    sample.x += phase + time * timeScale
-                    sample *= noiseScale * 2
-                    var curl = wpeCurlNoise(sample)
-                    curl /= max(0.0001, simd_length(curl))
-                    p.v += curl * mask * speed * speedScale * h
-                }
+                ops.append(.turbulence(speedMin: speedMin, speedMax: speedMax, noiseScale2: noiseScale * 2, timeScale: timeScale, mask: mask, phaseMin: phaseMin, phaseMax: phaseMax, salt: salt))
             case "controlpointattract":
                 let index = op.get("controlpoint", 0), scale = op.get("scale", op.get("strength", Float(1)))
                 let threshold = op.get("threshold", op.get("distance", Float(1e6)))
                 let origin = op.get("origin", SIMD3<Float>.zero)
                 let reduceNearCenter = op.get("reducevelocitynearcenter", true)
-                steps.append { p, h, _, _, centers, speedScale in
-                    let target = (centers[index] ?? .zero) + origin
-                    let d = target - p.p, distance = simd_length(d)
-                    guard distance > 0.0001, distance <= threshold else { return }
-                    var force = scale
-                    if reduceNearCenter { force *= min(1, distance / max(0.0001, threshold)) }
-                    p.v += d / distance * force * speedScale * h
-                }
+                ops.append(.controlPointAttract(index: index, scale: scale, threshold: threshold, origin: origin, reduceNearCenter: reduceNearCenter))
             case "vortex":
                 let index = op.get("controlpoint", 0)
                 let axisRaw = op.get("axis", SIMD3<Float>(0, 0, 1))
                 let axis = axisRaw / max(0.0001, simd_length(axisRaw))
                 let inner = op.get("distanceinner", Float.zero), outer = op.get("distanceouter", Float(100))
                 let speedInner = op.get("speedinner", Float.zero), speedOuter = op.get("speedouter", Float.zero)
-                steps.append { p, h, _, _, centers, speedScale in
-                    let center = centers[index] ?? .zero
-                    let d = p.p - center, along = simd_dot(d, axis)
-                    let radialVector = d - axis * along, radius = simd_length(radialVector)
-                    guard radius > 0.0001 else { return }
-                    let blend = min(1, max(0, (radius - inner) / max(0.0001, outer - inner)))
-                    let speed = wpeLerp(speedInner, speedOuter, blend)
-                    let tangent = simd_cross(axis, radialVector / radius)
-                    p.v += tangent * speed * speedScale * h
-                }
+                ops.append(.vortex(index: index, axis: axis, inner: inner, invSpan: 1 / max(0.0001, outer - inner), speedInner: speedInner, speedOuter: speedOuter))
             case "angularmovement":
-                // Serialized Wallpaper Engine angular values are radians, even though the editor UI
-                // presents rotations in degrees. The reference implementations pass these through raw.
                 let drag = op.get("drag", Float.zero), force = op.get("force", SIMD3<Float>.zero)
-                steps.append { p, h, _, _, _, _ in
-                    p.rotation += p.spin * h
-                    p.spin += force * h
-                    if drag != 0 { p.spin *= max(0, 1 - drag * h) }
-                }
+                ops.append(.angularMovement(drag: drag, force: force))
             case "capvelocity":
                 let maxSpeed = op.get("maxspeed", op.get("speed", Float(1000)))
-                steps.append { p, _, _, _, _, _ in
-                    let speed = simd_length(p.v)
-                    if speed > maxSpeed { p.v *= maxSpeed / max(0.0001, speed) }
-                }
+                ops.append(.capVelocity(maxSpeed: maxSpeed))
             case "collisionbounds":
                 let lo = op.get("min", SIMD3<Float>(repeating: -100)), hi = op.get("max", SIMD3<Float>(repeating: 100))
                 bounds.append((lo, hi, op.get("bounce", 1)))
@@ -220,6 +175,7 @@ struct SceneParticleOperators {
         }
     }
 
+    @inline(__always)
     func advance(_ p: inout Particle, by h: Float, time: Float, centers: Centers, speedScale: Float = 1) {
         p.age += h
         p.p -= p.oscillation
@@ -228,12 +184,81 @@ struct SceneParticleOperators {
         p.alpha = p.initialAlpha
         p.color = p.initialColor
         let t = min(1, p.age / max(0.0001, p.lifetime))
-        for op in steps { op(&p, h, t, time, centers, speedScale) }
+        for op in ops {
+            switch op {
+            case .movement(let gravity, let drag, let speedLimit):
+                p.p += p.v * h
+                if speedLimit <= 0 || simd_length_squared(p.v) < speedLimit * speedLimit {
+                    p.v += gravity * speedScale * h
+                }
+                if drag != 0 { p.v *= max(0, 1 - drag * h) }
+            case .alphaFade(let enter, let exit):
+                let fadeIn = enter > 0 ? min(1, t / enter) : 1
+                let fadeOut = exit < 1 ? min(1, max(0, (1 - t) / max(0.0001, 1 - exit))) : 1
+                p.alpha *= min(fadeIn, fadeOut)
+            case .alphaChange(let start, let invSpan, let a, let b):
+                p.alpha *= wpeLerp(a, b, min(1, max(0, (t - start) * invSpan)))
+            case .sizeChange(let start, let invSpan, let a, let b):
+                p.size *= wpeLerp(a, b, min(1, max(0, (t - start) * invSpan)))
+            case .colorChange(let start, let invSpan, let a, let b):
+                p.color *= a + (b - a) * min(1, max(0, (t - start) * invSpan))
+            case .oscillateAlpha(let fMin, let fMax, let sMin, let sMax, let pMin, let pMax, let salt):
+                let frequency = wpeLerp(fMin, fMax, wpeParticleRandom(p.seed, salt ^ 0x11))
+                let phase = wpeLerp(pMin, pMax, wpeParticleRandom(p.seed, salt ^ 0x12))
+                let wave = (cos(frequency * p.age + phase) + 1) * 0.5
+                p.alpha *= wpeLerp(sMin, sMax, wave)
+            case .oscillateSize(let fMin, let fMax, let sMin, let sMax, let pMin, let pMax, let salt):
+                let frequency = wpeLerp(fMin, fMax, wpeParticleRandom(p.seed, salt ^ 0x21))
+                let phase = wpeLerp(pMin, pMax, wpeParticleRandom(p.seed, salt ^ 0x22))
+                let wave = (cos(frequency * p.age + phase) + 1) * 0.5
+                p.size *= wpeLerp(sMin, sMax, wave)
+            case .oscillatePosition(let fMin, let fMax, let sMin, let sMax, let pMin, let pMax, let mask, let salt):
+                let frequency = wpeLerp(fMin, fMax, wpeParticleRandom(p.seed, salt ^ 0x31))
+                let amplitude = wpeLerp(sMin, sMax, wpeParticleRandom(p.seed, salt ^ 0x32))
+                let phase = wpeLerp(pMin, pMax, wpeParticleRandom(p.seed, salt ^ 0x33))
+                p.oscillation += mask * (amplitude * (cos(frequency * p.age + phase) - cos(phase)))
+            case .turbulence(let speedMin, let speedMax, let noiseScale2, let timeScale, let mask, let phaseMin, let phaseMax, let salt):
+                let phase = wpeLerp(phaseMin, phaseMax, wpeParticleRandom(p.seed, salt ^ 0x41))
+                let speed = wpeLerp(speedMin, speedMax, wpeParticleRandom(p.seed, salt ^ 0x42))
+                var sample = p.p
+                sample.x += phase + time * timeScale
+                sample *= noiseScale2
+                var curl = wpeCurlNoise(sample)
+                curl /= max(0.0001, simd_length(curl))
+                p.v += curl * mask * speed * speedScale * h
+            case .controlPointAttract(let index, let scale, let threshold, let origin, let reduceNearCenter):
+                let target = (centers[index] ?? .zero) + origin
+                let d = target - p.p, distSq = simd_length_squared(d)
+                guard distSq > 1e-8, distSq <= threshold * threshold else { continue }
+                let distance = sqrt(distSq)
+                var force = scale
+                if reduceNearCenter { force *= min(1, distance / max(0.0001, threshold)) }
+                p.v += d / distance * force * speedScale * h
+            case .vortex(let index, let axis, let inner, let invSpan, let speedInner, let speedOuter):
+                let center = centers[index] ?? .zero
+                let d = p.p - center, along = simd_dot(d, axis)
+                let radialVector = d - axis * along, radius = simd_length(radialVector)
+                guard radius > 0.0001 else { continue }
+                let blend = min(1, max(0, (radius - inner) * invSpan))
+                let speed = wpeLerp(speedInner, speedOuter, blend)
+                let tangent = simd_cross(axis, radialVector / radius)
+                p.v += tangent * speed * speedScale * h
+            case .angularMovement(let drag, let force):
+                p.rotation += p.spin * h
+                p.spin += force * h
+                if drag != 0 { p.spin *= max(0, 1 - drag * h) }
+            case .capVelocity(let maxSpeed):
+                let speedSq = simd_length_squared(p.v)
+                if speedSq > maxSpeed * maxSpeed { p.v *= maxSpeed / max(0.0001, sqrt(speedSq)) }
+            }
+        }
         p.p += p.oscillation
-        for (lo, hi, bounce) in bounds {
-            for k in 0..<3 where p.p[k] < lo[k] || p.p[k] > hi[k] {
-                p.p[k] = min(hi[k], max(lo[k], p.p[k]))
-                p.v[k] *= -bounce
+        if !bounds.isEmpty {
+            for (lo, hi, bounce) in bounds {
+                for k in 0..<3 where p.p[k] < lo[k] || p.p[k] > hi[k] {
+                    p.p[k] = min(hi[k], max(lo[k], p.p[k]))
+                    p.v[k] *= -bounce
+                }
             }
         }
     }

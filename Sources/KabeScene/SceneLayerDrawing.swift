@@ -109,24 +109,54 @@ extension SceneRenderer {
         _ l: SceneLayer, world: simd_float4x4, dest: any MTLTexture, graph: SceneRenderGraph
     ) throws -> Bool {
         guard l.kind == .image || l.kind == .text || l.kind == .particle else { return false }
-        guard !l.effects.contains(where: { $0.visible && $0.alpha > 0 }) else { return false }
-        guard l.alpha >= 0.9999 else { return false }
-        if l.kind != .text, l.color != .one { return false }
+        if !l.effects.isEmpty, l.effects.contains(where: { $0.visible && $0.alpha > 0 }) { return false }
+        let props = l.currentProps()
+        guard props.alpha >= 0.9999 else { return false }
+        if l.kind != .text, props.color != .one { return false }
 
-        let f = l.bag.fields
-        let explicitBlend = f.get("colorBlendMode", f.get("colorblendmode", f.get("blending", ""))).lowercased()
+        let explicitBlend = props.explicitBlend
 
         if l.kind == .particle {
             return try drawParticlesDirectly(l, world: world, dest: dest, explicitBlend: explicitBlend, graph: graph)
         }
 
+        if l.kind == .image {
+            let assetRev = l.bag.assetRevision
+            let destFmt = dest.pixelFormat.rawValue
+            if let cached = directImageCache[l.id], cached.assetRevision == assetRev, cached.format == destFmt {
+                let image: SceneTexture
+                let uvVerts: [KabeShaderVertex]?
+                if cached.isAnimated, let texName = cached.textureName {
+                    image = try sample(texName, layer: l)
+                    uvVerts = (cached.bakeUV && image.uv != matrix_identity_float3x3) ? sceneQuad(uv: image.uv) : nil
+                } else {
+                    image = cached.staticImage
+                    uvVerts = cached.uvVertices
+                }
+                let size = props.hasExplicitSize ? SIMD2<Float>(props.size) : cached.fallbackSize
+                let offset = props.alignmentFactor * size + cached.cropOffset
+                let m = world * translation(SIMD3(offset, 0)) * scaling(SIMD3(size * 0.5, 1))
+                var slots = SceneTextureSlots()
+                slots.t0 = image
+                try graph.drawSlots(
+                    cached.pass, to: dest, inputs: slots, vertexValues: uvVerts, transform: m,
+                    load: true, blendPreset: cached.blendPreset, preResolvedPipeline: cached.pipeline)
+                return true
+            }
+        }
+
         var image: SceneTexture?
-        var descriptor: SceneFields = [:], material = f["material"]?.text
+        var resolvedTexName: String?
+        var descriptor: SceneFields = [:]
+        var material = l.bag["material"]?.text
         if l.kind == .image {
             let definition = try assets.imageSource(l)
             if definition.model != nil { return false }
             material = definition.material; descriptor = definition.descriptor
-            if let tex = definition.texture { image = try sample(tex, layer: l) }
+            if let tex = definition.texture {
+                resolvedTexName = tex
+                image = try sample(tex, layer: l)
+            }
         } else if l.kind == .text {
             image = try SceneTexture(texts[l.id, default: SceneTextRenderer()].texture(for: l, device: device, vfs: assets.vfs))
         }
@@ -140,29 +170,50 @@ extension SceneRenderer {
         case "additive": blendPreset = .additive
         default: return false
         }
-        if image == nil, let tex = pass.textures.first?.text { image = try sample(tex, layer: l) }
+        if image == nil, let tex = pass.textures.first?.text {
+            resolvedTexName = tex
+            image = try sample(tex, layer: l)
+        }
         if image == nil { image = try assets.texture("util/white") }
         guard let image else { return false }
         if !pass.textures.isEmpty { pass.textures[0] = .null }
         let fallback = SIMD2<Float>(descriptor.get("width", image.logicalSize.x), descriptor.get("height", image.logicalSize.y))
         layerFallbackSizes[l.id] = fallback
-        let size = f.get("size", fallback)
-        var offset = SIMD2<Float>.zero
-        let align = f.get("alignment", "center").lowercased()
-        if align.contains("left") { offset.x = size.x / 2 }
-        if align.contains("right") { offset.x = -size.x / 2 }
-        if align.contains("top") { offset.y = -size.y / 2 }
-        if align.contains("bottom") { offset.y = size.y / 2 }
-        offset += descriptor.get("cropoffset", SIMD2<Float>.zero)
-        let m = world * translation(SIMD3(offset, 0)) * scaling(SIMD3(size / 2, 1))
-        let projectedUV = try gpu.pipeline(pass, format: dest.pixelFormat, alpha: false, depth: false, blendPreset: blendPreset).reflection.globalUniforms
-        let bakeUV =
-            image.uv != matrix_identity_float3x3
-            && projectedUV.isDisjoint(with: ["g_Texture0Rotation", "g_Texture0Translation"])
+        let size = props.hasExplicitSize ? SIMD2<Float>(props.size) : fallback
+        let cropOffset = descriptor.get("cropoffset", SIMD2<Float>.zero)
+        let offset = props.alignmentFactor * size + cropOffset
+        let m = world * translation(SIMD3(offset, 0)) * scaling(SIMD3(size * 0.5, 1))
+        let pipeline = try gpu.pipeline(pass, format: dest.pixelFormat, alpha: false, depth: false, blendPreset: blendPreset)
+        let projectedUV = pipeline.reflection.globalUniforms
+        let needsBakedUV = projectedUV.isDisjoint(with: ["g_Texture0Rotation", "g_Texture0Translation"])
+        let bakeUV = image.uv != matrix_identity_float3x3 && needsBakedUV
         let uvVertices = bakeUV ? sceneQuad(uv: image.uv) : nil
-        try graph.draw(
-            pass, to: dest, inputs: [0: image], vertexValues: uvVertices, transform: m,
-            load: true, blendPreset: blendPreset)
+        if l.kind == .image {
+            let isAnimated: Bool
+            if let resolvedTexName, let seq = try? assets.sequence(resolvedTexName) {
+                isAnimated = seq.sprite != nil || seq.video != nil
+            } else {
+                isAnimated = false
+            }
+            directImageCache[l.id] = DirectImageCacheEntry(
+                assetRevision: l.bag.assetRevision,
+                format: dest.pixelFormat.rawValue,
+                pass: pass,
+                pipeline: pipeline,
+                blendPreset: blendPreset,
+                textureName: resolvedTexName,
+                staticImage: image,
+                isAnimated: isAnimated,
+                bakeUV: needsBakedUV,
+                fallbackSize: fallback,
+                cropOffset: cropOffset,
+                uvVertices: uvVertices)
+        }
+        var slots = SceneTextureSlots()
+        slots.t0 = image
+        try graph.drawSlots(
+            pass, to: dest, inputs: slots, vertexValues: uvVertices, transform: m,
+            load: true, blendPreset: blendPreset, preResolvedPipeline: pipeline)
         return true
     }
 
@@ -206,11 +257,15 @@ extension SceneRenderer {
         if !pass.textures.isEmpty { pass.textures[0] = .null }
         let batches = particles[l.id]!.batches(
             right: rightAxis, up: upAxis, sequence: sequence, world: world, canvasCenter: camera.canvas * 0.5)
-        for batch in batches {
-            let image = sequence.sprite == nil ? sequence.sample(elapsed) : sequence.images[batch.image]
-            try graph.draw(
-                pass, to: dest, inputs: [0: image], vertexValues: batch.vertices, count: batch.vertices.count,
-                transform: world, load: true, blendPreset: blendPreset)
+        if !batches.isEmpty {
+            let pipeline = try gpu.pipeline(pass, format: dest.pixelFormat, alpha: false, depth: false, blendPreset: blendPreset)
+            for batch in batches {
+                var slots = SceneTextureSlots()
+                slots.t0 = sequence.sprite == nil ? sequence.sample(elapsed) : sequence.images[batch.image]
+                try graph.drawSlots(
+                    pass, to: dest, inputs: slots, vertexValues: batch.vertices, count: batch.vertices.count,
+                    transform: world, load: true, blendPreset: blendPreset, preResolvedPipeline: pipeline)
+            }
         }
         // Render any child sub-particle systems (e.g. emberglow.json on ember.json).
         try drawChildParticles(bag: bag, layer: l, world: world, cursor: cursor, rightAxis: rightAxis, upAxis: upAxis, target: dest, load: true, direct: true, graph: graph)

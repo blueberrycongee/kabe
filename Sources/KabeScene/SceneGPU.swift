@@ -4,13 +4,51 @@ import KabeShader
 import Metal
 import simd
 
+/// Fixed 16-slot inline texture binding table avoiding per-draw Dictionary allocations and hashing.
+struct SceneTextureSlots {
+    var t0: SceneTexture?, t1: SceneTexture?, t2: SceneTexture?, t3: SceneTexture?
+    var t4: SceneTexture?, t5: SceneTexture?, t6: SceneTexture?, t7: SceneTexture?
+    var t8: SceneTexture?, t9: SceneTexture?, t10: SceneTexture?, t11: SceneTexture?
+    var t12: SceneTexture?, t13: SceneTexture?, t14: SceneTexture?, t15: SceneTexture?
+
+    @inline(__always)
+    subscript(index: Int) -> SceneTexture? {
+        get {
+            switch index {
+            case 0: return t0; case 1: return t1; case 2: return t2; case 3: return t3
+            case 4: return t4; case 5: return t5; case 6: return t6; case 7: return t7
+            case 8: return t8; case 9: return t9; case 10: return t10; case 11: return t11
+            case 12: return t12; case 13: return t13; case 14: return t14; case 15: return t15
+            default: return nil
+            }
+        }
+        set {
+            switch index {
+            case 0: t0 = newValue; case 1: t1 = newValue; case 2: t2 = newValue; case 3: t3 = newValue
+            case 4: t4 = newValue; case 5: t5 = newValue; case 6: t6 = newValue; case 7: t7 = newValue
+            case 8: t8 = newValue; case 9: t9 = newValue; case 10: t10 = newValue; case 11: t11 = newValue
+            case 12: t12 = newValue; case 13: t13 = newValue; case 14: t14 = newValue; case 15: t15 = newValue
+            default: break
+            }
+        }
+    }
+
+    init() {}
+
+    init(_ dict: [Int: SceneTexture]) {
+        for (slot, tex) in dict {
+            self[slot] = tex
+        }
+    }
+}
+
 struct SceneFrameUniforms {
     var time: Float = 0, dt: Float = 0, daytime: Float = 0
     var screen = SIMD2<Float>.one, pointer = SIMD2<Float>(repeating: 0.5), last = SIMD2<Float>(repeating: 0.5)
     var audio = AudioSpectrumSnapshot.silent
     var model = matrix_identity_float4x4, view = matrix_identity_float4x4, projection = matrix_identity_float4x4
 
-    private enum FieldKind {
+    enum FieldKind {
         case model, modelInverse, normalModel, view, projection, viewProjection, mvp, mvpInverse
         case effectModel, effectMvp, effectMvpInverse, layerModel
         case time, dt, daytime, screen, texelSize, texelSizeHalf, pointer, last, parallax
@@ -18,12 +56,28 @@ struct SceneFrameUniforms {
         case audio(count: Int, left: Bool, size: Int)
     }
 
-    private struct FieldSlot {
+    struct FieldSlot {
         let offset: Int
         let kind: FieldKind
     }
 
-    private static let compiledFields: [FieldSlot] = ShaderABI.globalFields.compactMap { f in
+    struct CompiledSubset {
+        let fields: [FieldSlot]
+        let needsModelInverse: Bool
+        let needsNormalModel: Bool
+        let needsMVP: Bool
+        let needsMVPInverse: Bool
+    }
+
+    private static let compiledFieldsByName: [String: FieldSlot] = {
+        var map: [String: FieldSlot] = [:]
+        for f in ShaderABI.globalFields {
+            if let slot = makeSlot(f) { map[f.name] = slot }
+        }
+        return map
+    }()
+
+    private static func makeSlot(_ f: UniformField) -> FieldSlot? {
         let kind: FieldKind?
         switch f.name {
         case "g_ModelMatrix": kind = .model
@@ -63,34 +117,86 @@ struct SceneFrameUniforms {
         return kind.map { FieldSlot(offset: f.offset, kind: $0) }
     }
 
+    private static let compiledFields: [FieldSlot] = ShaderABI.globalFields.compactMap(makeSlot)
+
+    static let allFieldsSubset: CompiledSubset = makeSubset(compiledFields)
+
+    static func subset(for globalNames: Set<String>) -> CompiledSubset {
+        let slots = globalNames.compactMap { compiledFieldsByName[$0] }.sorted { $0.offset < $1.offset }
+        return makeSubset(slots)
+    }
+
+    private static func makeSubset(_ slots: [FieldSlot]) -> CompiledSubset {
+        var needsModelInverse = false, needsNormalModel = false, needsMVP = false, needsMVPInverse = false
+        for slot in slots {
+            switch slot.kind {
+            case .modelInverse: needsModelInverse = true
+            case .normalModel: needsNormalModel = true
+            case .mvp, .effectMvp: needsMVP = true
+            case .mvpInverse, .effectMvpInverse: needsMVP = true; needsMVPInverse = true
+            default: break
+            }
+        }
+        return CompiledSubset(
+            fields: slots, needsModelInverse: needsModelInverse, needsNormalModel: needsNormalModel,
+            needsMVP: needsMVP, needsMVPInverse: needsMVPInverse)
+    }
+
     func write(into dst: UnsafeMutableRawBufferPointer, textures: [Int: SceneTexture]) {
+        write(into: dst, textures: SceneTextureSlots(textures), subset: Self.allFieldsSubset, transformOverride: nil, useIdentityViewProjection: false)
+    }
+
+    func write(
+        into dst: UnsafeMutableRawBufferPointer,
+        textures: SceneTextureSlots,
+        subset: CompiledSubset,
+        transformOverride: simd_float4x4?,
+        useIdentityViewProjection: Bool
+    ) {
         guard let base = dst.baseAddress else { return }
-        let viewProjection = projection * view
-        let mvp = viewProjection * model
-        let mvpInv = mvp.inverse
-        let modelInv = model.inverse
-        let upper = simd_float3x3(
-            SIMD3(model.columns.0.x, model.columns.0.y, model.columns.0.z),
-            SIMD3(model.columns.1.x, model.columns.1.y, model.columns.1.z),
-            SIMD3(model.columns.2.x, model.columns.2.y, model.columns.2.z))
-        let normalModel = upper.inverse.transpose
+        let m: simd_float4x4
+        let v: simd_float4x4
+        let p: simd_float4x4
+        if useIdentityViewProjection {
+            m = matrix_identity_float4x4
+            v = matrix_identity_float4x4
+            p = matrix_identity_float4x4
+        } else {
+            m = transformOverride ?? model
+            v = view
+            p = projection
+        }
+        let viewProjection = useIdentityViewProjection ? matrix_identity_float4x4 : (p * v)
+        let mvp = subset.needsMVP ? (useIdentityViewProjection ? matrix_identity_float4x4 : (viewProjection * m)) : matrix_identity_float4x4
+        let mvpInv = subset.needsMVPInverse ? mvp.inverse : matrix_identity_float4x4
+        let modelInv = subset.needsModelInverse ? m.inverse : matrix_identity_float4x4
+        let normalModel: simd_float3x3
+        if subset.needsNormalModel {
+            let upper = simd_float3x3(
+                SIMD3(m.columns.0.x, m.columns.0.y, m.columns.0.z),
+                SIMD3(m.columns.1.x, m.columns.1.y, m.columns.1.z),
+                SIMD3(m.columns.2.x, m.columns.2.y, m.columns.2.z))
+            normalModel = upper.inverse.transpose
+        } else {
+            normalModel = matrix_identity_float3x3
+        }
         @inline(__always) func put<T>(_ value: T, at offset: Int) {
             withUnsafeBytes(of: value) { base.advanced(by: offset).copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
         }
-        for slot in Self.compiledFields {
+        for slot in subset.fields {
             switch slot.kind {
-            case .model: put(model, at: slot.offset)
+            case .model: put(m, at: slot.offset)
             case .modelInverse: put(modelInv, at: slot.offset)
             case .normalModel: put(normalModel, at: slot.offset)
-            case .view: put(view, at: slot.offset)
-            case .projection: put(projection, at: slot.offset)
+            case .view: put(v, at: slot.offset)
+            case .projection: put(p, at: slot.offset)
             case .viewProjection: put(viewProjection, at: slot.offset)
             case .mvp: put(mvp, at: slot.offset)
             case .mvpInverse: put(mvpInv, at: slot.offset)
-            case .effectModel: put(model, at: slot.offset)
+            case .effectModel: put(m, at: slot.offset)
             case .effectMvp: put(mvp, at: slot.offset)
             case .effectMvpInverse: put(mvpInv, at: slot.offset)
-            case .layerModel: put(model, at: slot.offset)
+            case .layerModel: put(m, at: slot.offset)
             case .time: put(time, at: slot.offset)
             case .dt: put(dt, at: slot.offset)
             case .daytime: put(daytime, at: slot.offset)
@@ -289,6 +395,15 @@ final class SceneGPU {
         let state: any MTLRenderPipelineState
         let reflection: ShaderReflection
         let textureDefaults: [Int: String]
+        let globalSubset: SceneFrameUniforms.CompiledSubset
+        let usesMaterialBuffer: Bool
+        init(state: any MTLRenderPipelineState, reflection: ShaderReflection, textureDefaults: [Int: String]) {
+            self.state = state
+            self.reflection = reflection
+            self.textureDefaults = textureDefaults
+            self.globalSubset = SceneFrameUniforms.subset(for: reflection.globalUniforms)
+            self.usesMaterialBuffer = !reflection.materialUniforms.isEmpty
+        }
     }
     private struct Functions {
         let vertex, fragment: any MTLFunction
@@ -308,7 +423,8 @@ final class SceneGPU {
     private let vfs: any VirtualFileSystem
     private let transpiler: ShaderTranspiler
     private let preprocessor: ShaderPreprocessor
-    private var functions: [SceneProgramKey: Functions] = [:], pipelines: [Key: Pipeline] = [:]
+    private struct FastKey: Hashable { let shader: String; let format: UInt; let blend: BlendPreset; let depth: Bool }
+    private var functions: [SceneProgramKey: Functions] = [:], pipelines: [Key: Pipeline] = [:], fastPipelines: [FastKey: Pipeline] = [:]
     private var textureMetaCache: [String: TextureMeta] = [:]
     private let compiler: ShaderCompiler
 
@@ -431,8 +547,18 @@ final class SceneGPU {
     }
     func pipeline(_ pass: ScenePass, format: MTLPixelFormat, alpha: Bool, depth: Bool, blendPreset: BlendPreset? = nil) throws -> Pipeline {
         let blend = blendPreset ?? (alpha ? .alpha : .none)
+        let fastEligible = pass.combos.isEmpty && textureMetadata(for: pass.shader).combos.isEmpty
+        if fastEligible {
+            let fastKey = FastKey(shader: pass.shader, format: format.rawValue, blend: blend, depth: depth)
+            if let cached = fastPipelines[fastKey] { return cached }
+        }
         let program = resolvedProgramKey(for: pass), key = Key(program: program, format: format.rawValue, blend: blend, depth: depth)
-        if let cached = pipelines[key] { return cached }
+        if let cached = pipelines[key] {
+            if fastEligible {
+                fastPipelines[FastKey(shader: pass.shader, format: format.rawValue, blend: blend, depth: depth)] = cached
+            }
+            return cached
+        }
         // A user/script may select a previously unseen COMBO during synchronous drawable encoding.
         if functions[program] == nil {
             let meta = textureMetadata(for: pass.shader)

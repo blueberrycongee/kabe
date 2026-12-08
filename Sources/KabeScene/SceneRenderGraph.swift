@@ -174,7 +174,23 @@ final class SceneRenderGraph {
         vertices: (any MTLBuffer)? = nil, vertexValues: [KabeShaderVertex]? = nil,
         indices: (any MTLBuffer)? = nil, count: Int = 6,
         transform: simd_float4x4? = nil, palette: (any MTLBuffer)? = nil, load: Bool = false,
-        alpha: Bool = false, blendPreset: SceneGPU.BlendPreset? = nil, depth: (any MTLTexture)? = nil
+        alpha: Bool = false, blendPreset: SceneGPU.BlendPreset? = nil, depth: (any MTLTexture)? = nil,
+        preResolvedPipeline: SceneGPU.Pipeline? = nil
+    ) throws {
+        let slots = SceneTextureSlots(inputs)
+        try drawSlots(
+            pass, to: target, inputs: slots, vertices: vertices, vertexValues: vertexValues,
+            indices: indices, count: count, transform: transform, palette: palette, load: load,
+            alpha: alpha, blendPreset: blendPreset, depth: depth, preResolvedPipeline: preResolvedPipeline)
+    }
+
+    func drawSlots(
+        _ pass: ScenePass, to target: any MTLTexture, inputs: SceneTextureSlots,
+        vertices: (any MTLBuffer)? = nil, vertexValues: [KabeShaderVertex]? = nil,
+        indices: (any MTLBuffer)? = nil, count: Int = 6,
+        transform: simd_float4x4? = nil, palette: (any MTLBuffer)? = nil, load: Bool = false,
+        alpha: Bool = false, blendPreset: SceneGPU.BlendPreset? = nil, depth: (any MTLTexture)? = nil,
+        preResolvedPipeline: SceneGPU.Pipeline? = nil
     ) throws {
         if let vertexValues {
             guard !vertexValues.isEmpty else { return }
@@ -182,24 +198,25 @@ final class SceneRenderGraph {
                 try drawEncoded(
                     pass, to: target, inputs: inputs, vertexBuffer: nil, vertexBytes: bytes, indices: indices,
                     count: count, transform: transform, palette: palette, load: load, alpha: alpha,
-                    blendPreset: blendPreset, depth: depth)
+                    blendPreset: blendPreset, depth: depth, preResolvedPipeline: preResolvedPipeline)
             }
         } else {
             try drawEncoded(
                 pass, to: target, inputs: inputs, vertexBuffer: vertices ?? gpu.clip, vertexBytes: nil,
                 indices: indices, count: count, transform: transform, palette: palette, load: load,
-                alpha: alpha, blendPreset: blendPreset, depth: depth)
+                alpha: alpha, blendPreset: blendPreset, depth: depth, preResolvedPipeline: preResolvedPipeline)
         }
     }
 
     private func drawEncoded(
-        _ pass: ScenePass, to target: any MTLTexture, inputs: [Int: SceneTexture],
+        _ pass: ScenePass, to target: any MTLTexture, inputs: SceneTextureSlots,
         vertexBuffer: (any MTLBuffer)?, vertexBytes: UnsafeRawBufferPointer?,
         indices: (any MTLBuffer)?, count: Int,
         transform: simd_float4x4?, palette: (any MTLBuffer)?, load: Bool,
-        alpha: Bool, blendPreset: SceneGPU.BlendPreset?, depth: (any MTLTexture)?
+        alpha: Bool, blendPreset: SceneGPU.BlendPreset?, depth: (any MTLTexture)?,
+        preResolvedPipeline: SceneGPU.Pipeline?
     ) throws {
-        let pipeline = try gpu.pipeline(pass, format: target.pixelFormat, alpha: alpha, depth: depth != nil, blendPreset: blendPreset)
+        let pipeline = try preResolvedPipeline ?? gpu.pipeline(pass, format: target.pixelFormat, alpha: alpha, depth: depth != nil, blendPreset: blendPreset)
         var bindings = inputs
         for i in pipeline.reflection.textureSlots {
             if pass.textures.indices.contains(i), let path = pass.textures[i].text, !path.isEmpty, !path.hasPrefix("_rt_") {
@@ -214,14 +231,8 @@ final class SceneRenderGraph {
                 }
             }
         }
-        var frame = globals
-        if let transform {
-            frame.model = transform
-        } else {
-            frame.model = matrix_identity_float4x4; frame.view = frame.model; frame.projection = frame.model
-        }
         let e = try renderEncoder(target: target, load: load, depth: depth)
-        e.label = pass.shader; e.setRenderPipelineState(pipeline.state)
+        e.setRenderPipelineState(pipeline.state)
         if depth != nil { e.setDepthStencilState(gpu.depthState) }
         if let vertexBytes {
             if vertexBytes.count <= 4096 {
@@ -247,14 +258,18 @@ final class SceneRenderGraph {
         let frameSize = ShaderABI.globalBufferSize
         if frameScratch.count < frameSize { frameScratch = [UInt8](repeating: 0, count: frameSize) }
         try frameScratch.withUnsafeMutableBytes { buf in
-            frame.write(into: buf, textures: bindings)
+            globals.write(
+                into: buf, textures: bindings, subset: pipeline.globalSubset,
+                transformOverride: transform, useIdentityViewProjection: transform == nil)
             try bindBuffer(buf.baseAddress!, frameSize, 1)
         }
-        let matSize = pipeline.reflection.materialBufferSize
-        if materialScratch.count < matSize { materialScratch = [UInt8](repeating: 0, count: matSize) }
-        try materialScratch.withUnsafeMutableBytes { buf in
-            writeMaterialBytes(pipeline.reflection, pass.constants, into: buf)
-            try bindBuffer(buf.baseAddress!, matSize, 2)
+        if pipeline.usesMaterialBuffer {
+            let matSize = pipeline.reflection.materialBufferSize
+            if materialScratch.count < matSize { materialScratch = [UInt8](repeating: 0, count: matSize) }
+            try materialScratch.withUnsafeMutableBytes { buf in
+                writeMaterialBytes(pipeline.reflection, pass.constants, into: buf)
+                try bindBuffer(buf.baseAddress!, matSize, 2)
+            }
         }
         if pipeline.reflection.usesBones {
             guard let palette else { throw KabeError.invalidFormat("Missing skinning palette for \(pass.shader)") }
