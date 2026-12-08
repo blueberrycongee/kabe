@@ -8,6 +8,7 @@ import ServiceManagement
 
 public enum SidebarSection: String, CaseIterable, Identifiable, Sendable {
     case library
+    case workshop
     case displays
     case performance
 
@@ -16,6 +17,7 @@ public enum SidebarSection: String, CaseIterable, Identifiable, Sendable {
     public var title: String {
         switch self {
         case .library: return "壁纸"
+        case .workshop: return "创意工坊"
         case .displays: return "显示器"
         case .performance: return "设置"
         }
@@ -24,6 +26,7 @@ public enum SidebarSection: String, CaseIterable, Identifiable, Sendable {
     public var systemImage: String {
         switch self {
         case .library: return "photo.on.rectangle.angled"
+        case .workshop: return "sparkles.rectangle.stack"
         case .displays: return "display.2"
         case .performance: return "slider.horizontal.3"
         }
@@ -185,6 +188,7 @@ public final class KabeAppState {
 
     public var showingSteamCMDSheet: Bool = false
     public var steamCMDInput: String = ""
+    public let workshopStore = SteamWorkshopStore()
 
     public let builtinEffectCount: Int = BuiltinAssetsProvider.effectNames.count
 

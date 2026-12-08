@@ -39,10 +39,20 @@ public struct WorkshopScanner: Sendable {
         self.maximumScanDepth = max(0, maximumScanDepth)
     }
 
+    public static func defaultKabeWorkshopsDirectory(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
+        appendingPathComponents(
+            ["Library", "Application Support", "Kabe", "Workshops"],
+            to: homeDirectory,
+            isDirectory: true
+        )
+    }
+
     public static func defaultWorkshopRoots(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) -> [URL] {
-        steamLibraryRoots(homeDirectory: homeDirectory).map {
+        var roots = [defaultKabeWorkshopsDirectory(homeDirectory: homeDirectory)]
+        roots.append(contentsOf: steamLibraryRoots(homeDirectory: homeDirectory).map {
             appendingPathComponents(["steamapps", "workshop", "content", "431960"], to: $0, isDirectory: true)
-        }
+        })
+        return deduplicatedURLs(roots)
     }
 
     public static func defaultAssetsPaths(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) -> [URL] {

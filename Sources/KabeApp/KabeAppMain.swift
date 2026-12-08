@@ -278,7 +278,7 @@ private struct ControlCenterRootView: View {
 
                 Spacer(minLength: 8)
 
-                if state.selectedSection == .library {
+                if state.selectedSection == .library || state.selectedSection == .workshop {
                     compactSearchField
                         .frame(maxWidth: 280)
                     Spacer(minLength: 8)
@@ -321,24 +321,45 @@ private struct ControlCenterRootView: View {
     }
 
     private var compactSearchField: some View {
-        HStack(spacing: 6) {
+        let isWorkshop = state.selectedSection == .workshop
+        return HStack(spacing: 6) {
             Image(systemName: "magnifyingglass")
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.secondary)
 
-            TextField("搜索壁纸", text: $state.searchQuery)
-                .textFieldStyle(.plain)
-                .font(.subheadline)
+            if isWorkshop {
+                TextField("搜索创意工坊（回车）", text: Bindable(state.workshopStore).draftSearchText)
+                    .textFieldStyle(.plain)
+                    .font(.subheadline)
+                    .onSubmit {
+                        state.workshopStore.submitSearch()
+                    }
 
-            if !state.searchQuery.isEmpty {
-                Button {
-                    state.searchQuery = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                if !state.workshopStore.draftSearchText.isEmpty || !state.workshopStore.submittedSearchText.isEmpty {
+                    Button {
+                        state.workshopStore.clearSearch()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
+            } else {
+                TextField("搜索壁纸", text: $state.searchQuery)
+                    .textFieldStyle(.plain)
+                    .font(.subheadline)
+
+                if !state.searchQuery.isEmpty {
+                    Button {
+                        state.searchQuery = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
             }
         }
         .padding(.horizontal, 12)
@@ -393,11 +414,15 @@ private struct ControlCenterRootView: View {
 
             topIconButton(
                 systemImage: "arrow.clockwise",
-                help: "扫描壁纸库",
-                isDisabled: state.isScanning
+                help: state.selectedSection == .workshop ? "刷新创意工坊" : "扫描壁纸库",
+                isDisabled: state.selectedSection == .workshop ? state.workshopStore.isLoading : state.isScanning
             ) {
-                Task {
-                    await state.scanLibrary()
+                if state.selectedSection == .workshop {
+                    state.workshopStore.loadPage(state.workshopStore.currentPage)
+                } else {
+                    Task {
+                        await state.scanLibrary()
+                    }
                 }
             }
 
@@ -471,6 +496,8 @@ private struct ControlCenterRootView: View {
         switch state.selectedSection {
         case .library:
             LibraryView(state: state)
+        case .workshop:
+            SteamWorkshopView(state: state)
         case .displays:
             DisplaySettingsView(state: state)
         case .performance:
