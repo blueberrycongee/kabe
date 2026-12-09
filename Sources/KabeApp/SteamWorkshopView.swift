@@ -20,7 +20,7 @@ public struct SteamWorkshopView: View {
     }
 
     public var body: some View {
-        ScrollView {
+        KabeScrollView(topInset: 64, bottomInset: 16) {
             VStack(alignment: .leading, spacing: 16) {
                 filterAndAccountBar
                     .zIndex(10)
@@ -71,6 +71,9 @@ public struct SteamWorkshopView: View {
         .onAppear {
             store.refreshEngineAndSessionState()
             store.ensureInitialLoad()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            store.refreshEngineAndSessionState()
         }
     }
 
@@ -192,15 +195,15 @@ public struct SteamWorkshopView: View {
 
     private var accountStatusLabel: String {
         if store.depotDownloaderURL == nil {
-            return "安装下载引擎"
+            return "安装引擎"
         }
         if store.trimmedUsername.isEmpty {
-            return "登录 Steam 账号"
+            return "登录 Steam"
         }
         if store.hasCachedSteamSession {
-            return "Steam: \(store.trimmedUsername)"
+            return store.trimmedUsername
         }
-        return "\(store.trimmedUsername)（需授权）"
+        return "\(store.trimmedUsername) · 待授权"
     }
 
     private var paginationBar: some View {
@@ -325,6 +328,13 @@ private struct WorkshopCatalogCardView: View {
     @State private var isHovered = false
     private let cardShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
 
+    private var isDownloadingOrFailed: Bool {
+        switch downloadPhase {
+        case .downloading, .failed: return true
+        default: return false
+        }
+    }
+
     var body: some View {
         Color.clear
             .aspectRatio(16.0 / 10.0, contentMode: .fit)
@@ -333,65 +343,78 @@ private struct WorkshopCatalogCardView: View {
                     .allowsHitTesting(false)
             }
             .overlay(alignment: .topLeading) {
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(item.wallpaperType.accentColor)
-                        .frame(width: 6, height: 6)
+                if isHovered {
                     Text(item.wallpaperType.displayName)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(.black.opacity(0.42), in: Capsule())
+                        .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 0.5))
+                        .padding(10)
+                        .allowsHitTesting(false)
+                        .transition(.opacity.combined(with: .scale(scale: 0.94)))
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(.black.opacity(0.54), in: Capsule())
-                .padding(10)
-                .allowsHitTesting(false)
             }
             .overlay(alignment: .topTrailing) {
-                topRightBadge
+                topRightOverlay
                     .padding(10)
-                    .allowsHitTesting(false)
             }
             .overlay(alignment: .bottom) {
                 LinearGradient(
-                    colors: [.clear, .black.opacity(0.25), .black.opacity(0.84)],
+                    colors: [.clear, .black.opacity(0.18), .black.opacity(0.76)],
                     startPoint: .top,
                     endPoint: .bottom
                 )
-                .frame(height: 92)
+                .frame(height: 76)
                 .allowsHitTesting(false)
             }
             .overlay(alignment: .bottomLeading) {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(item.title)
-                        .font(.subheadline.weight(.semibold))
+                        .font(.subheadline.weight(.medium))
                         .foregroundStyle(.white)
                         .lineLimit(1)
-                        .shadow(color: .black.opacity(0.55), radius: 2, y: 1)
 
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         metadataSubtitle
                         Spacer(minLength: 4)
-                        actionControl
+                        if isActive {
+                            Circle()
+                                .fill(.green)
+                                .frame(width: 7, height: 7)
+                                .shadow(color: .green.opacity(0.75), radius: 4)
+                        } else if installedItem != nil && !isHovered && !isDownloadingOrFailed {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.white.opacity(0.78))
+                        }
                     }
                 }
                 .padding(.horizontal, 11)
-                .padding(.bottom, 10)
+                .padding(.bottom, 9)
             }
             .clipShape(cardShape)
             .contentShape(cardShape)
             .overlay(
                 cardShape.strokeBorder(
-                    isActive ? Color.green.opacity(0.85) : Color.white.opacity(isHovered ? 0.34 : 0.12),
-                    lineWidth: isActive ? 2 : 1
+                    isActive ? Color.accentColor.opacity(0.92) : Color.white.opacity(isHovered ? 0.28 : 0.10),
+                    lineWidth: isActive ? 2 : 0.75
                 )
                 .allowsHitTesting(false)
             )
-            .shadow(color: .black.opacity(isHovered ? 0.28 : 0.14), radius: isHovered ? 14 : 6, y: isHovered ? 6 : 3)
+            .shadow(color: .black.opacity(isHovered ? 0.20 : 0.08), radius: isHovered ? 12 : 4, y: isHovered ? 6 : 2)
             .scaleEffect(isHovered ? 1.012 : 1.0)
             .animation(.easeOut(duration: 0.16), value: isHovered)
             .onHover { hovering in
                 isHovered = hovering
+            }
+            .onTapGesture(count: 2) {
+                if let installedItem {
+                    onApplyInstalled(installedItem)
+                } else if !isDownloadingOrFailed {
+                    onDownload()
+                }
             }
             .contextMenu {
                 if let installedItem {
@@ -426,47 +449,30 @@ private struct WorkshopCatalogCardView: View {
     }
 
     @ViewBuilder
-    private var topRightBadge: some View {
-        if isActive {
-            HStack(spacing: 4) {
-                Circle().fill(.green).frame(width: 6, height: 6)
-                Text("使用中")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.white)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(.black.opacity(0.58), in: Capsule())
-        } else if installedItem != nil {
-            Label("已安装", systemImage: "checkmark.circle.fill")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.green)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(.black.opacity(0.58), in: Capsule())
-        } else if item.fileSizeBytes > 0 {
-            Text(Self.formattedSize(item.fileSizeBytes))
-                .font(.system(size: 11, weight: .medium).monospacedDigit())
-                .foregroundStyle(.white.opacity(0.92))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(.black.opacity(0.54), in: Capsule())
+    private var topRightOverlay: some View {
+        if isDownloadingOrFailed || isHovered {
+            actionControl
+                .transition(.opacity.combined(with: .scale(scale: 0.94)))
         }
     }
 
     private var metadataSubtitle: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 5) {
             if let creator = item.creatorName, !creator.isEmpty {
                 Text(creator)
                     .lineLimit(1)
             }
-            if item.subscriptions > 0 {
-                Text(Self.formattedSubscriptions(item.subscriptions))
+            if item.fileSizeBytes > 0 {
+                if let creator = item.creatorName, !creator.isEmpty {
+                    Text("·")
+                        .opacity(0.55)
+                }
+                Text(Self.formattedSize(item.fileSizeBytes))
                     .monospacedDigit()
             }
         }
-        .font(.system(size: 11))
-        .foregroundStyle(.white.opacity(0.75))
+        .font(.caption2)
+        .foregroundStyle(.white.opacity(0.72))
     }
 
     @ViewBuilder
@@ -476,7 +482,7 @@ private struct WorkshopCatalogCardView: View {
                 if let progress {
                     ProgressView(value: progress)
                         .progressViewStyle(.linear)
-                        .frame(width: 48)
+                        .frame(width: 44)
                         .tint(.white)
                 } else {
                     ProgressView()
@@ -484,20 +490,20 @@ private struct WorkshopCatalogCardView: View {
                         .colorScheme(.dark)
                 }
                 Text(status)
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.caption2.weight(.medium))
                     .foregroundStyle(.white)
                     .lineLimit(1)
                 Button(action: onCancelDownload) {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.white.opacity(0.8))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.82))
                 }
                 .buttonStyle(.plain)
                 .help("取消下载")
             }
             .padding(.horizontal, 9)
-            .padding(.vertical, 4)
-            .background(.black.opacity(0.65), in: Capsule())
+            .padding(.vertical, 5)
+            .background(.black.opacity(0.68), in: Capsule())
         } else if case .failed(let message, let needsAuth) = downloadPhase {
             Button {
                 if needsAuth {
@@ -506,11 +512,11 @@ private struct WorkshopCatalogCardView: View {
                     onDownload()
                 }
             } label: {
-                Label(needsAuth ? "登录 Steam" : "重试", systemImage: needsAuth ? "person.crop.circle.badge.exclamationmark" : "arrow.clockwise")
-                    .font(.system(size: 11, weight: .semibold))
+                Label(needsAuth ? "授权 Steam" : "重试", systemImage: needsAuth ? "person.crop.circle.badge.exclamationmark" : "arrow.clockwise")
+                    .font(.caption.weight(.medium))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
+                    .padding(.vertical, 5)
                     .background(Color.orange.opacity(0.88), in: Capsule())
             }
             .buttonStyle(.plain)
@@ -519,25 +525,24 @@ private struct WorkshopCatalogCardView: View {
             Button {
                 onApplyInstalled(installedItem)
             } label: {
-                Text(isActive ? "已应用" : "设为壁纸")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(isActive ? Color.green.opacity(0.78) : Color.accentColor.opacity(0.9), in: Capsule())
+                Label(isActive ? "使用中" : "应用", systemImage: isActive ? "checkmark" : "play.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 5)
             }
             .buttonStyle(.plain)
+            .kabeGlass(in: Capsule(), interactive: true)
         } else {
             Button(action: onDownload) {
-                Label(isHovered ? "下载并应用" : "下载", systemImage: "arrow.down.circle.fill")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(Color.accentColor.opacity(isHovered ? 0.96 : 0.78), in: Capsule())
-                    .contentShape(Capsule())
+                Label("下载", systemImage: "arrow.down")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 5)
             }
             .buttonStyle(.plain)
+            .kabeGlass(in: Capsule(), interactive: true)
         }
     }
 
@@ -761,7 +766,7 @@ struct SteamAccountSetupSheet: View {
                         .font(.caption)
                         .foregroundStyle(Color.accentColor)
                 } else {
-                    Text("首次在终端完成一次登录后，回到 Kabe 点「刷新状态」即可一键下载并自动应用任意创意工坊壁纸。")
+                    Text("首次授权后会由官方下载引擎本地持久化刷新令牌，之后每次下载自动复用，无需重新登录。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -798,6 +803,9 @@ struct SteamAccountSetupSheet: View {
         .frame(width: 560)
         .onAppear {
             store.lastLoginLaunchMessage = nil
+            store.refreshEngineAndSessionState()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             store.refreshEngineAndSessionState()
         }
     }

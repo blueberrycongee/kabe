@@ -15,6 +15,138 @@ public extension View {
                 .overlay(shape.strokeBorder(.white.opacity(0.18), lineWidth: 0.75))
         }
     }
+
+    /// Refines macOS `NSScrollView` chrome so scrollbars always use modern auto-fading overlay style,
+    /// stay inset below floating toolbars, and never show legacy solid-gray tracks on mouse devices.
+    func kabeRefinedScrollChrome(
+        topInset: CGFloat = 64,
+        bottomInset: CGFloat = 14,
+        hideIndicators: Bool = false
+    ) -> some View {
+        self
+            .scrollIndicators(hideIndicators ? .hidden : .automatic)
+            .contentMargins(.top, topInset, for: .scrollIndicators)
+            .contentMargins(.bottom, bottomInset, for: .scrollIndicators)
+            .contentMargins(.trailing, 3, for: .scrollIndicators)
+    }
+}
+
+public struct KabeScrollView<Content: View>: View {
+    private let topInset: CGFloat
+    private let bottomInset: CGFloat
+    private let hideIndicators: Bool
+    private let content: Content
+
+    public init(
+        topInset: CGFloat = 64,
+        bottomInset: CGFloat = 14,
+        hideIndicators: Bool = false,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.topInset = topInset
+        self.bottomInset = bottomInset
+        self.hideIndicators = hideIndicators
+        self.content = content()
+    }
+
+    public var body: some View {
+        ScrollView {
+            content
+                .background(
+                    KabeScrollViewRefiner(
+                        topInset: topInset,
+                        bottomInset: bottomInset,
+                        hideIndicators: hideIndicators
+                    )
+                    .frame(width: 0, height: 0)
+                )
+        }
+        .kabeRefinedScrollChrome(topInset: topInset, bottomInset: bottomInset, hideIndicators: hideIndicators)
+    }
+}
+
+private struct KabeScrollViewRefiner: NSViewRepresentable {
+    let topInset: CGFloat
+    let bottomInset: CGFloat
+    let hideIndicators: Bool
+
+    func makeNSView(context: Context) -> ScrollRefinerAnchorView {
+        let view = ScrollRefinerAnchorView()
+        view.configure(topInset: topInset, bottomInset: bottomInset, hideIndicators: hideIndicators)
+        return view
+    }
+
+    func updateNSView(_ nsView: ScrollRefinerAnchorView, context: Context) {
+        nsView.configure(topInset: topInset, bottomInset: bottomInset, hideIndicators: hideIndicators)
+    }
+}
+
+private final class ScrollRefinerAnchorView: NSView {
+    private var topInset: CGFloat = 64
+    private var bottomInset: CGFloat = 14
+    private var hideIndicators = false
+    nonisolated(unsafe) private var styleObserver: (any NSObjectProtocol)?
+
+    deinit {
+        if let styleObserver {
+            NotificationCenter.default.removeObserver(styleObserver)
+        }
+    }
+
+    func configure(topInset: CGFloat, bottomInset: CGFloat, hideIndicators: Bool) {
+        self.topInset = topInset
+        self.bottomInset = bottomInset
+        self.hideIndicators = hideIndicators
+        if styleObserver == nil {
+            styleObserver = NotificationCenter.default.addObserver(
+                forName: NSScroller.preferredScrollerStyleDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.applyToEnclosingScrollView()
+                }
+            }
+        }
+        applyToEnclosingScrollView()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        applyToEnclosingScrollView()
+        DispatchQueue.main.async { [weak self] in
+            self?.applyToEnclosingScrollView()
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        applyToEnclosingScrollView()
+    }
+
+    private func applyToEnclosingScrollView() {
+        guard let scrollView = enclosingScrollView else { return }
+        if scrollView.scrollerStyle != .overlay {
+            scrollView.scrollerStyle = .overlay
+        }
+        scrollView.drawsBackground = false
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        if hideIndicators {
+            scrollView.hasVerticalScroller = false
+            scrollView.verticalScroller?.isHidden = true
+        } else {
+            scrollView.hasVerticalScroller = true
+            scrollView.verticalScroller?.isHidden = false
+            scrollView.verticalScroller?.controlSize = .small
+            let targetInsets = NSEdgeInsets(top: topInset, left: 0, bottom: bottomInset, right: 3)
+            if scrollView.scrollerInsets.top != targetInsets.top
+                || scrollView.scrollerInsets.bottom != targetInsets.bottom
+                || scrollView.scrollerInsets.right != targetInsets.right {
+                scrollView.scrollerInsets = targetInsets
+            }
+        }
+    }
 }
 
 public struct KabeGlassContainer<Content: View>: View {
@@ -48,22 +180,12 @@ public struct KabeAmbientBackground: View {
 
             RadialGradient(
                 colors: [
-                    Color.accentColor.opacity(colorScheme == .dark ? 0.14 : 0.08),
+                    Color.accentColor.opacity(colorScheme == .dark ? 0.08 : 0.045),
                     Color.clear,
                 ],
                 center: .topLeading,
-                startRadius: 40,
-                endRadius: 680
-            )
-
-            RadialGradient(
-                colors: [
-                    Color.teal.opacity(colorScheme == .dark ? 0.10 : 0.05),
-                    Color.clear,
-                ],
-                center: .bottomTrailing,
                 startRadius: 60,
-                endRadius: 720
+                endRadius: 620
             )
         }
         .ignoresSafeArea()

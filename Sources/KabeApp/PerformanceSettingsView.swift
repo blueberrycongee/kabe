@@ -24,7 +24,7 @@ public struct PerformanceSettingsView: View {
     }
 
     public var body: some View {
-        ScrollView {
+        KabeScrollView(topInset: 64, bottomInset: 16) {
             VStack(alignment: .leading, spacing: 18) {
                 telemetryPills
                 lockScreenAndProcessGroup
@@ -36,7 +36,7 @@ public struct PerformanceSettingsView: View {
             .padding(.top, 70)
             .padding(.horizontal, 24)
             .padding(.bottom, 24)
-            .frame(maxWidth: 720)
+            .frame(maxWidth: 700)
             .frame(maxWidth: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -48,241 +48,201 @@ public struct PerformanceSettingsView: View {
                 statusCapsule(
                     title: "FPS",
                     value: state.metrics.fps > 0 ? String(format: "%.0f", state.metrics.fps) : "0",
-                    systemImage: "speedometer",
-                    tint: .green
+                    systemImage: "speedometer"
                 )
 
                 statusCapsule(
                     title: "CPU",
                     value: String(format: "%.1f%%", state.metrics.cpuUsagePercent),
-                    systemImage: "cpu",
-                    tint: .orange
+                    systemImage: "cpu"
                 )
 
                 statusCapsule(
                     title: "内存",
                     value: String(format: "%.0f MB", state.metrics.memoryMB),
-                    systemImage: "memorychip",
-                    tint: .purple
+                    systemImage: "memorychip"
                 )
             }
         }
     }
 
-    private func statusCapsule(title: String, value: String, systemImage: String, tint: Color) -> some View {
-        HStack(spacing: 10) {
+    private func statusCapsule(title: String, value: String, systemImage: String) -> some View {
+        HStack(spacing: 8) {
             Image(systemName: systemImage)
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(tint)
-                .frame(width: 20)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 16)
 
             Text(title)
-                .font(.subheadline)
+                .font(.caption.weight(.medium))
                 .foregroundStyle(.secondary)
 
             Spacer()
 
             Text(value)
-                .font(.system(.title3, design: .rounded, weight: .semibold))
+                .font(.system(.callout, design: .rounded, weight: .semibold))
                 .monospacedDigit()
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
         .frame(maxWidth: .infinity)
         .kabeGlass(in: Capsule())
     }
 
     private var lockScreenAndProcessGroup: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("锁屏动态壁纸与多进程架构")
+            Text("锁屏与运行模式")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .padding(.leading, 6)
 
             VStack(spacing: 0) {
                 HStack(alignment: .center, spacing: 12) {
-                    Image(systemName: "lock.display")
-                        .font(.title3)
-                        .foregroundStyle(.blue)
-                        .frame(width: 28, height: 28)
-                        .background(.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("macOS 锁屏 / 屏保动态壁纸（WallpaperLegacyExtension）")
-                            .font(.subheadline.weight(.semibold))
-                        Text(state.screenSaverStatusMessage ?? (state.screenSaverInstalled
-                            ? "已安装 Kabe.saver；在「系统设置 → 屏幕保护程序」选择 Kabe 即可在锁屏显示动态壁纸。"
-                            : "一键安装 Kabe.saver 后，可在 macOS 锁屏与屏保界面运行当前 Metal 场景或视频壁纸。"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text("锁屏动态壁纸")
+                                .font(.subheadline)
+                            Circle()
+                                .fill(state.screenSaverInstalled ? Color.green : Color.secondary.opacity(0.4))
+                                .frame(width: 6, height: 6)
+                            Text(state.screenSaverInstalled ? "已安装" : "未安装")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if let statusMsg = state.screenSaverStatusMessage {
+                            Text(statusMsg)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        } else {
+                            Text("在「系统设置 → 屏幕保护程序」选择 Kabe 即可启用")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
                     }
 
                     Spacer(minLength: 10)
 
-                    Label(
-                        state.screenSaverInstalled ? "已安装" : "未安装",
-                        systemImage: state.screenSaverInstalled ? "checkmark.circle.fill" : "circle.dashed"
-                    )
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(state.screenSaverInstalled ? .green : .secondary)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background((state.screenSaverInstalled ? Color.green : Color.secondary).opacity(0.11), in: Capsule())
-                    .fixedSize()
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-
-                rowDivider
-
-                HStack(spacing: 10) {
-                    Button(state.screenSaverInstalled ? "重新安装 / 更新锁屏扩展" : "安装锁屏扩展") {
-                        state.installScreenSaver()
-                    }
-                    .controlSize(.small)
-                    .disabled(!state.screenSaverBundleAvailable)
-
-                    Button("打开系统锁屏设置…") {
-                        state.openScreenSaverSettings()
-                    }
-                    .controlSize(.small)
-
-                    if state.screenSaverInstalled {
-                        Button("移除") {
-                            state.uninstallScreenSaver()
+                    HStack(spacing: 8) {
+                        Button(state.screenSaverInstalled ? "更新" : "安装") {
+                            state.installScreenSaver()
                         }
                         .controlSize(.small)
-                    }
+                        .disabled(!state.screenSaverBundleAvailable)
 
-                    Spacer()
+                        Button("系统设置…") {
+                            state.openScreenSaverSettings()
+                        }
+                        .controlSize(.small)
+
+                        if state.screenSaverInstalled {
+                            Button("移除") {
+                                state.uninstallScreenSaver()
+                            }
+                            .controlSize(.small)
+                        }
+                    }
                 }
                 .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .padding(.vertical, 11)
 
                 rowDivider
 
-                settingRow(title: "锁屏壁纸来源") {
-                    Picker("锁屏壁纸来源", selection: Binding(
+                settingRow(title: "锁屏壁纸") {
+                    Picker("锁屏壁纸", selection: Binding(
                         get: { state.lockScreenWallpaperID },
                         set: { state.setLockScreenWallpaperID($0) }
                     )) {
-                        Text("跟随主屏当前壁纸").tag("")
+                        Text("跟随主屏").tag("")
                         ForEach(state.items.filter { $0.project.type == .scene || $0.project.type == .video }, id: \.id) { item in
                             Text(state.displayTitle(for: item)).tag(item.id)
                         }
                     }
                     .labelsHidden()
-                    .frame(width: 220)
+                    .frame(width: 200)
                 }
 
                 rowDivider
 
-                HStack(spacing: 12) {
-                    Text("控制中心进程隔离")
-                        .font(.subheadline)
-                    Spacer()
-                    Label(
-                        state.isControlCenterProcess
-                            ? "独立 UI 进程（关闭窗口自动释放内存）"
-                            : "单进程兼容模式",
-                        systemImage: state.isControlCenterProcess ? "checkmark.shield.fill" : "macwindow"
-                    )
-                    .font(.caption)
-                    .foregroundStyle(state.isControlCenterProcess ? .green : .secondary)
+                settingRow(title: "进程隔离") {
+                    Text(state.isControlCenterProcess ? "独立窗口进程 · 关闭即释放内存" : "单进程模式")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
             }
-            .background(.background.secondary.opacity(0.75), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .background(.background.secondary.opacity(0.68), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(.quaternary.opacity(0.7), lineWidth: 0.75)
+                    .strokeBorder(.quaternary.opacity(0.6), lineWidth: 0.75)
             )
         }
     }
 
     private var steamResourcesGroup: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Steam 与共享资源")
+            Text("资源引擎")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .padding(.leading, 6)
 
             VStack(spacing: 0) {
-                HStack(alignment: .top, spacing: 12) {
-                    Image(systemName: "shippingbox.fill")
-                        .font(.title3)
-                        .foregroundStyle(.green)
-                        .frame(width: 28, height: 28)
-                        .background(.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Wallpaper Engine 共享资源")
-                            .font(.subheadline.weight(.semibold))
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text("共享特效资源")
+                                .font(.subheadline)
+                            Circle()
+                                .fill(Color.green)
+                                .frame(width: 6, height: 6)
+                            Text(state.resolvedEffectiveAssetsPath == nil ? "内置 \(state.builtinEffectCount)+ 特效" : "Steam 官方资源")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
 
                         if let resolved = state.resolvedEffectiveAssetsPath {
-                            Text(resolved.path(percentEncoded: false))
+                            Text(abbreviatedPath(resolved))
                                 .font(.caption.monospaced())
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                         } else {
-                            Text("未检测到官方 assets 目录；Kabe 会自动使用内置纯净特效实现。")
+                            Text("内置纯净渲染引擎已就绪，可选配官方 assets 目录")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                     }
 
-                    Spacer(minLength: 12)
+                    Spacer(minLength: 10)
 
-                    Label(
-                        state.resolvedEffectiveAssetsPath == nil
-                            ? "已就绪 · 内置 \(state.builtinEffectCount)+ 特效引擎，可选配 Steam 官方资源"
-                            : "已启用 Steam 官方共享资源",
-                        systemImage: "checkmark.seal.fill"
-                    )
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.green)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(.green.opacity(0.11), in: Capsule())
-                    .fixedSize()
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-
-                rowDivider
-
-                HStack(spacing: 10) {
-                    Button("选择 assets 目录…") {
-                        if let folder = openFolderPanel(title: "选择 wallpaper_engine/assets 目录") {
-                            state.setAssetsPath(folder)
-                        }
-                    }
-                    .controlSize(.small)
-
-                    Button("Steam 助手…") {
-                        state.showingSteamCMDSheet = true
-                    }
-                    .controlSize(.small)
-
-                    if state.assetsPath != nil {
-                        Button("恢复自动检测") {
-                            state.setAssetsPath(nil)
+                    HStack(spacing: 8) {
+                        Button("选择目录…") {
+                            if let folder = openFolderPanel(title: "选择 wallpaper_engine/assets 目录") {
+                                state.setAssetsPath(folder)
+                            }
                         }
                         .controlSize(.small)
-                    }
 
-                    Spacer()
+                        Button("Steam 助手…") {
+                            state.showingSteamCMDSheet = true
+                        }
+                        .controlSize(.small)
+
+                        if state.assetsPath != nil {
+                            Button("重置") {
+                                state.setAssetsPath(nil)
+                            }
+                            .controlSize(.small)
+                        }
+                    }
                 }
                 .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .padding(.vertical, 11)
             }
-            .background(.background.secondary.opacity(0.75), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .background(.background.secondary.opacity(0.68), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(.quaternary.opacity(0.7), lineWidth: 0.75)
+                    .strokeBorder(.quaternary.opacity(0.6), lineWidth: 0.75)
             )
         }
     }
@@ -501,7 +461,15 @@ public struct PerformanceSettingsView: View {
 
                 rowDivider
 
-                settingRow(title: "缩放") {
+                HStack(spacing: 16) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("渲染分辨率")
+                            .font(.subheadline)
+                        Text("仅场景壁纸，降低可减少 GPU 功耗")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
                     HStack(spacing: 10) {
                         Slider(
                             value: Binding(
@@ -524,6 +492,8 @@ public struct PerformanceSettingsView: View {
                             .frame(width: 42, alignment: .trailing)
                     }
                 }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
             }
             .background(.background.secondary.opacity(0.75), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(
@@ -533,10 +503,26 @@ public struct PerformanceSettingsView: View {
         }
     }
 
+    private var deduplicatedCustomPaths: [URL] {
+        let defaultSet = Set(state.defaultWorkshopPaths.map { $0.standardizedFileURL.path })
+        var seen = defaultSet
+        return state.customWorkshopPaths.filter { seen.insert($0.standardizedFileURL.path).inserted }
+    }
+
+    private func abbreviatedPath(_ url: URL) -> String {
+        let path = url.path(percentEncoded: false)
+        let home = FileManager.default.homeDirectoryForCurrentUser.path(percentEncoded: false)
+        if path.hasPrefix(home) {
+            return "~" + path.dropFirst(home.count)
+        }
+        return path
+    }
+
     private var pathsGroup: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let customPaths = deduplicatedCustomPaths
+        return VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("路径")
+                Text("壁纸库目录")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .padding(.leading, 6)
@@ -555,31 +541,20 @@ public struct PerformanceSettingsView: View {
             }
 
             VStack(spacing: 0) {
-                HStack(spacing: 10) {
-                    Text("壁纸库目录")
-                        .font(.subheadline.weight(.medium))
-                    Spacer()
-                    Text("\(state.defaultWorkshopPaths.count + state.customWorkshopPaths.count) 个")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-
-                ForEach(state.defaultWorkshopPaths, id: \.self) { url in
-                    rowDivider
+                ForEach(Array(state.defaultWorkshopPaths.enumerated()), id: \.element) { idx, url in
+                    if idx > 0 { rowDivider }
                     directoryRow(url: url, isCustom: false)
                 }
 
-                ForEach(state.customWorkshopPaths, id: \.self) { url in
+                ForEach(customPaths, id: \.self) { url in
                     rowDivider
                     directoryRow(url: url, isCustom: true)
                 }
             }
-            .background(.background.secondary.opacity(0.75), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .background(.background.secondary.opacity(0.68), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(.quaternary.opacity(0.7), lineWidth: 0.75)
+                    .strokeBorder(.quaternary.opacity(0.6), lineWidth: 0.75)
             )
         }
     }
@@ -588,10 +563,10 @@ public struct PerformanceSettingsView: View {
         let exists = FileManager.default.fileExists(atPath: url.path(percentEncoded: false))
         return HStack(spacing: 10) {
             Circle()
-                .fill(exists ? .green : .secondary.opacity(0.4))
+                .fill(exists ? Color.green.opacity(0.85) : Color.secondary.opacity(0.35))
                 .frame(width: 6, height: 6)
 
-            Text(url.path(percentEncoded: false))
+            Text(abbreviatedPath(url))
                 .font(.caption.monospaced())
                 .foregroundStyle(.secondary)
                 .lineLimit(1)

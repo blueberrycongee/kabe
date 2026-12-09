@@ -27,7 +27,7 @@ public struct DisplaySettingsView: View {
     }
 
     public var body: some View {
-        ScrollView {
+        KabeScrollView(topInset: 64, bottomInset: 16) {
             VStack(alignment: .leading, spacing: 18) {
                 headerControls
                 displayArrangementCanvas

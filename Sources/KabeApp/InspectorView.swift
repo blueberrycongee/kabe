@@ -15,7 +15,7 @@ public struct InspectorView: View {
     public var body: some View {
         Group {
             if let item = state.selectedItem {
-                ScrollView {
+                KabeScrollView(topInset: 12, bottomInset: 12, hideIndicators: true) {
                     VStack(alignment: .leading, spacing: 14) {
                         headerSection(for: item)
                         actionRow(for: item)
@@ -68,17 +68,18 @@ public struct InspectorView: View {
 
     private func metadataRow(for item: WorkshopItem) -> some View {
         HStack(spacing: 6) {
-            metadataChip(
-                icon: item.project.type.symbolName,
-                text: item.project.type.displayName,
-                tint: item.project.type.accentColor
-            )
+            Text(item.project.type.displayName)
+                .foregroundStyle(.secondary)
 
-            metadataChip(
-                icon: "internaldrive",
-                text: ByteCountFormatter.string(fromByteCount: Int64(item.sizeBytes), countStyle: .file),
-                tint: .secondary
-            )
+            Text("·")
+                .foregroundStyle(.quaternary)
+
+            Text(ByteCountFormatter.string(fromByteCount: Int64(item.sizeBytes), countStyle: .file))
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+
+            Text("·")
+                .foregroundStyle(.quaternary)
 
             Button {
                 NSPasteboard.general.clearContents()
@@ -89,39 +90,33 @@ public struct InspectorView: View {
                     copiedWorkshopID = false
                 }
             } label: {
-                metadataChip(
-                    icon: copiedWorkshopID ? "checkmark" : "number",
-                    text: item.id,
-                    tint: copiedWorkshopID ? .green : .secondary
-                )
+                HStack(spacing: 3) {
+                    if copiedWorkshopID {
+                        Image(systemName: "checkmark")
+                            .foregroundStyle(.green)
+                    }
+                    Text(copiedWorkshopID ? "已复制" : "#\(item.id)")
+                        .monospacedDigit()
+                        .foregroundStyle(copiedWorkshopID ? .green : .secondary)
+                }
             }
             .buttonStyle(.plain)
             .help("复制工坊 ID")
 
-            Spacer(minLength: 0)
+            Spacer(minLength: 4)
 
             Button {
                 NSWorkspace.shared.activateFileViewerSelecting([item.directoryURL])
             } label: {
                 Image(systemName: "folder")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
                     .frame(width: 24, height: 24)
             }
             .buttonStyle(.plain)
-            .kabeGlass(in: Circle(), interactive: true)
             .help("在访达中显示")
         }
-    }
-
-    private func metadataChip(icon: String, text: String, tint: Color) -> some View {
-        Label(text, systemImage: icon)
-            .font(.caption2.weight(.medium))
-            .foregroundStyle(tint)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 4)
-            .background(tint.opacity(0.10), in: Capsule())
-            .overlay(Capsule().strokeBorder(tint.opacity(0.16), lineWidth: 0.5))
+        .font(.caption)
     }
 
     private func actionRow(for item: WorkshopItem) -> some View {

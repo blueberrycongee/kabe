@@ -448,11 +448,13 @@ public final class SteamWorkshopStore: @unchecked Sendable {
 
             process.executableURL = executableURL
             process.currentDirectoryURL = Self.toolsDirectory
+            let uniqueLoginID = String(UInt32.random(in: 10_000...2_000_000_000))
             process.arguments = [
                 "-app", SteamWorkshopService.wallpaperEngineAppID,
                 "-pubfile", workshopID,
                 "-username", username,
                 "-remember-password",
+                "-loginid", uniqueLoginID,
                 "-dir", destinationDir.path(percentEncoded: false),
             ]
             process.standardOutput = outputPipe
@@ -512,6 +514,9 @@ public final class SteamWorkshopStore: @unchecked Sendable {
                         atPath: destinationDir.appendingPathComponent("project.json").path(percentEncoded: false)
                     )
                     if status == 0 && projectExists {
+                        // Remove DepotDownloader's hidden staging metadata from the finished wallpaper directory.
+                        let stagingDir = destinationDir.appendingPathComponent(".DepotDownloader", isDirectory: true)
+                        try? FileManager.default.removeItem(at: stagingDir)
                         continuation.resume(returning: .success(()))
                         return
                     }
@@ -582,14 +587,14 @@ public final class SteamWorkshopStore: @unchecked Sendable {
 
     private nonisolated static func parseStatusHint(from text: String) -> String? {
         let lower = text.lowercased()
-        if lower.contains("logging") || lower.contains("connecting to steam") {
-            return "正在登录 Steam…"
+        if lower.contains("connecting to steam") || lower.contains("logging") {
+            return "连接工坊…"
         }
-        if lower.contains("downloading depot") || lower.contains("got depot key") {
-            return "开始下载资源…"
+        if lower.contains("downloading depot") || lower.contains("got depot key") || lower.contains("manifest") {
+            return "获取资源…"
         }
         if lower.contains("total downloaded") {
-            return "校验并导入中…"
+            return "导入中…"
         }
         return nil
     }
@@ -621,18 +626,44 @@ public final class SteamWorkshopStore: @unchecked Sendable {
     }
 
     private static func detectCachedSession() -> Bool {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let candidates = [
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+
+        // Direct config paths (Linux / custom working directory)
+        let directCandidates = [
             home.appendingPathComponent(".local/share/DepotDownloader/account.config"),
             home.appendingPathComponent(".local/share/DepotDownloader/DepotDownloader.config"),
             toolsDirectory.appendingPathComponent("account.config"),
             toolsDirectory.appendingPathComponent("DepotDownloader.config"),
         ]
-        for url in candidates {
-            if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path(percentEncoded: false)),
+        for url in directCandidates {
+            if let attrs = try? fm.attributesOfItem(atPath: url.path(percentEncoded: false)),
                let size = attrs[.size] as? NSNumber,
                size.intValue > 16 {
                 return true
+            }
+        }
+
+        // macOS .NET System.IO.IsolatedStorage path used by DepotDownloader 3.x:
+        // ~/Library/Application Support/IsolatedStorage/<hash>/<hash>/Url.<hash>/AssemFiles/account.config
+        let isolatedRoots = [
+            home.appendingPathComponent("Library/Application Support/IsolatedStorage", isDirectory: true),
+            home.appendingPathComponent(".local/share/IsolatedStorage", isDirectory: true),
+        ]
+        for root in isolatedRoots where fm.fileExists(atPath: root.path(percentEncoded: false)) {
+            if let enumerator = fm.enumerator(
+                at: root,
+                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+                options: [.skipsHiddenFiles]
+            ) {
+                for case let fileURL as URL in enumerator {
+                    guard fileURL.lastPathComponent == "account.config" else { continue }
+                    if let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                       values.isRegularFile == true,
+                       (values.fileSize ?? 0) > 16 {
+                        return true
+                    }
+                }
             }
         }
         return false

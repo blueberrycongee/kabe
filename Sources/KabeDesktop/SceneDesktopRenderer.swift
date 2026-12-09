@@ -209,8 +209,20 @@ public final class SceneDesktopRenderer: NSObject, DesktopSurfaceRenderer, MTKVi
 
     public func setResolutionScale(_ scale: Float) {
         guard scale.isFinite else { return }
-        surface.resolutionScale = CGFloat(min(1, max(0.1, scale)))
+        let clamped = CGFloat(min(1, max(0.1, scale)))
+        guard abs(surface.resolutionScale - clamped) > 0.001 else { return }
+        surface.resolutionScale = clamped
         surface.resizeDrawable()
+        // Redraw one frame immediately even when paused (e.g. while adjusting Settings) so visual clarity updates live.
+        if renderingPaused, scene != nil, surface.window != nil {
+            autoreleasepool {
+                guard let drawable = surface.nextLayerDrawable() else { return }
+                let wasPaused = renderingPaused
+                renderingPaused = false
+                defer { renderingPaused = wasPaused }
+                _ = try? renderFrame(to: drawable.texture, presenting: drawable, signalOnComplete: false)
+            }
+        }
     }
 
     public func updateUserProperties(_ properties: [String: UserPropertyValue]) {

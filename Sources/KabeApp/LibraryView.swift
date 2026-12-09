@@ -24,7 +24,7 @@ public struct LibraryView: View {
             if state.items.isEmpty && !state.isScanning {
                 emptyLibraryState
             } else {
-                ScrollView {
+                KabeScrollView(topInset: 64, bottomInset: 16) {
                     VStack(alignment: .leading, spacing: 16) {
                         filterBar
 
