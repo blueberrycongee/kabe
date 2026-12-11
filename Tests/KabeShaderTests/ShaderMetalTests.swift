@@ -143,13 +143,40 @@ struct ShaderMetalTests {
         #expect(warm.cacheKey.count == 64 && warm.cacheKey == cold.cacheKey)
         _ = try await second.makeRenderPipeline(for: warm)
         let b = await second.statistics
-        #expect(b.archiveHits == 1 && b.archiveWrites == 0)
+        // Virtualized GPUs can accept MTLBinaryArchive writes yet never satisfy
+        // failOnBinaryArchiveMiss lookups; only assert round-trips when the
+        // device actually supports them.
+        let archivesWork = try Self.binaryArchivesWork(device: device, program: warm)
+        if archivesWork {
+            #expect(b.archiveHits == 1 && b.archiveWrites == 0)
+        }
         // Offline .metallib creation is optional on Macs without the Metal toolchain.
         if ShaderCompiler.supportsDiskLibraries {
             #expect(b.diskLibraryHits == 2 && b.sourceCompilations == 0)
         }
         _ = try await second.makeRenderPipeline(for: warm, colorPixelFormat: .rgba16Float)
-        #expect(await second.statistics.archiveWrites == 1)
+        if archivesWork {
+            #expect(await second.statistics.archiveWrites == 1)
+        }
+    }
+
+    private static func binaryArchivesWork(device: any MTLDevice, program: CompiledShaderProgram) throws -> Bool {
+        let desc = MTLRenderPipelineDescriptor()
+        desc.vertexFunction = program.vertexFunction
+        desc.fragmentFunction = program.fragmentFunction
+        desc.colorAttachments[0]?.pixelFormat = .bgra8Unorm
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("probe.archive")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        guard let archive = try? device.makeBinaryArchive(descriptor: MTLBinaryArchiveDescriptor()),
+              (try? archive.addRenderPipelineFunctions(descriptor: desc)) != nil else { return false }
+        try archive.serialize(to: url)
+        let existing = MTLBinaryArchiveDescriptor()
+        existing.url = url
+        guard let reopened = try? device.makeBinaryArchive(descriptor: existing) else { return false }
+        desc.binaryArchives = [reopened]
+        return (try? device.makeRenderPipelineState(descriptor: desc, options: .failOnBinaryArchiveMiss, reflection: nil)) != nil
     }
 
     @Test func optionalCLIFallbackLinksOnMetal() async throws {
