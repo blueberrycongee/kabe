@@ -11,6 +11,12 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      # KabeApp uses macOS 26 SDK APIs (Liquid Glass); the runner defaults to
+      # Xcode 16.4 — select the newest Xcode 26.x the image carries.
+      - name: Select Xcode 26
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
+          xcodebuild -version
       - name: Swift version
         run: swift --version
       - name: Verify version consistency
