@@ -1,7 +1,5 @@
 import Foundation
 
-public let kabeCLIVersion = "0.1.0"
-
 enum CLIError: Error, LocalizedError {
     case invalidArguments(String)
     case executionFailed(String)

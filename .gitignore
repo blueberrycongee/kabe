@@ -11,3 +11,4 @@ DerivedData/
 *.mp4
 *.webm
 .kabe-cache/
+dist/
