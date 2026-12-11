@@ -6,7 +6,7 @@ import KabeAudio
 import KabeCore
 import KabeDesktop
 import KabeScene
-import QuartzCore
+@preconcurrency import QuartzCore
 
 enum RuntimeAndAudioCommands {
     // MARK: - scan

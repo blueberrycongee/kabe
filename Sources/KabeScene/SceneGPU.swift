@@ -1,7 +1,7 @@
 import Foundation
 import KabeCore
 import KabeShader
-import Metal
+@preconcurrency import Metal
 import simd
 
 /// Fixed 16-slot inline texture binding table avoiding per-draw Dictionary allocations and hashing.

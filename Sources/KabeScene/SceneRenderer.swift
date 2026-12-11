@@ -5,8 +5,8 @@ import KabeCore
 import KabeScript
 import KabeShader
 import KabeVideo
-import Metal
-import QuartzCore
+@preconcurrency import Metal
+@preconcurrency import QuartzCore
 import simd
 
 /// Frame state and the synchronous SceneScript VM share one executor. The texture

@@ -3,8 +3,8 @@ import KabeAssets
 import KabeCore
 import KabeShader
 import KabeVideo
-import Metal
-import MetalKit
+@preconcurrency import Metal
+@preconcurrency import MetalKit
 import simd
 
 private struct SceneMount: VFSMount {

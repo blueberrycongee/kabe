@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 import KabeCore
-import QuartzCore
+@preconcurrency import QuartzCore
 
 /// Sliding-window frame telemetry plus real Mach task CPU/memory counters.
 /// CPU percent is delta-based: the first sample establishes a baseline, subsequent `metrics()`

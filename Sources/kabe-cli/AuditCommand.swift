@@ -4,7 +4,7 @@ import KabeAssets
 import KabeCore
 import KabeDesktop
 import KabeScene
-import QuartzCore
+@preconcurrency import QuartzCore
 
 enum AuditCommand {
     struct AuditItem: Encodable {

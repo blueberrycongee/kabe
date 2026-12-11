@@ -260,7 +260,7 @@ public final class AVVideoWallpaperPlayer: VideoFrameSource, @unchecked Sendable
         let templateItem = AVPlayerItem(asset: asset)
         templateItem.preferredForwardBufferDuration = 0.5
         let templateOutput = AVVideoWallpaperPlayer.makeVideoOutput()
-        templateItem.add(templateOutput)
+        AVVideoWallpaperPlayer.add(templateOutput, to: templateItem)
 
         let queuePlayer = AVQueuePlayer(playerItem: templateItem)
         queuePlayer.automaticallyWaitsToMinimizeStalling = true
@@ -350,7 +350,7 @@ public final class AVVideoWallpaperPlayer: VideoFrameSource, @unchecked Sendable
 
         let validIdentifiers = seen
         for (identifier, pair) in outputsByItem where !validIdentifiers.contains(identifier) {
-            pair.item.remove(pair.output)
+            AVVideoWallpaperPlayer.remove(pair.output, from: pair.item)
             outputsByItem.removeValue(forKey: identifier)
         }
         for item in knownItems {
@@ -362,7 +362,7 @@ public final class AVVideoWallpaperPlayer: VideoFrameSource, @unchecked Sendable
         let identifier = ObjectIdentifier(item)
         guard outputsByItem[identifier] == nil else { return }
         let output = AVVideoWallpaperPlayer.makeVideoOutput()
-        item.add(output)
+        AVVideoWallpaperPlayer.add(output, to: item)
         outputsByItem[identifier] = (item, output)
     }
 
@@ -441,7 +441,7 @@ public final class AVVideoWallpaperPlayer: VideoFrameSource, @unchecked Sendable
         player?.pause()
         playerLooper?.disableLooping()
         for pair in outputsByItem.values {
-            pair.item.remove(pair.output)
+            AVVideoWallpaperPlayer.remove(pair.output, from: pair.item)
         }
         outputsByItem.removeAll()
         playerLooper = nil
@@ -457,6 +457,21 @@ public final class AVVideoWallpaperPlayer: VideoFrameSource, @unchecked Sendable
         if let tempURL {
             try? FileManager.default.removeItem(at: tempURL)
         }
+    }
+
+    // AVPlayerItem.add(_:)/remove(_:) are @MainActor in the macOS 15 SDK but
+    // nonisolated in newer SDKs; the underlying ObjC entry points are safe to
+    // call off the main actor and every call site is already serialized by `lock`.
+    private static func add(_ output: AVPlayerItemVideoOutput, to item: AVPlayerItem) {
+        let selector = NSSelectorFromString("addOutput:")
+        precondition(item.responds(to: selector), "AVPlayerItem no longer responds to addOutput:")
+        _ = item.perform(selector, with: output)
+    }
+
+    private static func remove(_ output: AVPlayerItemVideoOutput, from item: AVPlayerItem) {
+        let selector = NSSelectorFromString("removeOutput:")
+        precondition(item.responds(to: selector), "AVPlayerItem no longer responds to removeOutput:")
+        _ = item.perform(selector, with: output)
     }
 
     private static func makeVideoOutput() -> AVPlayerItemVideoOutput {

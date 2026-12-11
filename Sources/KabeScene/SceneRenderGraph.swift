@@ -2,7 +2,7 @@ import Foundation
 import KabeCore
 import KabeShader
 import KabeVideo
-import Metal
+@preconcurrency import Metal
 import Synchronization
 import simd
 

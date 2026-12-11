@@ -2,7 +2,7 @@ import Foundation
 import KabeCore
 import KabeScript
 import KabeShader
-import Metal
+@preconcurrency import Metal
 
 enum ShaderAndScriptCommands {
     // MARK: - list-builtin-effects

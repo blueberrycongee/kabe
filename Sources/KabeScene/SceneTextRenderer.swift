@@ -2,7 +2,7 @@ import CoreGraphics
 import CoreText
 import Foundation
 import KabeCore
-import Metal
+@preconcurrency import Metal
 
 struct SceneTextRenderer {
     private struct Style: Equatable {

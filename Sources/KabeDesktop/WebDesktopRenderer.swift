@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 import KabeCore
 import KabeWeb
-import QuartzCore
+@preconcurrency import QuartzCore
 
 @MainActor
 public final class WebDesktopRenderer: DesktopSurfaceRenderer {

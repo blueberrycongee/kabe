@@ -1,9 +1,9 @@
 import AppKit
 import KabeCore
 import KabeScene
-import MetalKit
+@preconcurrency import MetalKit
 import OSLog
-import QuartzCore
+@preconcurrency import QuartzCore
 
 private struct VFSSourceMount: VFSMount {
     let source: any VirtualFileSystem

@@ -5,9 +5,9 @@ import KabeCore
 import KabeDesktop
 import KabeScene
 import KabeVideo
-import MetalKit
+@preconcurrency import MetalKit
 import OSLog
-import QuartzCore
+@preconcurrency import QuartzCore
 import ScreenSaver
 
 // MARK: - Non-Isolated Lifecycle Cleanup Token

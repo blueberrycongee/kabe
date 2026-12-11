@@ -2,9 +2,9 @@ import AppKit
 import Foundation
 import KabeCore
 import KabeVideo
-import Metal
-import MetalKit
-import QuartzCore
+@preconcurrency import Metal
+@preconcurrency import MetalKit
+@preconcurrency import QuartzCore
 
 private struct VideoRenderUniforms {
     var scaleX: Float

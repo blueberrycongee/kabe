@@ -3,7 +3,7 @@ import KabeAssets
 import KabeCore
 import KabeScript
 import KabeShader
-import Metal
+@preconcurrency import Metal
 import simd
 
 extension SceneRenderer {

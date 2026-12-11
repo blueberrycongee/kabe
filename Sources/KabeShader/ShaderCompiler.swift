@@ -1,7 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
-import Metal
+@preconcurrency import Metal
 
 public struct CompiledShaderProgram: Sendable {
     public let vertexFunction: any MTLFunction

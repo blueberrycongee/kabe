@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 import ImageIO
 import KabeCore
-import Metal
+@preconcurrency import Metal
 import UniformTypeIdentifiers
 
 public struct SceneFrameTiming: Sendable {
